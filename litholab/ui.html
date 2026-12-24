@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Litho Lab · 计算光刻</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{--ink:#17233d;--sub:#65728a;--blue:#3054d6;--line:#dde3ee;--bg:#f4f6fb}
+body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit;accent-color:var(--blue)}
+button,a,select,summary,input[type=range]{cursor:pointer}
+button,a,select{border:1px solid var(--line);background:white;border-radius:8px;padding:8px 14px;font-weight:550;text-decoration:none;color:inherit}
+button:hover,a:hover,select:hover{border-color:#94aafa;color:var(--blue)}
+button:disabled,[aria-disabled=true]{opacity:.55;pointer-events:none}
+header,article,.row,.title,.line,.bottom{display:flex;align-items:center;gap:12px}
+header{height:68px;border-bottom:1px solid var(--line);background:white;padding:0 24px;position:sticky;top:0;z-index:3}
+.brand{letter-spacing:-.7px;font-size:21px;font-weight:750}
+header small{border-left:1px solid var(--line);padding-left:16px;font-size:14px}
+#run{background:var(--blue);color:white;border-color:transparent;padding-inline:20px}
+#run:hover{background:#2141bb}
+#status{margin-left:auto;color:var(--sub);font-size:13px}
+#status:before{content:'';display:inline-block;width:7px;height:7px;background:#0ab395;border-radius:50%;margin-right:7px}
+#status.busy:before{background:#efa328}
+#bar{position:absolute;bottom:-1px;left:0;height:3px;background:var(--blue);transition:width .2s}
+main{display:grid;grid-template-columns:298px minmax(0,1fr);max-width:1800px;margin:auto}
+aside{background:white;border-right:1px solid var(--line);padding:20px;overflow-y:auto;height:calc(100vh - 68px);position:sticky;top:68px}
+h2,h3,p{margin:0} h2{font-size:17px}h3{font-size:15px}
+small,.muted,label{font-size:12px;color:var(--sub)}
+.row,.line,.title,.bottom{justify-content:space-between}
+.row button{border:0;font-size:12px;color:var(--blue);padding:4px}
+#presets{display:flex;gap:5px;margin:15px 0 20px;padding:4px;background:var(--bg);border-radius:9px}
+#presets button{background:transparent;border:0;font-size:13px;flex:1;padding:6px;color:var(--sub)}
+#presets button.active{background:white;box-shadow:0 1px 4px #2435521a;color:var(--blue)}
+details{border-top:1px solid var(--line)}
+summary{font-weight:600;padding:14px 0;list-style:none}
+summary:after{content:'+';float:right;color:var(--sub)}
+details[open] summary:after{content:'−'}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px}
+input[type=number],textarea{font-size:14px;font-variant-numeric:tabular-nums;width:100%;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 8px;margin-top:4px;outline-color:var(--blue)}
+textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
+.wide{grid-column:1/-1}
+section{padding:24px;min-width:0}
+.title{margin-bottom:16px;flex-wrap:wrap}
+.title h2{font-size:21px}
+#stats{font-variant-numeric:tabular-nums;color:var(--sub);font-size:13px}
+#tabs{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:18px}
+#tabs button{font-size:13px;padding:7px 11px;font-weight:500}
+#tabs .active{border-color:#bbc9ff;background:#e5ebff;color:#2245c6;font-weight:650}
+#tabs span{font:11px ui-monospace,monospace;opacity:.66;margin-right:6px}
+.card{background:white;border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0;box-shadow:0 2px 6px #29385503}
+article{align-items:stretch;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px}
+#right{display:flex;flex-direction:column;gap:16px;min-width:0}
+#right .card{flex:1}
+.line{margin-bottom:14px;flex-wrap:wrap}
+.line select{font-size:12px;padding:5px 8px}
+#planWrap,#sideWrap{position:relative;background:#0c1630;overflow:hidden;border-radius:7px}
+#planWrap{width:min(100%,54vh);margin:auto}
+canvas{width:100%;display:block}
+#plan,#side{image-rendering:pixelated;cursor:crosshair}
+#side{height:clamp(116px,16vh,230px)}
+#marker,#depthLine{position:absolute;pointer-events:none;opacity:.75}
+#marker{height:100%;top:0;border-left:1px dashed white}
+#depthLine{width:100%;left:0;border-top:1px dashed white}
+#profile{height:clamp(150px,21vh,290px)}
+#scale{height:8px;border-radius:4px;margin-top:15px}
+.bottom{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums;margin-top:7px}
+.control{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:12px;font-size:13px}
+input[type=range]{min-width:50px;flex:1}
+output{min-width:64px;text-align:right;font-variant-numeric:tabular-nums;color:var(--blue)}
+#hint{margin-top:16px;color:var(--sub);font-size:13px;line-height:1.8}
+#err{border:1px solid #f2c6c6;background:#fff2ef;color:#9d2828;border-radius:8px;padding:10px 14px;margin-bottom:12px;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(max-width:1100px){main{grid-template-columns:252px minmax(0,1fr)}aside,section,.card{padding:14px}article{gap:10px}#right{gap:10px}}
+@media(max-width:890px){article{grid-template-columns:1fr}header small{display:none}#planWrap{width:100%}}
+@media(max-width:680px){main{display:flex;flex-direction:column}aside{height:auto;max-height:36vh;position:static;border-bottom:1px solid var(--line)}header{padding:0 10px;gap:6px;height:56px}.brand{font-size:16px}header svg{width:25px}header a,#run{padding:6px;font-size:12px}#status{font-size:11px}#tabs button{font-size:12px;padding:5px 8px}#tabs span{display:none}}
+</style>
+<header>
+<svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true">
+<rect width="34" height="34" rx="10" fill="#3054d6"/>
+<path d="M6 22l11 5 11-5M6 17l11 5 11-5" stroke="#a7e6ff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M6 12l11-5 11 5-11 5Z" fill="white"/></svg>
+<div class="brand">Litho Lab</div><small>计算光刻工作台</small>
+<div id="status" role="status">正在加载</div>
+<a id="export" aria-disabled="true" href="/data.npz" download>导出 NPZ</a>
+<button id="run" disabled>▷　运行模拟</button><div id="bar"></div>
+</header>
+<main>
+<aside>
+<div class="row"><h2>工艺参数</h2><button id="reset">恢复默认</button></div>
+<div id="presets"><button id="preview">快速预览</button><button id="full">原始采样</button></div>
+<form id="params"></form>
+<p class="muted">长度单位为 nm。采样预设仅切换 N、Ns、dx、dz。修改后点击「运行模拟」刷新结果。</p>
+</aside>
+<section>
+<div class="title"><h2>仿真结果</h2><div id="stats"></div></div>
+<div id="err" role="alert" hidden></div>
+<nav id="tabs" aria-label="计算环节"></nav>
+<article id="plots" hidden>
+<div class="card">
+<div class="line"><h3 id="name"></h3><select id="metric" aria-label="选择显示量"></select><small id="readout"></small></div>
+<div id="planWrap"><canvas id="plan"></canvas><div id="marker"></div></div>
+<div class="bottom"><span id="xleft"></span><span id="axis"></span><span id="xright"></span></div>
+<div id="scale"></div><div class="bottom"><span id="lo"></span><span id="unit"></span><span id="hi"></span></div>
+<div class="control" id="zControl"><label for="z">深度 z</label><input id="z" type="range" min="0"><output id="zval"></output></div>
+<div class="control"><label for="x">截线 x</label><input id="x" type="range" min="0"><output id="xval"></output></div>
+</div>
+<div id="right">
+<div class="card" id="sideCard">
+<div class="line"><h3>纵向截面 · YZ</h3><small id="sideLabel"></small></div>
+<div id="sideWrap"><canvas id="side"></canvas><div id="depthLine"></div></div>
+<div class="bottom"><span id="yleft"></span><span>y / nm　·　深度向下</span><span id="yright"></span></div>
+</div>
+<div class="card">
+<div class="line"><h3>沿 Y 方向的剖面</h3><small id="peak"></small></div>
+<canvas id="profile"></canvas>
+<div class="bottom"><span id="profileLabel"></span></div>
+<p id="hint"></p>
+</div>
+</div>
+</article>
+</section>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const groups=[
+ ['照明与投影',{wavelength:'波长 λ',NA:'数值孔径 NA',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',defocus:'离焦量',pol_deg:'线偏振角 / °',mag:'缩小倍率'}],
+ ['曝光与显影',{dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度',seconds:'显影时间 / s'}],
+ ['掩模与网格',{pitch:'掩模周期',length:'掩模长度',periods:'周期数',N:'网格边长 N',Ns:'光源边长 Ns',dx:'横向步长 dx',dz:'目标步长 dz'}],
+ ['多层膜系',{m:'胶层序号 m',films:'每行填写 n, k, d（首尾厚度填 0）'}],
+ ['显影速率模型',{r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+];
+const stages=[
+ ['光源',{source:'照明分布'},'归一化光源坐标。亮点为等权、互不相干的入射方向。'],
+ ['掩模',{mask:'振幅透过率'},'掩模面坐标，周期沿行方向排列，亮区透光。'],
+ ['光瞳',{pupil:'光瞳振幅',pupil_angle:'离焦相位',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
+ ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。复相位保留在 NPZ 中。'],
+ ['空间像',{air:'空间像强度'},'三分量电场的模方相加，再对所有光源点做非相干平均。'],
+ ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
+ ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
+ ['烘烤',{peb:'PEB 后浓度'},'三维高斯扩散使用对称边界。扩散长度由烘烤参数控制。'],
+ ['显影速率',{rate:'局部溶解速率'},'正性光刻胶显影模型。亮区的局部溶解速度较快。'],
+ ['到达时间',{arrival:'显影液到达时间'},'使用一阶快速行进法，从胶层顶部沿三维空间传播。'],
+ ['剩余胶',{remaining:'显影后胶形'},'亮区表示保留的光刻胶，暗区表示显影液已到达。'],
+ ['胶厚',{height:'剩余胶厚'},'按各列首次保留光刻胶的深度计算，并在相邻采样点间线性插值。完全清除处为零。']
+];
+const colors=['#0a1534','#183c80','#176fa2','#19a8ae','#71d4a6','#e3ea7a','#ffce52'];
+$('scale').style.background='linear-gradient(to right,'+colors.join(',')+')';
+const palette=colors.map(c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16)));
+const lut=Array.from({length:256},(_,j)=>{
+ const t=j/255*(palette.length-1),i=Math.min(Math.floor(t),palette.length-2);
+ return [...palette[i].map((v,a)=>Math.round(v+(palette[i+1][a]-v)*(t-i))),255];
+});
+let presets, result, stage=5, requestId=0, line, viewAxis, busy=false, changed=false;
+const fmt=x=>Number(x.toPrecision(4)).toString();
+const fields=[];
+groups.forEach(([label,items],i)=>{
+ const wrap=document.createElement('details');wrap.open=i<2;
+ wrap.innerHTML='<summary>'+label+'</summary><div class="fields"></div>';
+ Object.entries(items).forEach(([key,text])=>{
+  const element=document.createElement('label');
+  if(key==='films')element.className='wide';
+  element.textContent=text;
+  const input=document.createElement(key==='films'?'textarea':'input');
+  if(key==='films')input.rows=6;
+  else{input.type='number';input.step='any';}
+  input.id='p_'+key;input.required=true;fields.push(key);
+  element.append(input);wrap.lastElementChild.append(element);
+ });
+ $('params').append(wrap);
+});
+function setForm(p,sampling=false){
+ fields.forEach(k=>{
+  if(!sampling||['N','Ns','dx','dz'].includes(k))$('p_'+k).value=k==='films'?p[k].map(a=>a.join(', ')).join('\n'):p[k];
+ });
+ markChanged();
+}
+function markChanged(){
+ changed=true;
+ for(const key of ['preview','full']){
+  $(key).classList.toggle('active',['N','Ns','dx','dz'].every(k=>Number($('p_'+k).value)===presets[key][k]));
+ }
+ if(!busy)$('status').textContent='参数待计算';
+}
+function parameters(){
+ const p={};
+ fields.forEach(k=>{
+  const v=$('p_'+k).value.trim();
+  if(!v)throw Error('请完整填写参数 · '+k);
+  if(k==='films'){
+   p.films=v.split(/\n/).map(l=>l.trim().split(/[,，\s]+/).map(Number));
+   if(p.films.some(row=>row.length!==3||!row.every(Number.isFinite)))throw Error('膜系每行需填写三个数值');
+  }else p[k]=Number(v);
+ });
+ return p;
+}
+$('params').oninput=markChanged;
+$('params').onsubmit=e=>{e.preventDefault();run()};
+$('preview').onclick=()=>setForm(presets.preview,true);
+$('full').onclick=()=>setForm(presets.full,true);
+$('reset').onclick=()=>setForm(presets.preview);
+stages.forEach(([label],i)=>{
+ const b=document.createElement('button');
+ b.innerHTML='<span>'+String(i+1).padStart(2,'0')+'</span>'+label;
+ b.onclick=()=>choose(i);$('tabs').append(b);
+});
+function choose(i){
+ stage=i;
+ [...$('tabs').children].forEach((b,j)=>b.classList.toggle('active',i===j));
+ $('metric').replaceChildren(...Object.entries(stages[i][1]).map(([k,v])=>new Option(v,k)));
+ $('metric').hidden=$('metric').length<2;
+ $('hint').textContent=stages[i][2];
+ if(result){center();render();}
+}
+function axis(){
+ const p=result.settings, key=$('metric').value;
+ if(stage===0)return {n:p.Ns,step:p.Ns===1?0:2/(p.Ns-1),mid:(p.Ns-1)/2,unit:'σ'};
+ if(stage===2||stage===3){
+  const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
+  return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
+ }
+ return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2-1,unit:'nm'};
+}
+function center(){
+ const a=axis();$('x').max=a.n-1;$('x').value=a.mid;
+}
+function alertError(e){
+ $('err').hidden=false;$('err').textContent=e.message;
+}
+async function json(url,options){
+ const response=await fetch(url,options), data=await response.json();
+ if(!response.ok)throw Error(data.message||'请求失败');
+ return data;
+}
+async function run(){
+ if(busy)return;
+ $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
+ $('status').className='busy';$('status').textContent='计算中';
+ $('export').setAttribute('aria-disabled','true');
+ try{
+  await json('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(parameters())});
+  while(true){
+   await new Promise(r=>setTimeout(r,200));
+   const s=await json('/status');
+   if(s.state==='error')throw Error(s.message);
+   if(s.state==='done'){
+    result=s;
+    const p=s.settings;
+    $('stats').textContent=p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　耗时 '+s.elapsed+' s';
+    $('z').max=s.z.length-1;$('z').value=Math.floor(s.z.length/2);
+    $('plots').hidden=false;center();await render();
+    $('status').textContent=changed?'参数待计算':'计算完成';break;
+   }
+   $('status').textContent=s.stage;$('bar').style.width=100*s.fraction+'%';
+  }
+ }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
+ finally{
+  busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
+  $('export').setAttribute('aria-disabled',String(!result));
+ }
+}
+function limits(a){
+ let min=Infinity,max=-Infinity;
+ for(const x of a){min=Math.min(min,x);max=Math.max(max,x)}
+ return [min,max];
+}
+function heat(id,values,w,h,lo,hi){
+ const canvas=$(id);canvas.width=w;canvas.height=h;
+ const ctx=canvas.getContext('2d'),image=ctx.createImageData(w,h);
+ values.forEach((v,i)=>image.data.set(lut[Math.round(255*(v-lo)/(hi-lo||1))],4*i));
+ ctx.putImageData(image,0,0);
+}
+function plot(){
+ if(!line)return;
+ const canvas=$('profile'), w=canvas.clientWidth,h=canvas.clientHeight, dpr=window.devicePixelRatio||1;
+ canvas.width=w*dpr;canvas.height=h*dpr;
+ const g=canvas.getContext('2d');g.scale(dpr,dpr);
+ const left=58,right=w-12,top=14,bottom=h-24;
+ let [lo,hi]=limits(line);
+ if(lo===hi){lo=Math.min(lo,0);hi=Math.max(hi,1)}
+ g.font='11px system-ui';g.fillStyle='#66738a';g.textAlign='right';
+ for(let i=0;i<=4;i++){
+  const y=top+(bottom-top)*i/4;
+  g.fillText(fmt(hi-(hi-lo)*i/4),left-7,y+4);
+  g.strokeStyle='#e7ecf3';g.beginPath();g.moveTo(left,y);g.lineTo(right,y);g.stroke();
+ }
+ g.textAlign='left';g.fillText(fmt(-viewAxis.mid*viewAxis.step),left,h-4);
+ g.textAlign='right';g.fillText(fmt((viewAxis.n-1-viewAxis.mid)*viewAxis.step),right,h-4);
+ g.textAlign='center';g.fillText('y / '+viewAxis.unit,(left+right)/2,h-4);
+ g.strokeStyle='#3054d6';g.lineWidth=2;g.beginPath();
+ line.forEach((v,i)=>g.lineTo(left+(right-left)*i/(line.length-1||1),bottom-(bottom-top)*(v-lo)/(hi-lo)));
+ if(line.length===1)g.lineTo(right,bottom-(bottom-top)*(line[0]-lo)/(hi-lo));
+ g.stroke();g.lineTo(right,bottom);g.lineTo(left,bottom);g.closePath();g.fillStyle='#3054d612';g.fill();
+}
+async function render(){
+ const id=++requestId,key=$('metric').value,x=+$('x').value,z=+$('z').value,a=axis(),n=a.n;
+ const volume=stage>=5&&stage<=10;
+ try{
+  const res=await fetch('/view?key='+key+'&z='+z+'&x='+x);
+  if(!res.ok)throw Error('数据读取失败');
+  const data=new Float32Array(await res.arrayBuffer());
+  if(id!==requestId)return;
+  if(data.length!==n*n+n*(volume?result.z.length:1))throw Error('网格与结果不匹配，请重新计算');
+  const plane=data.subarray(0,n*n),section=data.subarray(n*n);
+  let [lo,hi]=['remaining','source','mask'].includes(key)?[0,1]:limits(data);
+  if(lo===hi){lo=Math.min(lo,0);hi=Math.max(hi,1)}
+  $('name').textContent=stages[stage][1][key]+(volume?' · XY':'');
+  $('axis').textContent='x, y / '+a.unit;
+  $('xleft').textContent=$('yleft').textContent=fmt(-a.mid*a.step);
+  $('xright').textContent=$('yright').textContent=fmt((n-1-a.mid)*a.step);
+  $('sideCard').hidden=$('zControl').hidden=!volume;
+  $('lo').textContent=fmt(lo);$('hi').textContent=fmt(hi);
+  $('unit').textContent=({rate:'nm/s',height:'nm',arrival:'s',theta:'°',alpha:'nm⁻¹',pupil_angle:'rad',air:'相对强度',bulk:'相对强度',remaining:'0 清除　/　1 保留'})[key]||'无量纲';
+  $('zval').textContent=fmt(result.z[z])+' nm';
+  $('xval').textContent=fmt((x-a.mid)*a.step)+' '+a.unit;
+  $('sideLabel').textContent='z = 0 – '+fmt(result.z.at(-1))+' nm';
+  $('marker').style.left=100*(x+.5)/n+'%';
+  $('depthLine').style.top=100*(z+.5)/result.z.length+'%';
+  heat('plan',plane,n,n,lo,hi);
+  if(volume)heat('side',section,n,result.z.length,lo,hi);
+  line=volume?section.subarray(z*n,(z+1)*n):section;viewAxis=a;
+  $('peak').textContent='峰值 '+fmt(limits(line)[1]);
+  $('profileLabel').textContent='x = '+$('xval').textContent+(volume?'　z = '+$('zval').textContent:'');
+  $('readout').textContent='';
+  $('plan').onmousemove=e=>{
+   const col=Math.min(n-1,Math.floor(n*e.offsetX/$('plan').clientWidth)),row=Math.min(n-1,Math.floor(n*e.offsetY/$('plan').clientHeight));
+   if(row>=0&&col>=0)$('readout').textContent='值 '+fmt(plane[row*n+col]);
+  };
+  plot();
+ }catch(e){alertError(e)}
+}
+$('plan').onclick=e=>{$('x').value=Math.floor(axis().n*e.offsetX/$('plan').clientWidth);render()};
+$('side').onclick=e=>{$('z').value=Math.floor(result.z.length*e.offsetY/$('side').clientHeight);render()};
+$('x').oninput=$('z').oninput=$('metric').onchange=render;
+$('run').onclick=run;
+window.onresize=plot;
+json('/defaults').then(d=>{presets=d;setForm(d.initial);choose(5);run()}).catch(alertError);
+</script>
+</html>
