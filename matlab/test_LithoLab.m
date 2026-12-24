@@ -93,6 +93,8 @@ catch
 end
 assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
+testCutoff(r.params,r);
+testFeatures();
 if testGUI, checkGUI(items); end
 end
 
@@ -112,25 +114,139 @@ for mode=1:2
     choose(control('mode'),mode);
     for j=1:size(items,1)
         choose(control('stage'),j);
-        assert(numel(findobj(fig,'Type','axes'))==4);
+        assert(numel(findobj(fig,'Type','axes'))>=4);
     end
 end
 choose(control('mode'),1);
 choose(control('stage'),find(strcmp(items(:,1),'bulk')));
 for k=1:3, choose(control(sprintf('slider%d',k)),k+2); end
 assert(isequal(getappdata(fig,'cursor'),[3 4 5]));
-table = control('params');
-vals = get(table,'Data');
-rows = get(table,'RowName');
-vals(strcmp(rows,'显影时间 (s)'))=0;
-set(table,'Data',vals);
+for tab=1:4
+    choose(control(sprintf('tab%d',tab)),1);
+end
+choose(control('sourceType'),1);
+choose(control('polarization'),3);
+choose(control('maskType'),4);
+choose(control('fullDevelopment'),0);
+set(control('seconds'),'String','0');
 feval(get(control('run'),'Callback'),[],[]);
 r = getappdata(fig,'result');
-assert(r.params.seconds==0 && all(r.height(:)==700));
+assert(r.params.seconds==0 && all(r.height(:)==700) && ~r.params.fullDevelopment);
+assert(strcmp(r.params.maskType,'denseHoles') && strcmp(r.params.polarization,'s'));
+choose(control('stage'),find(strcmp(items(:,1),'arrival')));
 disp('PASS   GUI stages, surface angles, sliders and parameter recomputation');
 end
 
 function choose(h,value)
 set(h,'Value',value);
 feval(get(h,'Callback'),h,[]);
+end
+
+function testFeatures()
+p = LithoLab('defaults');
+p.N = 48; p.Ns = 7; p.dz = 50;
+p.sourceType='circular'; p.sigma_o=.85;
+s=LithoLab('source',p);
+assert(s.weights(4,4)>0);
+near(sum(s.weights(:)),1,1e-13);
+p.sourceType='annular';
+s=LithoLab('source',p);
+assert(s.weights(4,4)==0);
+for mode={'x','y','s','p'}
+    p.polarization=mode{1};
+    s=LithoLab('source',p);
+    k=[s.sx*p.wavelength s.sy*p.wavelength];
+    near(sum(s.js.^2,2),ones(size(s.sx)),1e-13);
+    near(sum([k sqrt(1-sum(k.^2,2))].*s.js,2),zeros(size(s.sx)),1e-13);
+    if strcmp(mode{1},'s'), assert(max(abs(s.js(:,3)))<1e-13); end
+    if strcmp(mode{1},'p'), near(-s.js(:,3),hypot(k(:,1),k(:,2)),1e-13); end
+end
+disp('PASS   circular / annular illumination, Jones polarization and transversality');
+
+% The preview does not sample the half-period boundaries at ±1200 nm.
+fullGrid=LithoLab('full');
+fullGrid.cd=800;
+xm=(-255:256)*80;
+original = (mod(round(abs(xm)*2/1600),2)==0 & abs(xm)<2400).' & abs(xm)<=4000;
+assert(isequal(LithoLab('mask',fullGrid),double(original)));
+p.maskType='denseLines'; p.periods=3;
+lines=LithoLab('mask',p);
+p.maskType='isolatedLine';
+one=LithoLab('mask',p);
+assert(nnz(lines)==3*nnz(one));
+p.maskType='isolatedHole'; p.holeX=900; p.holeY=900;
+hole=LithoLab('mask',p);
+p.maskType='denseHoles';
+array=LithoLab('mask',p);
+assert(nnz(array)==9*nnz(hole));
+p.maskType='custom'; p.rotation=30;
+custom=LithoLab('mask',p);
+p.invert=true;
+near(custom+LithoLab('mask',p),ones(p.N),0);
+p.invert=false;
+
+% Test nonseparable amplitudes and the incoherent intensity-weighted sum.
+directory=fullfile(fileparts(mfilename('fullpath')),'examples');
+p.sourceType='txt'; p.maskType='txt';
+p.sourceData=LithoLab('readtxt',fullfile(directory,'source.txt'));
+p.maskData=LithoLab('readtxt',fullfile(directory,'mask.txt'));
+p.fullDevelopment=false;
+r=LithoLab('simulate',p);
+near(r.source,p.sourceData/6,1e-13);
+assert(any(r.mask(:)==.6));
+mixture=zeros(size(r.bulk));
+for j=find(p.sourceData(:)>0).'
+    q=p; q.sourceData=zeros(size(p.sourceData)); q.sourceData(j)=1;
+    singleRay=LithoLab('simulate',q);
+    mixture=mixture+singleRay.bulk*r.source(j);
+end
+near(r.bulk,mixture,1e-12);
+disp('PASS   six mask choices and weighted TXT source sum');
+
+x=[0 .2 .32 1]; y=[0 .4 .21 0]; rho=hypot(x,y);
+for k=1:37
+    coeff=zeros(37,1); coeff(k)=1;
+    w=LithoLab('zernike',x,y,coeff);
+    assert(all(isfinite(w)));
+    if k==2, near(w,x,1e-13); end
+    if k==3, near(w,y,1e-13); end
+    if k==4, near(w,2*rho.^2-1,1e-13); end
+    if k==5, near(w,x.^2-y.^2,1e-13); end
+    if k==6, near(w,2*x.*y,1e-13); end
+    if k==37, near(w([1 4]),[1 1],1e-13); end
+end
+p.zernike(1)=.125;
+piston=LithoLab('simulate',p,r);
+near(piston.bulk,r.bulk,1e-12);
+p.zernike(4)=.1;
+aberrated=LithoLab('simulate',p,piston);
+assert(max(abs(aberrated.bulk(:)-r.bulk(:)))>1e-5);
+disp('PASS   Fringe Z1-Z37, piston invariance and wavefront cache invalidation');
+end
+
+function testCutoff(p,ref)
+for compiled = [false true]
+    if compiled && exist('litho_fmm','file')~=3, continue; end
+    p.useMex=compiled; p.fullDevelopment=false; p.seconds=60;
+    cut=LithoLab('simulate',p,ref);
+    assert(isequal(cut.remaining,ref.remaining));
+    assert(all(isinf(cut.arrival(cut.remaining))));
+    near(cut.arrival(~cut.remaining),ref.arrival(~ref.remaining),1e-6);
+    near(cut.height,ref.height,ref.z(2));
+    fprintf('PASS   %s cutoff %.3f s, %d of %d voxels reached, max height error %.3g nm\n', ...
+        cut.solver,cut.timing.development,nnz(~cut.remaining),numel(cut.remaining), ...
+        max(abs(cut.height(:)-ref.height(:))));
+    v=LithoLab('views',cut,'arrival');
+    assert(all(isfinite(v.range)));
+    p.seconds=0;
+    zero=LithoLab('simulate',p,cut);
+    assert(nnz(isfinite(zero.arrival))==p.N^2);
+    near(zero.height,700*ones(p.N),1e-12);
+    p.seconds=60;
+    later=LithoLab('simulate',p,zero);
+    assert(isequal(later.remaining,ref.remaining));
+    p.fullDevelopment=true;
+    allTime=LithoLab('simulate',p,later);
+    near(allTime.arrival,ref.arrival,1e-5);
+end
 end

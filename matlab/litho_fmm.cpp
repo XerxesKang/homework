@@ -16,6 +16,7 @@ using Entry = std::pair<double, Index>;
 class Front {
     const double *speed;
     double *t;
+    const double limit;
     Index dim[3], stride[3];
     double weight[3];
     std::vector<unsigned char> frozen;
@@ -55,13 +56,15 @@ class Front {
         const double v = update(i);
         if (v < t[i]) {
             t[i] = v;
-            heap.emplace(v, i);
+            // Keep one tentative layer for sub-voxel interpolation, but
+            // never expand cells beyond the requested development time.
+            if (v <= limit) heap.emplace(v, i);
         }
     }
 
 public:
     Front(const double *rate, double *out, const mwSize *shape, const double *h,
-          Index count) : speed(rate), t(out), frozen(count, 0) {
+          Index count, double stop) : speed(rate), t(out), limit(stop), frozen(count, 0) {
         for (int k = 0; k < 3; ++k) {
             dim[k] = shape[k];
             stride[k] = k ? stride[k-1] * dim[k-1] : 1;
@@ -91,9 +94,9 @@ public:
 }
 
 void mexFunction(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
-    if (nrhs != 2 || nlhs != 1 || mxGetNumberOfDimensions(prhs[0]) != 3 ||
+    if ((nrhs != 2 && nrhs != 3) || nlhs != 1 || mxGetNumberOfDimensions(prhs[0]) != 3 ||
         mxGetNumberOfElements(prhs[1]) != 3 || mxIsEmpty(prhs[0]))
-        mexErrMsgIdAndTxt("LithoLab:shape", "T = litho_fmm(rate3D, [dy dx dz])");
+        mexErrMsgIdAndTxt("LithoLab:shape", "T = litho_fmm(rate3D, [dy dx dz], optional_limit)");
     for (int k = 0; k < 2; ++k) {
         if (!mxIsDouble(prhs[k]) || mxIsComplex(prhs[k]) || mxIsSparse(prhs[k]))
             mexErrMsgIdAndTxt("LithoLab:type", "Expected real full double arrays.");
@@ -102,12 +105,19 @@ void mexFunction(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
             if (!std::isfinite(p[i]) || p[i] <= 0)
                 mexErrMsgIdAndTxt("LithoLab:value", "Expected finite positive inputs.");
     }
+    double limit = std::numeric_limits<double>::infinity();
+    if (nrhs == 3) {
+        if (!mxIsDouble(prhs[2]) || mxIsComplex(prhs[2]) ||
+            mxGetNumberOfElements(prhs[2]) != 1 || !(mxGetScalar(prhs[2]) >= 0))
+            mexErrMsgIdAndTxt("LithoLab:time", "Expected a nonnegative time limit.");
+        limit = mxGetScalar(prhs[2]);
+    }
     const mwSize *dims = mxGetDimensions(prhs[0]);
     if (dims[2] < 2) mexErrMsgIdAndTxt("LithoLab:depth", "Need at least two planes.");
     plhs[0] = mxCreateNumericArray(3, dims, mxDOUBLE_CLASS, mxREAL);
     try {
         Front solver(mxGetPr(prhs[0]),mxGetPr(plhs[0]),dims,mxGetPr(prhs[1]),
-                     mxGetNumberOfElements(prhs[0]));
+                     mxGetNumberOfElements(prhs[0]), limit);
         solver.run();
     } catch (const std::exception& e) {
         mexErrMsgIdAndTxt("LithoLab:solver", "%s", e.what());

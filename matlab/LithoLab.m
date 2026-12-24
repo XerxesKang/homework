@@ -6,6 +6,9 @@ function out = LithoLab(action, varargin)
 %   r = LithoLab('simulate', p);       volumes indexed as (y,x,z)
 %   r2 = LithoLab('simulate', p2, r); reuse unchanged stages
 %   v = LithoLab('views', r, 'bulk', [ix iy iz]);
+%   s = LithoLab('source',p); mask = LithoLab('mask',p);
+%   a = LithoLab('readtxt','mask.txt');   % numeric data, no code evaluation
+%   W = LithoLab('zernike',x,y,p.zernike); % normalized pupil, wave units
 %   J = LithoLab('jones', fx, fy, wavelength, n);
 %   F = LithoLab('film', 's', theta, films, wavelength);
 if nargin == 0, action = 'gui'; end
@@ -18,6 +21,14 @@ switch lower(action)
         out = simulate(varargin{:});
     case 'views'
         out = makeViews(varargin{:});
+    case 'zernike'
+        out = Zernike37(varargin{:});
+    case 'source'
+        out = illumination(varargin{:});
+    case 'mask'
+        out = makeMask(varargin{:});
+    case 'readtxt'
+        out = readMatrix(varargin{:});
     case 'jones'
         out = Jones_Polar_ex(varargin{:});
     case 'film'
@@ -42,6 +53,13 @@ p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
 p.m = 2; p.C = 0.008; p.dose = 220; p.diffusion = 36.2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
+p.fullDevelopment = true;
+p.zernike = zeros(37,1);
+p.sourceType = 'annular'; p.sourceData = []; p.polarization = 'linear';
+p.maskType = 'denseLines'; p.cd = 0; p.holeX = 800; p.holeY = 800;
+p.pitchX = 1600; p.countX = 3; p.offsetX = 0; p.offsetY = 0; p.rotation = 0;
+p.ellipse = false; p.invert = false; p.maskData = [];
+p.rectangles = [0 0 3200 800 1; 0 0 800 3200 1];
 p.dense = false;  % full-size inverse FFT reference mode
 p.useMex = true;  % optional compiled FMM, automatic MATLAB fallback
 end
@@ -50,7 +68,8 @@ function validate(p)
 names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
-    if strcmp(key,'films'), continue; end
+    if any(strcmp(key,{'films','zernike','sourceType','sourceData','polarization', ...
+            'maskType','rectangles','maskData'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
         '参数 %s 必须是有限实数', key);
@@ -62,7 +81,7 @@ assert(min([p.dx p.dz p.mag p.pitch p.length p.wavelength p.S p.r_min p.exponent
     '采样、波长、倍率、掩模尺寸及速率参数须为正');
 assert(min([p.dose p.C p.seconds p.diffusion p.r_max])>=0 && ...
     p.notch>1 && p.threshold>0 && p.threshold<1,'请检查曝光、烘烤及显影参数');
-assert(0<=p.sigma_i && p.sigma_i<=p.sigma_o && p.sigma_o<=1,'需要 0 ≤ 内环 ≤ 外环 ≤ 1');
+
 checkFilms(p.films);
 assert(p.m==fix(p.m) && p.m>1 && p.m<size(p.films,1),'胶层序号须为中间层编号');
 assert(p.NA>0 && p.NA<min(p.films(1,1),1/p.mag),'NA 超出传播范围');
@@ -84,7 +103,9 @@ start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
-    'defocus','pol_deg','pitch','length','periods','films','m','dense'};
+    'defocus','pol_deg','pitch','length','periods','films','m','dense','zernike', ...
+    'sourceType','sourceData','polarization','maskType','cd','holeX','holeY','pitchX', ...
+    'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
 exposure = [optical {'dose','C'}];
 bake = [exposure {'diffusion'}];
 kinetics = [bake {'r_max','r_min','threshold','exponent','notch','S','useMex'}];
@@ -113,30 +134,49 @@ if ~reuse(kinetics)
     r.rate = p.r_max*x.^p.exponent.*(a+1).*g./(a+g) + p.r_min*p.S.^x;
     clear x g
     assert(all(isfinite(r.rate(:))) && min(r.rate(:))>0,'显影速率必须为正且有限');
+end
+limit = Inf;
+if ~p.fullDevelopment, limit=p.seconds; end
+computeTime = ~reuse(kinetics) || ~isfield(r,'timeLimit') || r.timeLimit~=limit;
+if computeTime
     spacing = [p.dx p.dx r.z(2)];
     if p.useMex && exist('litho_fmm','file')==3
         progress('快速行进法 MEX',0.78);
-        r.arrival = litho_fmm(r.rate,spacing);
+        if isfinite(limit)
+            r.arrival = litho_fmm(r.rate,spacing,limit);
+        else
+            r.arrival = litho_fmm(r.rate,spacing);
+        end
         r.solver = 'FMM MEX';
     else
-        r.arrival = develop(r.rate,spacing,progress);
+        r.arrival = develop(r.rate,spacing,progress,limit);
         r.solver = 'MATLAB FIM';
     end
 end
-progress('显影轮廓',0.98);
-r.remaining = r.arrival>p.seconds;
-[found,upper] = max(r.remaining,[],3);
-lower = max(1,upper-1);
-idx = reshape(1:p.N^2,p.N,p.N);
-ta = r.arrival(idx+(lower-1)*p.N^2);
-tb = r.arrival(idx+(upper-1)*p.N^2);
-fraction = zeros(size(ta));
-good = found & tb>ta;
-fraction(good) = (p.seconds-ta(good))./(tb(good)-ta(good));
-r.height = (r.z(end)-(lower-1+fraction)*r.z(2)).*found;
+r.timeLimit = limit;
+if computeTime || old.seconds~=p.seconds
+    progress('显影轮廓',0.98);
+    r.remaining = r.arrival>p.seconds;
+    r.height = heightProfile(r.arrival,r.remaining,r.z,p.seconds);
+    % Trial values beyond the stop time serve only for front interpolation.
+    if isfinite(limit), r.arrival(r.remaining) = Inf; end
+end
 r.params = p;
 r.timing = struct('optics',opticsTime,'development',toc(start)-beforeDevelop,'total',toc(start));
 progress('完成',1);
+end
+
+function height = heightProfile(t,remaining,z,seconds)
+[found,upper] = max(remaining,[],3);
+lower = max(1,upper-1);
+plane = size(t,1)*size(t,2);
+idx = reshape(1:plane,size(upper));
+ta = t(idx+(lower-1)*plane);
+tb = t(idx+(upper-1)*plane);
+fraction = zeros(size(ta));
+good = found & tb>ta;
+fraction(good) = (seconds-ta(good))./(tb(good)-ta(good));
+height = (z(end)-(lower-1+fraction)*z(2)).*found;
 end
 
 function J = Jones_Polar_ex(fx,fy,lambda,n)
@@ -194,26 +234,202 @@ for j = 2:numel(n)
 end
 end
 
+function [wave,modes] = Zernike37(x,y,coeff)
+% Fringe Z1..Z37. Coordinates are normalized pupil x,y, coefficients in waves.
+% Positive azimuthal index = cosine, negative = sine. No RMS normalization.
+assert(isnumeric(coeff) && isreal(coeff) && isvector(coeff) && ...
+    numel(coeff)==37 && all(isfinite(coeff(:))),'需要 37 个有限实数像差系数');
+modes = zeros(37,2);
+j=1;
+for band=0:5
+    for m=band:-1:1
+        modes(j:j+1,:) = [2*band-m m;2*band-m -m];
+        j = j+2;
+    end
+    modes(j,:) = [2*band 0]; j=j+1;
+end
+modes(37,:) = [12 0];
+rho = hypot(x,y); phi = atan2(y,x);
+wave = zeros(size(rho));
+for j=find(coeff(:)~=0).'
+    n = modes(j,1); m = abs(modes(j,2));
+    radial = zeros(size(rho));
+    for k=0:(n-m)/2
+        c = (-1)^k*factorial(n-k)/(factorial(k)*factorial((n+m)/2-k)*factorial((n-m)/2-k));
+        radial = radial+c*rho.^(n-2*k);
+    end
+    if modes(j,2)<0, az = sin(m*phi); else, az = cos(m*phi); end
+    wave = wave+coeff(j)*radial.*az;
+end
+wave(rho>1+1e-12)=0;
+end
+
+function data = readMatrix(file)
+% No expression evaluation. Spaces, tabs, commas and semicolons delimit numbers.
+fid = fopen(file,'rt');
+assert(fid>=0,'无法打开 TXT 文件');
+cleanup = onCleanup(@() fclose(fid)); %#ok<NASGU>
+rows = {};
+while true
+    line = fgetl(fid);
+    if ~ischar(line), break; end
+    line = strtrim(regexprep(line,'[#%].*$',''));
+    if isempty(line), continue; end
+    tokens = regexp(line,'[,;\s]+','split');
+    val = str2double(tokens);
+    assert(isreal(val) && all(isfinite(val)) && (isempty(rows) || numel(rows{1})==numel(val)), ...
+        'TXT 需为等列宽的有限实数矩阵，行内请用空格、逗号或制表符分隔');
+    rows{end+1,1} = val; %#ok<AGROW>
+end
+assert(~isempty(rows),'TXT 中没有数据');
+data = vertcat(rows{:});
+end
+
+function out = illumination(p)
+if strcmp(p.sourceType,'txt')
+    weights = p.sourceData;
+    assert(isnumeric(weights) && isreal(weights) && ismatrix(weights) && ...
+        ~isempty(weights) && size(weights,1)==size(weights,2) && ...
+        all(isfinite(weights(:))) && all(weights(:)>=0),'光源 TXT 需为非负、有限的方阵');
+    ns = size(weights,1);
+else
+    ns=p.Ns;
+    assert(ns>=1 && ns<=61 && mod(ns,2)==1,'Ns 须为 1 至 61 的奇数');
+end
+s = linspace(-1,1,ns);
+if ns==1, s=0; end
+[sx,sy] = meshgrid(s);
+rho = hypot(sx,sy);
+switch p.sourceType
+    case {'circular','annular'}
+        inner=0;
+        if strcmp(p.sourceType,'annular'), inner=p.sigma_i; end
+        assert(0<=inner && inner<=p.sigma_o && p.sigma_o<=1,'需要 0 ≤ 内环 ≤ 外环 ≤ 1');
+        weights = double(rho>=inner-1e-12 & rho<=p.sigma_o+1e-12);
+    case 'txt'
+        weights(rho>1+1e-12) = 0;
+    otherwise
+        error('未知光源类型');
+end
+active = weights>0;
+assert(any(active(:)),'单位圆内没有光源点，请检查权重或采样');
+weights=weights/max(weights(:));
+weights=weights/sum(weights(:));
+active=weights>0;
+ux = sx(active); uy = sy(active);
+phi=atan2(uy,ux); phi(ux==0 & uy==0)=0;
+switch lower(p.polarization)
+    case 'x', angle = zeros(size(phi));
+    case 'y', angle = (pi/2)*ones(size(phi));
+    case 's', angle = phi+pi/2;
+    case 'p', angle = phi;
+    case 'linear', angle = (p.pol_deg*pi/180)*ones(size(phi));
+    otherwise, error('请选择 X、Y、S、P 或自定义线偏振');
+end
+% Apply a per-ray 2x2 Jones rotation to [1;0], then Ill_ex to tilt into 3D.
+ca=cos(angle); sa=sin(angle);
+out.jones = permute(reshape([ca sa -sa ca],[],2,2),[2 3 1]);
+jones = [reshape(out.jones(:,1,:),2,[]).' zeros(size(phi))];
+scale = p.mag*p.NA/p.wavelength;
+out.sx = ux*scale; out.sy = uy*scale;
+out.js = rotateRays(Jones_Polar_ex(out.sx,out.sy,p.wavelength,1),jones,false);
+out.weights = weights; out.axis = s;
+out.jx = toGrid(active,out.js(:,1)); out.jy = toGrid(active,out.js(:,2));
+out.jz = toGrid(active,out.js(:,3));
+end
+
+function [mask,coord] = makeMask(p)
+assert(p.N>=16 && p.N<=512 && mod(p.N,2)==0 && p.dx>0 && p.mag>0,'请检查 N、dx 和倍率');
+coord = (-p.N/2+1:p.N/2)*p.dx/p.mag;
+[X,Y] = meshgrid(coord-p.offsetX,coord-p.offsetY);
+x = cosd(p.rotation)*X+sind(p.rotation)*Y;
+y = -sind(p.rotation)*X+cosd(p.rotation)*Y;
+switch p.maskType
+    case {'denseLines','isolatedLine'}
+        if p.cd==0, p.cd=p.pitch/2; end  % original 50% duty cycle
+        assert(p.cd>0 && p.length>0,'线宽和线长须为正');
+        if strcmp(p.maskType,'denseLines')
+            assert(p.cd<=p.pitch,'线宽不能大于周期');
+            if mod(p.periods,2)==1 && p.cd==p.pitch/2
+                % Match All.m half-period ties, including the inner edge of
+                % the two outer lines on the 80 nm mask grid.
+                lines = mod(round(abs(y)*2/p.pitch),2)==0 & abs(y)<p.pitch*p.periods/2;
+            else
+                local = latticeDistance(y,p.pitch,p.periods);
+                lines = local>=-p.cd/2 & local<p.cd/2;
+            end
+        else
+            lines = abs(y)<p.cd/2;
+        end
+        mask = double(lines & abs(x)<=p.length/2);
+    case {'denseHoles','isolatedHole'}
+        assert(p.holeX>0 && p.holeY>0,'孔径须为正');
+        if strcmp(p.maskType,'denseHoles')
+            assert(p.holeX<=p.pitchX && p.holeY<=p.pitch,'孔径不能大于周期');
+            x=latticeDistance(x,p.pitchX,p.countX);
+            y=latticeDistance(y,p.pitch,p.periods);
+        end
+        if p.ellipse
+            mask = double((2*x/p.holeX).^2+(2*y/p.holeY).^2<=1);
+        else
+            mask = double(abs(x)<p.holeX/2 & abs(y)<p.holeY/2);
+        end
+    case 'custom'
+        a = p.rectangles;
+        assert(isnumeric(a) && isreal(a) && ~isempty(a) && size(a,2)==5 && ...
+            all(isfinite(a(:))) && all(a(:,3)>0 & a(:,4)>0 & a(:,5)>=0 & a(:,5)<=1), ...
+            '自定义图元需为 [中心X 中心Y 宽 高 振幅0至1]');
+        mask = zeros(p.N);
+        for j=1:size(a,1)
+            inside = abs(x-a(j,1))<a(j,3)/2 & abs(y-a(j,2))<a(j,4)/2;
+            mask(inside) = a(j,5);
+        end
+    case 'txt'
+        a=p.maskData;
+        assert(isnumeric(a) && isreal(a) && ismatrix(a) && ~isempty(a) && ...
+            all(isfinite(a(:))) && all(a(:)>=0 & a(:)<=1),'掩膜 TXT 需为 0 到 1 的振幅矩阵');
+        % Pixel centers, nearest neighbor, with each dimension covering the field.
+        col = floor(((0:p.N-1)+.5)*size(a,2)/p.N)+1;
+        row = floor(((0:p.N-1)+.5)*size(a,1)/p.N)+1;
+        mask = a(row,col);
+    otherwise
+        error('未知掩膜类型');
+end
+if p.invert, mask=1-mask; end
+end
+
+function local = latticeDistance(pos,pitch,count)
+assert(pitch>0 && count>=1 && fix(count)==count,'周期须为正，重复数须为正整数');
+index = round(pos/pitch+(count-1)/2);
+index = min(count-1,max(0,index));
+local = pos-(index-(count-1)/2)*pitch;
+end
+
 function r = imageFields(p,progress)
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
 r.z = linspace(0,d,ceil(d/p.dz)+1);
 r.x = (-N/2+1:N/2)*p.dx;
 xm = r.x/p.mag;
-stripes = mod(round(abs(xm)*2/p.pitch),2)==0 & abs(xm)<p.pitch*p.periods/2;
-window = abs(xm)<=p.length/2;
-r.mask = stripes(:) & window;
-s = linspace(-1,1,p.Ns);
-if p.Ns==1, s=0; end
-[sx,sy] = meshgrid(s);
-rho = hypot(sx,sy);
-r.source = rho>=p.sigma_i-1e-12 & rho<=p.sigma_o+1e-12;
-assert(any(r.source(:)), '光源为空，请增大 Ns 或放宽环形范围');
-sx = sx(r.source)*p.mag*p.NA/w; sy = sy(r.source)*p.mag*p.NA/w;
-js = rotateRays(Jones_Polar_ex(sx,sy,w,1),[cosd(p.pol_deg) sind(p.pol_deg) 0],false);
-% Separable modulated mask spectra, one row per illumination point.
-tx = fft(window.*exp(2i*pi*sx*xm),[],2);
-ty = fft(stripes.*exp(2i*pi*sy*xm),[],2);
+r.mask = makeMask(p);
+illum = illumination(p);
+r.source = illum.weights; r.jones = illum.jones;
+r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
+sx=illum.sx; sy=illum.sy; js=illum.js;
+weight = r.source(r.source>0);
+% Reuse 1D FFTs whenever the sampled mask actually has rank one.
+[peak,pivot] = max(r.mask(:));
+[py,px]=ind2sub(size(r.mask),pivot);
+window = r.mask(py,:); stripes = r.mask(:,px).';
+if peak>0, stripes=stripes/peak; end
+separable = isequal(stripes.'*window,r.mask);
+if separable
+    % Repeated x/y coordinates in a source grid share the same 1D FFT.
+    [ux,~,sourceCol]=unique(sx);
+    [uy,~,sourceRow]=unique(sy);
+    tx = fft(window.*exp(2i*pi*ux*xm),[],2);
+    ty = fft(stripes.*exp(2i*pi*uy*xm),[],2);
+end
 r.frequency = (-N/2:N/2-1)/(N*p.dx);
 [ix,iy] = meshgrid(-N/2:N/2-1);
 ap = hypot(ix,iy)/(N*p.dx)<=p.NA/w;
@@ -223,7 +439,9 @@ obj = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1);
 img = Jones_Polar_ex(fx,fy,w,n0);
 co = reshape(obj(3,3,:),[],1);
 ci = reshape(img(3,3,:),[],1);
-pupil = sqrt(co./ci).*exp(2i*pi*n0*p.defocus*(1-ci)/w);
+wave = Zernike37(fx*w/p.NA,fy*w/p.NA,p.zernike);
+r.wavefront = toGrid(ap,wave);
+pupil = sqrt(co./ci).*exp(2i*pi*(n0*p.defocus*(1-ci)/w+wave));
 phi = atan2(fy,fx); sn = sin(phi); c = cos(phi);
 angle = asin(w*hypot(fx,fy)/n0);
 fs = E_trans_coeff_eff('s',angle,p.films,w);
@@ -253,7 +471,13 @@ nz = numel(r.z);
 batch = max(1,floor(500000/L^2));
 air = zeros(L,L); bulk = zeros(L,L,nz);
 for i = 1:numel(sx)
-    spec = (tx(i,cols).*ty(i,rows)).';
+    if separable
+        spec = (tx(sourceCol(i),cols).*ty(sourceRow(i),rows)).';
+    else
+        freq = fft2(r.mask.*exp(2i*pi*(sx(i)*xm+sy(i)*xm.')));
+        spec = freq(rows+N*(cols-1));
+    end
+    spec = spec*sqrt(weight(i));
     field = rotateRays(obj,js(i,:),true).*(pupil.*spec);
     projected = rotateRays(img,field,false);
     air = air + intensity(projected,fftIdx,L,1);
@@ -270,7 +494,7 @@ for i = 1:numel(sx)
         progress(sprintf('矢量成像 %d / %d',i,numel(sx)),0.68*i/numel(sx));
     end
 end
-scale = (L/N)^4/numel(sx);
+scale = (L/N)^4;
 r.air = n0*scale*interpolateIntensity(air,N);
 r.bulk = hypot(p.films(m,1),p.films(m,2))*scale*interpolateIntensity(bulk,N);
 end
@@ -319,7 +543,7 @@ for dim=1:3
 end
 end
 
-function T = develop(rate,h,progress)
+function T = develop(rate,h,progress,limit)
 % Fast iterative method (FIM) on an active set. Same one-sided Eikonal
 % discretization as the heap-based MEX. Ghost cells stay at infinity.
 sz = size(rate)+2;
@@ -337,6 +561,8 @@ while ~isempty(active)
         progress(sprintf('显影迭代 %d · %d 个活动点',iter,numel(active)),0.78);
     end
     lo = min(T(active-stride),T(active+stride));
+    % Causality: trials past the requested time cannot drive the front.
+    lo(lo>limit) = Inf;
     [a,order] = sort(lo,2);
     weights = 1./h(order).^2;
     % Shift by the earliest neighbor before solving the local quadratic.
@@ -362,6 +588,7 @@ while ~isempty(active)
     changed = candidate+1e-12*max(1,candidate)<T(active);
     active = active(changed);
     T(active) = candidate(changed);
+    active = active(T(active)<=limit);
     if isempty(active), break; end
     nb = active+offset;
     % Only later arrivals can be decreased by an earlier neighbor.
@@ -374,8 +601,12 @@ end
 function items = stages()
 % Key, label, unit. Complex arrays are retained when saving results.
 items = {
-    'source',  '01   照明光源',           '0 / 1'
+    'source',  '01   光源权重',           '归一化'
+    'jx',      '01   光源 Jones · X',   'Ex'
+    'jy',      '01   光源 Jones · Y',   'Ey'
+    'jz',      '01   光源 Jones · Z',   'Ez'
     'mask',    '02   掩模透过率',         '0 / 1'
+    'wavefront','03   Zernike 波前',     'waves'
     'pupil',   '03   投影光瞳 · 振幅',    '|P|'
     'defocus', '03   投影光瞳 · 相位',    'rad'
     'jones_zx','03   Jones 矩阵 · Jzx',   'Jzx'
@@ -407,19 +638,19 @@ else
 end
 v.coord = r.x; v.unit = 'nm';
 switch key
-    case 'source'
-        v.coord = linspace(-1,1,p.Ns); v.unit = 'sigma';
-        if p.Ns==1, v.coord = 0; end
+    case {'source','jx','jy','jz'}
+        v.coord = linspace(-1,1,size(a,1)); v.unit = 'sigma';
+        if size(a,1)==1, v.coord = 0; end
     case 'mask'
         v.coord = r.x/p.mag;
-    case {'pupil','defocus','jones_zx','theta','alpha','phase','ts','tp','rs','rp'}
+    case {'wavefront','pupil','defocus','jones_zx','theta','alpha','phase','ts','tp','rs','rp'}
         radius = floor(p.N*p.dx*p.NA/p.wavelength);
         sub = p.N/2+1+(-radius:radius);
         v.coord = 1000*r.frequency(sub); v.unit = '1/um';
         a = a(sub,sub);
         if strcmp(key,'theta')
             a = real(a)*180/pi;
-        elseif ~strcmp(key,'defocus') && ~strcmp(key,'jones_zx')
+        elseif ~any(strcmp(key,{'defocus','jones_zx','wavefront'}))
             a = abs(a);
         end
 end
@@ -440,67 +671,156 @@ else
     v.yz = v.xy(:,idx(1)).';
 end
 vals = [v.xy(:);v.xz(:);v.yz(:)];
+if strcmp(key,'arrival') && isfinite(r.timeLimit)
+    v.xy(~isfinite(v.xy))=NaN; v.xz(~isfinite(v.xz))=NaN; v.yz(~isfinite(v.yz))=NaN;
+    v.range = [0 max(eps,r.timeLimit)];
+    return
+end
 v.range = [min(vals) max(vals)];
-if any(strcmp(key,{'source','mask','remaining'}))
+if any(strcmp(key,{'mask','remaining'}))
     v.range = [0 1];
 elseif v.range(1)==v.range(2)
     v.range = [min(0,v.range(1)) max(1,v.range(2))];
 end
 end
 
-function names = parameterLabels()
-names = {
-    'N','横向网格 N'; 'Ns','光源网格 Ns'; 'dx','横向步长 dx'; 'dz','目标步长 dz'
-    'wavelength','波长'; 'NA','数值孔径 NA'; 'mag','缩小倍率'; 'sigma_i','光源内环'
-    'sigma_o','光源外环'; 'defocus','离焦量'; 'pol_deg','偏振角 (deg)'; 'pitch','掩模周期'
-    'length','掩模长度'; 'periods','周期数'; 'm','目标胶层序号'; 'dose','剂量 (mJ/cm²)'
-    'C','曝光常数 C'; 'diffusion','烘烤扩散长度'; 'seconds','显影时间 (s)'; 'r_max','R max (nm/s)'
-    'r_min','R min (nm/s)'; 'threshold','缺口阈值'; 'exponent','反应指数'; 'notch','缺口指数'
-    'S','选择比 S'};
+function fig = workbench()
+bg = [0.946 0.96 0.986]; ink = [0.082 0.145 0.26]; blue = [0.12 0.31 0.74];
+muted = [.32 .39 .52]; pale = [.89 .93 1];
+fig = figure('Name','Litho Lab  ·  计算光刻','NumberTitle','off', ...
+    'Units','normalized','Position',[0.03 0.06 0.94 0.87], ...
+    'MenuBar','none','ToolBar','none','Color',bg,'Tag','LithoLab');
+items = stages(); initial = defaults(false);
+result = []; cursor = []; busy = false; activePage=1;
+edits = struct(); captions = struct();
+sourceTypes = {'circular','annular','txt'};
+maskTypes = {'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'};
+polarizations = {'x','y','s','p','linear'};
+sourceData=[]; maskData=[]; sourceFile='未导入光源'; maskFile='未导入掩膜';
+panel = uipanel('Parent',fig,'Units','normalized','Position',[.012 .021 .275 .958], ...
+    'BackgroundColor','white','BorderType','none');
+label(panel,[.048 .935 .37 .046],'仿真条件',12,ink);
+control(panel,'pushbutton',[.42 .932 .25 .05],'快速预览','Callback',@(~,~) preset(false));
+control(panel,'pushbutton',[.685 .932 .27 .05],'原始采样','Callback',@(~,~) preset(true));
+tabs = cell(1,4); pages = cell(1,4);
+tabNames = {'光源','掩膜','物镜','Wafer 侧'};
+for k=1:4
+    tabs{k}=control(panel,'pushbutton',[.04+.232*(k-1) .856 .224 .056],tabNames{k}, ...
+        'Callback',@(~,~) selectPage(k),'Tag',sprintf('tab%d',k));
+    pages{k}=uipanel('Parent',panel,'Units','normalized','Position',[.04 .167 .92 .675], ...
+        'BackgroundColor','white','BorderType','none','Visible','off');
 end
 
-function fig = workbench()
-bg = [0.95 0.965 0.987]; ink = [0.105 0.16 0.27]; blue = [0.14 0.31 0.77];
-fig = figure('Name','Litho Lab  |  MATLAB 计算光刻','NumberTitle','off', ...
-    'Units','normalized','Position',[0.04 0.07 0.92 0.84], ...
-    'MenuBar','none','ToolBar','figure','Color',bg,'Tag','LithoLab');
-names = parameterLabels(); items = stages();
-initial = defaults(false);
-result = []; cursor = []; busy = false;
-panel = uipanel('Parent',fig,'Units','normalized','Position',[.012 .021 .254 .958], ...
-    'BackgroundColor','white','BorderType','none');
-control(panel,'text',[.05 .936 .90 .05],'工艺参数   /   长度单位 nm', ...
-    'FontWeight','bold','FontSize',12,'HorizontalAlignment','left');
-control(panel,'pushbutton',[.04 .87 .44 .054],'快速预览','Callback',@(~,~) preset(false));
-control(panel,'pushbutton',[.51 .87 .45 .054],'原始采样','Callback',@(~,~) preset(true));
-values = cellfun(@(key) initial.(key),names(:,1));
-params = uitable('Parent',panel,'Units','normalized','Position',[.04 .425 .92 .425], ...
-    'Data',values,'RowName',names(:,2),'ColumnName',{'参数值'}, ...
-    'ColumnEditable',true,'ColumnWidth',{105},'Tag','params','CellEditCallback',@dirty);
-control(panel,'text',[.04 .369 .92 .042],'膜系   /   自上而下，首尾为半无限介质', ...
-    'HorizontalAlignment','left','FontWeight','bold');
-films = uitable('Parent',panel,'Units','normalized','Position',[.04 .214 .92 .155], ...
-    'Data',initial.films,'ColumnName',{'n','k','厚度'},'ColumnEditable',true(1,3), ...
-    'ColumnWidth',{64 64 66},'CellEditCallback',@dirty,'Tag','films');
-control(panel,'pushbutton',[.04 .158 .44 .045],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
-control(panel,'pushbutton',[.51 .158 .45 .045],'移除底层膜','Callback',@(~,~) editFilm(-1));
-useMex = control(panel,'checkbox',[.04 .10 .93 .048],'优先使用 MEX 显影加速', ...
-    'Value',1,'Callback',@dirty);
+% Source: weights and Jones state are previewed before optical simulation.
+page=pages{1};
+label(page,[0 .925 .48 .058],'照明分布',10,ink);
+label(page,[.52 .925 .48 .058],'Jones 偏振',10,ink);
+sourceKind = control(page,'popupmenu',[0 .844 .48 .08],{'圆形','环形','TXT 权重矩阵'}, ...
+    'Value',2,'Tag','sourceType','Callback',@dirty);
+pol = control(page,'popupmenu',[.52 .844 .48 .08], ...
+    {'X  水平','Y  垂直','S  切向','P  径向','自定义线偏振'},'Tag','polarization','Callback',@dirty);
+fieldBox(page,'wavelength','波长  / nm',0,.704);
+fieldBox(page,'Ns','光源网格  Ns',1,.704);
+fieldBox(page,'sigma_i','内环  σ in',0,.563);
+fieldBox(page,'sigma_o','外环  σ out',1,.563);
+fieldBox(page,'pol_deg','偏振角  / °',0,.422);
+control(page,'pushbutton',[.52 .421 .48 .078],'导入光源 TXT','Callback',@(~,~) importFile(true));
+sourceInfo=label(page,[0 .343 1 .058],sourceFile,9,muted);
+
+% Mask geometry is specified at mask scale, before projection.
+page=pages{2};
+maskKind = control(page,'popupmenu',[0 .908 .62 .084], ...
+    {'一维密集线','一维孤立线','二维孤立孔','二维密集孔','自定义矩形组合','TXT 振幅矩阵'}, ...
+    'Tag','maskType','Callback',@dirty);
+invert = control(page,'checkbox',[.66 .917 .34 .07],'明暗反转','Callback',@dirty,'Tag','invert');
+fieldBox(page,'cd','线宽  / nm',0,.783);
+fieldBox(page,'length','线长  / nm',1,.783);
+fieldBox(page,'holeX','孔宽 X  / nm',0,.783);
+fieldBox(page,'holeY','孔高 Y  / nm',1,.783);
+fieldBox(page,'pitch','周期 Y  / nm',0,.65);
+fieldBox(page,'periods','重复数 Y',1,.65);
+fieldBox(page,'pitchX','周期 X  / nm',0,.517);
+fieldBox(page,'countX','重复数 X',1,.517);
+fieldBox(page,'offsetX','中心 X  / nm',0,.384);
+fieldBox(page,'offsetY','中心 Y  / nm',1,.384);
+fieldBox(page,'rotation','旋转  / °',0,.251);
+ellipse = control(page,'checkbox',[.52 .25 .48 .073],'椭圆孔','Callback',@dirty,'Tag','ellipse');
+set(edits.cd,'String','800');
+rectTable = uitable('Parent',page,'Units','normalized','Position',[0 .605 1 .263], ...
+    'Data',initial.rectangles,'RowName',[],'ColumnName',{'X','Y','宽','高','振幅'}, ...
+    'ColumnEditable',true(1,5),'ColumnWidth',{55 55 55 55 51},'Tag','rectangles','CellEditCallback',@dirty);
+addRect = control(page,'pushbutton',[0 .518 .47 .069],'+ 增加矩形','Callback',@(~,~) editRect(1));
+delRect = control(page,'pushbutton',[.52 .518 .48 .069],'删除末行','Callback',@(~,~) editRect(-1));
+maskImport = control(page,'pushbutton',[0 .747 1 .103],'导入掩膜 TXT','Callback',@(~,~) importFile(false));
+maskInfo = label(page,[0 .54 1 .18],maskFile,9,muted);
+% Two small, live previews on both design pages.
+thumb = cell(2,2);
+for k=1:2
+    y0 = .035; ht = .241;
+    if k==2, ht=.17; end
+    thumb{k,1}=axes('Parent',pages{k},'Units','normalized','Position',[.022 y0 .436 ht]);
+    thumb{k,2}=axes('Parent',pages{k},'Units','normalized','Position',[.54 y0 .436 ht]);
+end
+
+% Objective: coefficient names include radial order and azimuthal sign.
+page=pages{3};
+fieldBox(page,'NA','数值孔径  NA',0,.856);
+fieldBox(page,'mag','缩小倍率',1,.856);
+fieldBox(page,'defocus','离焦量  / nm',0,.706);
+control(page,'pushbutton',[.52 .704 .48 .08],'清零像差','Callback',@clearWave);
+label(page,[0 .603 1 .063],'Zernike   /   Fringe 37 项 · 单位为波长',10,ink);
+[~,modes] = Zernike37(0,0,initial.zernike);
+znames=cell(37,1);
+for k=1:37
+    znames{k}=sprintf('Z%02d    (%d, %+d)',k,modes(k,1),modes(k,2));
+end
+zTable=uitable('Parent',page,'Units','normalized','Position',[0 .105 1 .486], ...
+    'Data',initial.zernike,'RowName',znames,'ColumnName',{'系数   / waves'}, ...
+    'ColumnEditable',true,'ColumnWidth',{135},'CellEditCallback',@dirty,'Tag','zernike');
+label(page,[0 .003 1 .08],'Z1 活塞   ·   Z2 / Z3 倾斜   ·   Z4 离焦',9,muted);
+
+% Wafer: avoid mixing mask coordinates and image-side sampling.
+page=pages{4};
+waferMode = control(page,'popupmenu',[0 .907 1 .085], ...
+    {'采样与膜系','曝光与烘烤','显影速率模型'},'Tag','waferMode','Callback',@waferPage);
+fieldBox(page,'N','晶圆网格  N',0,.773);
+fieldBox(page,'m','胶层序号  m',1,.773);
+fieldBox(page,'dx','横向步长  / nm',0,.636);
+fieldBox(page,'dz','深度步长  / nm',1,.636);
+filmLabel=label(page,[0 .551 1 .064],'膜系   /   从入射介质到基底',10,ink);
+films = uitable('Parent',page,'Units','normalized','Position',[0 .307 1 .24], ...
+    'Data',initial.films,'ColumnName',{'n','k','厚度 / nm'},'ColumnEditable',true(1,3), ...
+    'ColumnWidth',{78 78 90},'CellEditCallback',@dirty,'Tag','films');
+addFilm=control(page,'pushbutton',[0 .219 .48 .07],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
+delFilm=control(page,'pushbutton',[.52 .219 .48 .07],'移除底层膜','Callback',@(~,~) editFilm(-1));
+fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
+fieldBox(page,'C','曝光常数  C',1,.773);
+fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
+fieldBox(page,'r_max','R max  / nm·s⁻¹',0,.773);
+fieldBox(page,'r_min','R min  / nm·s⁻¹',1,.773);
+fieldBox(page,'threshold','缺口阈值',0,.636);
+fieldBox(page,'exponent','反应指数',1,.636);
+fieldBox(page,'notch','缺口指数',0,.499);
+fieldBox(page,'S','选择比  S',1,.499);
+fieldBox(page,'seconds','显影时间  / s',0,.037);
+useMex = control(page,'checkbox',[.52 .037 .48 .079],'优先使用 MEX','Value',1,'Callback',@dirty);
+fullDev=control(panel,'checkbox',[.047 .102 .91 .05],'计算全胶到达时间场','Value',1, ...
+    'Tag','fullDevelopment','Callback',@dirty);
 control(panel,'pushbutton',[.04 .022 .56 .066],'运行模拟','FontWeight','bold', ...
     'BackgroundColor',blue,'ForegroundColor','white','Callback',@runModel,'Tag','run');
 saveButton = control(panel,'pushbutton',[.63 .022 .33 .066],'导出 MAT', ...
     'Callback',@saveResult,'Enable','off');
 
-control(fig,'text',[.284 .921 .19 .051],'Litho Lab','FontSize',18, ...
+control(fig,'text',[.309 .921 .19 .051],'Litho Lab','FontSize',18, ...
     'FontWeight','bold','HorizontalAlignment','left','BackgroundColor',bg);
 selector = control(fig,'popupmenu',[.458 .925 .285 .052],items(:,2), ...
     'Value',find(strcmp(items(:,1),'bulk')),'Tag','stage','Callback',@switchStage);
 mode = control(fig,'popupmenu',[.76 .925 .226 .052],{'正交切片 / 双向剖面','俯视图 / 双角度曲面'}, ...
     'Tag','mode','Callback',@redraw);
-status = control(fig,'text',[.284 .868 .702 .047],'准备就绪','HorizontalAlignment','left', ...
+status = control(fig,'text',[.309 .868 .677 .047],'准备就绪','HorizontalAlignment','left', ...
     'BackgroundColor',bg,'ForegroundColor',blue,'Tag','status');
 card = uipanel('Parent',fig,'BorderType','none','BackgroundColor','white', ...
-    'Position',[.28 .173 .708 .694],'Units','normalized');
+    'Position',[.303 .173 .685 .694],'Units','normalized');
 mainAx = axes('Parent',card,'Units','normalized','Position',[.078 .14 .41 .765],'Tag','xy');
 topAx = axes('Parent',card,'Units','normalized','Position',[.625 .639 .33 .27],'Tag','xz');
 bottomAx = axes('Parent',card,'Units','normalized','Position',[.625 .157 .33 .27],'Tag','yz');
@@ -508,15 +828,16 @@ scaleAx = axes('Parent',card,'Units','normalized','Position',[.078 .065 .39 .019
 set(fig,'Colormap',lithoMap());
 bars = cell(1,3); labels = cell(1,3);
 for k=1:3
-    pos = .286+(k-1)*.236;
+    pos = .31+(k-1)*.228;
     labels{k} = control(fig,'text',[pos .101 .22 .045],'', ...
         'BackgroundColor',bg,'HorizontalAlignment','left','FontWeight','bold');
     bars{k} = control(fig,'slider',[pos .063 .213 .033],'','Callback',@sliderMove, ...
         'Tag',sprintf('slider%d',k));
 end
-control(fig,'text',[.286 .007 .70 .043], ...
+control(fig,'text',[.31 .007 .675 .043], ...
     '点击图像定位截线，拖动滑块切换切片。修改参数后重新运行。', ...
     'BackgroundColor',bg,'HorizontalAlignment','left','ForegroundColor',ink);
+selectPage(1);
 runModel();
 
     function h = control(parent,style,rect,label,varargin)
@@ -525,27 +846,172 @@ runModel();
             'ForegroundColor',ink,'FontSize',10,varargin{:});
     end
 
+    function h = label(parent,rect,str,sz,color)
+        h = control(parent,'text',rect,str,'FontSize',sz,'ForegroundColor',color, ...
+            'FontWeight','bold','HorizontalAlignment','left');
+    end
+
+    function fieldBox(parent,key,text,col,y)
+        x0 = .52*col;
+        captions.(key)=label(parent,[x0 y+.069 .48 .052],text,9,muted);
+        edits.(key)=control(parent,'edit',[x0 y .48 .069],num2str(initial.(key),15), ...
+            'Tag',key,'HorizontalAlignment','left','Callback',@dirty);
+    end
+
     function config = readForm()
         config = defaults(false);
-        val = get(params,'Data');
-        for ii=1:size(names,1), config.(names{ii,1})=val(ii); end
+        keys=fieldnames(edits);
+        for ii=1:numel(keys)
+            config.(keys{ii})=str2double(get(edits.(keys{ii}),'String'));
+        end
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
+        config.fullDevelopment = logical(get(fullDev,'Value'));
+        config.zernike = get(zTable,'Data');
+        config.polarization = polarizations{get(pol,'Value')};
+        config.sourceType = sourceTypes{get(sourceKind,'Value')};
+        config.sourceData=sourceData;
+        config.maskType=maskTypes{get(maskKind,'Value')};
+        config.ellipse=logical(get(ellipse,'Value'));
+        config.invert=logical(get(invert,'Value'));
+        config.rectangles=get(rectTable,'Data');
+        config.maskData=maskData;
+    end
+
+    function toggleFields(keys,enabled)
+        for ii=1:numel(keys)
+            show(edits.(keys{ii}),enabled);
+            show(captions.(keys{ii}),enabled);
+        end
+    end
+
+    function show(h,yes)
+        if yes, set(h,'Visible','on'); else, set(h,'Visible','off'); end
+    end
+
+    function selectPage(number)
+        activePage=number;
+        for ii=1:4
+            show(pages{ii},ii==number);
+            if ii==number
+                set(tabs{ii},'BackgroundColor',pale,'ForegroundColor',blue,'FontWeight','bold');
+            else
+                set(tabs{ii},'BackgroundColor','white','ForegroundColor',muted,'FontWeight','normal');
+            end
+        end
+        waferPage();
+        refreshForm();
+    end
+
+    function waferPage(varargin)
+        num=get(waferMode,'Value');
+        toggleFields({'N','m','dx','dz'},num==1);
+        show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
+        toggleFields({'dose','C','diffusion'},num==2);
+        toggleFields({'r_max','r_min','threshold','exponent','notch','S'},num==3);
+    end
+
+    function refreshForm()
+        config=readForm();
+        ns=get(sourceKind,'Value'); kind=get(maskKind,'Value');
+        toggleFields({'Ns','sigma_o'},ns~=3);
+        toggleFields({'sigma_i'},ns==2);
+        toggleFields({'pol_deg'},get(pol,'Value')==5);
+        toggleFields({'cd','length'},kind<=2);
+        toggleFields({'holeX','holeY'},kind==3 || kind==4);
+        toggleFields({'periods','pitch'},kind==1 || kind==4);
+        toggleFields({'pitchX','countX'},kind==4);
+        toggleFields({'offsetX','offsetY','rotation'},kind~=6);
+        show(ellipse,kind==3 || kind==4);
+        show(rectTable,kind==5); show(addRect,kind==5); show(delRect,kind==5);
+        show(maskImport,kind==6); show(maskInfo,kind==6);
+        set(maskInfo,'String',{maskFile,'0–1 振幅矩阵，按网格最近邻采样'});
+        if ns==3
+            set(sourceInfo,'String',sourceFile);
+        else
+            set(sourceInfo,'String','箭头为投影偏振方向，颜色代表权重');
+        end
+        if config.fullDevelopment
+            set(fullDev,'String','计算全胶到达时间场');
+        else
+            set(fullDev,'String',sprintf('仅计算至 %.5g s    ·    勾选恢复全量',config.seconds));
+        end
+        if activePage>2, return; end
+        sa=thumb{activePage,1}; ma=thumb{activePage,2};
+        try
+            src=illumination(config);
+            imagesc(sa,src.weights); axis(sa,'image'); axis(sa,'off');
+            [vy,vx]=find(src.weights>0);
+            step=max(1,ceil(numel(vx)/100));
+            ii=1:step:numel(vx);
+            len=max(1,numel(src.axis)/12);
+            hold(sa,'on');
+            dx=len*src.js(ii,1); dy=len*src.js(ii,2);
+            quiver(sa,vx(ii)-dx/2,vy(ii)-dy/2,dx,dy,0,'Color',[.17 .31 .61],'LineWidth',1);
+            hold(sa,'off');
+            title(sa,sprintf('光源 · %d 点',numel(vx)),'FontSize',9);
+        catch
+            cla(sa); axis(sa,'off'); title(sa,'请检查光源','FontSize',9);
+        end
+        try
+            mask=makeMask(config);
+            imagesc(ma,mask,[0 1]); axis(ma,'image'); axis(ma,'off');
+            title(ma,'掩膜 · 振幅','FontSize',9);
+        catch
+            cla(ma); axis(ma,'off'); title(ma,'请检查掩膜','FontSize',9);
+        end
     end
 
     function dirty(varargin)
-        % Table widgets may also fire edit events when re-enabled.
-        if ~busy && ~isempty(result) && ~isequal(readForm(),result.params)
-            set(status,'String','参数已修改，图中仍为上次运行结果');
+        if busy, return; end
+        refreshForm();
+        if ~isempty(result) && ~isequal(readForm(),result.params)
+            set(status,'String','参数已修改，右侧仍为上次运行结果');
         end
     end
 
     function preset(fullGrid)
         config = defaults(fullGrid);
-        val = get(params,'Data');
-        val(1:4) = [config.N;config.Ns;config.dx;config.dz];
-        set(params,'Data',val);
+        for key={'N','Ns','dx','dz'}
+            set(edits.(key{1}),'String',num2str(config.(key{1})));
+        end
         dirty();
+    end
+
+    function clearWave(varargin)
+        set(zTable,'Data',zeros(37,1)); dirty();
+    end
+
+    function editRect(direction)
+        a=get(rectTable,'Data');
+        if direction>0
+            a(end+1,:)=[0 0 800 800 1];
+        elseif size(a,1)>1
+            a(end,:)=[];
+        end
+        set(rectTable,'Data',a); dirty();
+    end
+
+    function importFile(isSource)
+        [file,folder]=uigetfile({'*.txt','TXT 矩阵'},'选择数值矩阵');
+        if isequal(file,0), return; end
+        try
+            a=readMatrix(fullfile(folder,file));
+            config=readForm();
+            name=sprintf('%s   ·   %d × %d',file,size(a,1),size(a,2));
+            if isSource
+                config.sourceType='txt'; config.sourceData=a;
+                illumination(config);
+                sourceData=a; sourceFile=name; set(sourceKind,'Value',3);
+            else
+                config.maskType='txt'; config.maskData=a;
+                makeMask(config);
+                maskData=a; maskFile=name; set(maskKind,'Value',6);
+            end
+            dirty();
+        catch err
+            set(status,'String',['导入失败 · ' err.message]);
+        end
     end
 
     function editFilm(direction)
@@ -570,7 +1036,8 @@ runModel();
         busy = true;
         controls = findall(panel,'Type','uicontrol');
         set(controls,'Enable','off');
-        set(params,'ColumnEditable',false);
+        set(zTable,'ColumnEditable',false);
+        set(rectTable,'ColumnEditable',false(1,5));
         set(films,'ColumnEditable',false(1,3));
         try
             config = readForm();
@@ -580,15 +1047,17 @@ runModel();
             setappdata(fig,'result',result);
             cursor = [];
             redraw();
-            set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %.3f s', ...
-                config.N,config.N,numel(result.z),nnz(result.source),result.solver,result.timing.total));
+            if config.fullDevelopment, scope='全量'; else, scope=sprintf('限时 %.5g s',config.seconds); end
+            set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %s    ·    %.3f s', ...
+                config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
         catch err
             if ~ishandle(fig), return; end
             set(status,'String',['运行失败 · ' err.message]);
             warning('LithoLab:run','%s',err.message);
         end
         set(controls,'Enable','on');
-        set(params,'ColumnEditable',true);
+        set(zTable,'ColumnEditable',true);
+        set(rectTable,'ColumnEditable',true(1,5));
         set(films,'ColumnEditable',true(1,3));
         busy = false;
         if isempty(result), set(saveButton,'Enable','off'); end
@@ -667,8 +1136,23 @@ runModel();
         px = xy(cursor(1)); py = xy(cursor(2)); pz = v.z(cursor(3));
         showImage(mainAx,xy,xy,v.xy,v.range,@(~,~) locate(mainAx,v,1));
         axis(mainAx,'image');
+        if strcmp(key,'source')
+            [yy,xx]=find(result.source>0);
+            take=1:max(1,ceil(numel(xx)/240)):numel(xx);
+            ind=sub2ind(size(result.source),yy(take),xx(take));
+            len=max(.08,1/max(1,numel(xy)-1));
+            ux=len*result.jx(ind); uy=len*result.jy(ind);
+            hold(mainAx,'on');
+            quiver(mainAx,reshape(xy(xx(take)),[],1)-ux(:)/2, ...
+                reshape(xy(yy(take)),[],1)-uy(:)/2,ux(:),uy(:),0, ...
+                'Color',[.55 .38 .95],'LineWidth',1.2,'HitTest','off');
+            hold(mainAx,'off');
+        end
         mark(mainAx,px,py);
         xlabel(mainAx,['X / ' v.unit]); ylabel(mainAx,['Y / ' v.unit]);
+        if strcmp(key,'arrival') && isfinite(result.timeLimit)
+            unit='s · 灰色为未到达';
+        end
         title(mainAx,['XY    ' items{j,2} '   (' unit ')'],'Interpreter','none');
         imagesc(scaleAx,linspace(0,1,256));
         set(scaleAx,'YTick',[],'XTick',[1 128 256],'FontSize',8, ...
@@ -694,7 +1178,16 @@ end
 
 function showImage(ax,x,y,a,limits,callback)
 cla(ax);
-im = imagesc(ax,x,y,a);
+if any(isnan(a(:)))
+    % Draw unreached samples in grey even in renderers without AlphaData.
+    palette = [lithoMap(); .78 .81 .86];
+    index = 1+round(255*(a-limits(1))/diff(limits));
+    index(isnan(a))=257;
+    rgb = reshape(palette(index(:),:),[size(a),3]);
+    im = image(ax,x,y,rgb);
+else
+    im = imagesc(ax,x,y,a);
+end
 set(im,'ButtonDownFcn',callback);
 set(ax,'YDir','reverse','CLim',limits,'TickDir','out','FontSize',9);
 view(ax,2);
