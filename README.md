@@ -1,8 +1,14 @@
 # Litho Lab · 计算光刻
 
-从环形照明、三线掩模和矢量投影，一直模拟到多层膜内曝光、烘烤、显影和剩余胶厚。界面在本机浏览器运行，计算和数据保存在本机。
+从环形照明、三线掩模和矢量投影，一直模拟到多层膜内曝光、烘烤、显影和剩余胶厚。计算和数据保存在本机。
 
-## 只复制一个文件
+## MATLAB 版
+
+下载 [LithoLab.m](matlab/LithoLab.m)，将 MATLAB 当前目录切换到文件所在目录，输入 `LithoLab` 即可打开中文 GUI。支持 XY、XZ、YZ 联动切片、双向剖面、双角度曲面和 MAT 导出。另有可选的 C++ MEX 显影加速。
+
+[MATLAB 使用说明与测试](matlab/README.md) · [三视图截图](docs/matlab-preview.png)
+
+## Python 版 · 只复制一个文件
 
 下载 [standalone/litho.py](standalone/litho.py)，在文件所在目录运行
 

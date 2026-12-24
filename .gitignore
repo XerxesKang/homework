@@ -2,3 +2,4 @@ __pycache__/
 .venv/
 *.npz
 .ruff_cache/
+/matlab/litho_fmm.mex*
