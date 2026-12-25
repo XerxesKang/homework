@@ -397,7 +397,7 @@ function axis(){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
  }
- return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2-1,unit:'nm'};
+ return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2,unit:'nm'};
 }
 function center(){
  const a=axis();for(const k of ['x','y']){$(k).max=a.n-1;$(k).value=Math.round(a.mid);}

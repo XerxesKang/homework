@@ -101,7 +101,7 @@ class Imaging(unittest.TestCase):
         X, Y = np.meshgrid(x, x)
         _, sx, sy = illumination(p)
         for fx, fy in zip(sx[:4], sy[:4]):
-            mid = p.N // 2 - 1
+            mid = p.N // 2
             t = np.fft.fft2(mask * np.exp(2j * np.pi * (fx * X + fy * Y)))
             tx = np.fft.fft(mask[mid, :] * np.exp(2j * np.pi * fx * x))
             ty = np.fft.fft(mask[:, mid] * np.exp(2j * np.pi * fy * x))

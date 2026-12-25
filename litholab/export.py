@@ -189,7 +189,7 @@ def export_zip(path, p, data, key="bulk", indices=None):
     if indices is None:
         # The default image cursor is the sample nearest the optical axis.
         plane, *_ = planes_for(p, data, key, 0, 0, 0)
-        mid = (len(plane) + 1) // 2
+        mid = len(plane) // 2 + 1
         indices = (mid, mid, (len(data["z"]) + 1) // 2)
     x, y, z = indices
     return _write_file(

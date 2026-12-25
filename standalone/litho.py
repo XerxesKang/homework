@@ -338,7 +338,7 @@ def _distance(pos, pitch, count):
 
 def make_mask(p):
     """Sample a mask at mask scale. Rows increase downwards, as in All.m."""
-    axis = (np.arange(p.N) - p.N // 2 + 1) * p.dx / p.mag
+    axis = (np.arange(p.N) - p.N // 2) * p.dx / p.mag
     X, Y = np.meshgrid(axis - p.offset_x, axis - p.offset_y)
     rad = np.deg2rad(p.rotation)
     c, s = np.cos(rad), np.sin(rad)
@@ -1064,7 +1064,7 @@ def export_zip(path, p, data, key="bulk", indices=None):
     if indices is None:
         # The default image cursor is the sample nearest the optical axis.
         plane, *_ = planes_for(p, data, key, 0, 0, 0)
-        mid = (len(plane) + 1) // 2
+        mid = len(plane) // 2 + 1
         indices = (mid, mid, (len(data["z"]) + 1) // 2)
     x, y, z = indices
     return _write_file(
@@ -1591,7 +1591,7 @@ function axis(){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
  }
- return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2-1,unit:'nm'};
+ return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2,unit:'nm'};
 }
 function center(){
  const a=axis();for(const k of ['x','y']){$(k).max=a.n-1;$(k).value=Math.round(a.mid);}

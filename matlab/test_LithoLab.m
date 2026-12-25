@@ -26,6 +26,7 @@ disp('PASS   Jones, Snell, Fresnel, absorption and energy balance');
 
 p.useMex = false;
 r = LithoLab('simulate',p);
+assert(isequal(r.x,(-p.N/2:p.N/2-1)*p.dx) && r.frequency(p.N/2+1)==0);
 assert(nnz(r.source)==28 && isequal(size(r.bulk),[96 96 36]));
 folder=tempname;
 path=LithoLab('exportmat',r,fullfile(folder,'run'));
@@ -204,7 +205,7 @@ disp('PASS   circular / annular illumination, Jones polarization and transversal
 % The preview does not sample the half-period boundaries at ±1200 nm.
 fullGrid=LithoLab('full');
 fullGrid.cd=800;
-xm=(-255:256)*80;
+xm=(-256:255)*80;
 original = (mod(round(abs(xm)*2/1600),2)==0 & abs(xm)<2400).' & abs(xm)<=4000;
 assert(isequal(LithoLab('mask',fullGrid),double(original)));
 p.maskType='denseLines'; p.periods=3;

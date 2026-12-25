@@ -100,7 +100,8 @@ class Inputs(unittest.TestCase):
     def test_mask_geometry(self):
         x, m = make_mask(FULL)
         self.assertEqual(m.sum(), 29 * 101)
-        self.assertTrue(m[abs(x) == 1200, 255].all())
+        self.assertEqual((x[0], x[256], x[-1]), (-20480, 0, 20400))
+        self.assertTrue(m[abs(x) == 1200, 256].all())
         p = Settings()
 
         def count(kind):
@@ -237,6 +238,8 @@ class Development(unittest.TestCase):
             self.assertEqual(path.name, "run.zip")
             with zipfile.ZipFile(path) as files:
                 data = loadmat(files.open("data.mat"), simplify_cells=True)["data"]
+                info = json.loads(files.read("manifest.json"))
+                self.assertEqual(info["cursor_xyz"][:2], [9, 9])
                 f = ray_fields(data, 1, 1)
                 assert_allclose(abs(f["air"])[:, :, 0] ** 2, r["air"], atol=1e-12)
                 s = np.loadtxt(files.open("depth.csv"), delimiter=",", skiprows=1)

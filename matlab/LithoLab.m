@@ -354,7 +354,7 @@ end
 
 function [mask,coord] = makeMask(p)
 assert(p.N>=16 && p.N<=512 && mod(p.N,2)==0 && p.dx>0 && p.mag>0,'请检查 N、dx 和倍率');
-coord = (-p.N/2+1:p.N/2)*p.dx/p.mag;
+coord = (-p.N/2:p.N/2-1)*p.dx/p.mag;
 [X,Y] = meshgrid(coord-p.offsetX,coord-p.offsetY);
 x = cosd(p.rotation)*X+sind(p.rotation)*Y;
 y = -sind(p.rotation)*X+cosd(p.rotation)*Y;
@@ -423,7 +423,7 @@ function r = imageFields(p,progress)
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
 r.z = linspace(0,d,ceil(d/p.dz)+1);
-r.x = (-N/2+1:N/2)*p.dx;
+r.x = (-N/2:N/2-1)*p.dx;
 xm = r.x/p.mag;
 r.mask = makeMask(p);
 illum = illumination(p);

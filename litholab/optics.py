@@ -329,7 +329,7 @@ def _distance(pos, pitch, count):
 
 def make_mask(p):
     """Sample a mask at mask scale. Rows increase downwards, as in All.m."""
-    axis = (np.arange(p.N) - p.N // 2 + 1) * p.dx / p.mag
+    axis = (np.arange(p.N) - p.N // 2) * p.dx / p.mag
     X, Y = np.meshgrid(axis - p.offset_x, axis - p.offset_y)
     rad = np.deg2rad(p.rotation)
     c, s = np.cos(rad), np.sin(rad)

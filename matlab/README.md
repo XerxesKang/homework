@@ -204,6 +204,8 @@ LithoLab
 
 ![原稿与单文件版空间像、绝对误差和 x 等于零处的强度截线](../docs/matlab-air-comparison.png)
 
+上表和对比图记录的是旧版坐标下的验证。当前版本的掩膜和晶圆坐标统一采用 `-N/2:N/2-1`，原点位于第 257 行、第 257 列。下方复核代码将旧版三线图像沿两轴各移动一个像素以对齐物理坐标。若原稿也已更新坐标，请去掉 `circshift`。对于触及边界的其他图案，应在同一网格重新采样后比较。
+
 在 MATLAB 工作区已有原稿的 `I_air` 时，可用以下代码复核。请使用 `full`，GUI 的快速预览只有 96 × 96 个像素。
 
 ```matlab
@@ -211,7 +213,8 @@ p = LithoLab('full');
 r = LithoLab('simulate', p);
 assert(isequal(size(I_air), [512 512], size(r.air)));
 assert(all(isfinite(I_air(:))) && all(isfinite(r.air(:))));
-e = r.air(:) - I_air(:);
+reference = circshift(I_air, [1 1]);
+e = r.air(:) - reference(:);
 maxAbs = max(abs(e))
 rmse = sqrt(mean(abs(e).^2))
 relativeL2 = norm(e) / norm(I_air(:))
