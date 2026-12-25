@@ -350,10 +350,10 @@ class Handler(BaseHTTPRequestHandler):
                     int(query["y"][0]),
                 )
                 return self.send_bytes(buf.tobytes(), "application/octet-stream")
-            if url.path in ("/data.npz", "/data.mat", "/views.txt"):
+            if url.path in ("/data.npz", "/data.mat", "/views.txt", "/views.zip"):
                 fmt = url.path.split(".")[-1]
                 with tempfile.TemporaryFile() as f:
-                    if fmt == "txt":
+                    if fmt in ("txt", "zip"):
                         q = parse_qs(url.query)
                         filename = export_text(
                             f,
@@ -363,13 +363,19 @@ class Handler(BaseHTTPRequestHandler):
                             int(q["z"][0]),
                             int(q["x"][0]),
                             int(q["y"][0]),
-                            q["part"][0],
+                            "all" if fmt == "zip" else q["part"][0],
                         )
                     else:
                         (archive if fmt == "npz" else matlab_archive)(f, p, data)
                         filename = f"litho.{fmt}"
                     self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
+                    mime = (
+                        "application/zip"
+                        if filename.endswith(".zip")
+                        else "application/octet-stream"
+                    )
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header(
                         "Content-Disposition", f'attachment; filename="{filename}"'
                     )

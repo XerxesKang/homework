@@ -933,7 +933,7 @@ figcaption{margin-top:5px}
 <div class="title" id="txtTools" hidden>
 <button id="saveMat" type="button" hidden>MAT 另存为…</button><small id="matStatus" role="status"></small>
 <select id="txtPart" aria-label="导出截面"></select>
-<a id="txt" download>导出当前 TXT</a><a id="allTxt" download>全部 TXT + MAT · ZIP</a>
+<a id="txt" download>导出当前 TXT</a><button type="button" id="allTxt">全部 TXT + MAT · ZIP</button>
 <small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
@@ -1187,6 +1187,31 @@ async function json(url,options){
  if(!response.ok)throw Error(data.message||'请求失败');
  return data;
 }
+const bundleButton=$('allTxt');
+bundleButton.onclick=async()=>{
+ if(busy||!result||bundleButton.disabled)return;
+ bundleButton.disabled=true;
+ $('err').hidden=true;
+ const label=bundleButton.textContent;
+ bundleButton.textContent='正在打包…';
+ try{
+  const response=await fetch(bundleButton.dataset.url,{cache:'no-store'});
+  const type=response.headers.get('Content-Type')||'';
+  if(type.includes('json')){
+   const error=await response.json();
+   throw Error(error.message||'服务返回了 JSON，请重新运行模拟');
+  }
+  if(!response.ok||!type.includes('application/zip'))throw Error('未收到 ZIP，请检查服务版本及运行状态');
+  const file=await response.blob();
+  const magic=new Uint8Array(await file.slice(0,4).arrayBuffer());
+  if(magic.join(',')!=='80,75,3,4')throw Error('压缩包文件头无效，请重新导出');
+  const link=document.createElement('a');
+  link.download='litho_views.zip';link.href=URL.createObjectURL(file);
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+ }catch(e){alertError(Error('导出失败 · '+e.message))}
+ finally{bundleButton.disabled=false;bundleButton.textContent=label}
+};
 const saveMat=$('saveMat');
 saveMat.hidden=typeof window.showSaveFilePicker!=='function';
 saveMat.onclick=async()=>{
@@ -1382,7 +1407,7 @@ async function render(){
   if(choices.includes(old))part.value=old;
   const url='/views.txt?key='+key+'&z='+z+'&x='+x+'&y='+y+'&part=';
   part.onchange=()=>{$('txt').href=url+part.value};part.onchange();
-  $('allTxt').href=url+'all';$('txtTools').hidden=false;
+  $('allTxt').dataset.url='/views.zip?'+new URLSearchParams({key,x,y,z});$('txtTools').hidden=false;
   slice={plane,parts,a,x,y,z,lo,hi,volume};drawCharts();
  }catch(e){alertError(e)}
 }
@@ -1719,10 +1744,10 @@ class Handler(BaseHTTPRequestHandler):
                     int(query["y"][0]),
                 )
                 return self.send_bytes(buf.tobytes(), "application/octet-stream")
-            if url.path in ("/data.npz", "/data.mat", "/views.txt"):
+            if url.path in ("/data.npz", "/data.mat", "/views.txt", "/views.zip"):
                 fmt = url.path.split(".")[-1]
                 with tempfile.TemporaryFile() as f:
-                    if fmt == "txt":
+                    if fmt in ("txt", "zip"):
                         q = parse_qs(url.query)
                         filename = export_text(
                             f,
@@ -1732,13 +1757,19 @@ class Handler(BaseHTTPRequestHandler):
                             int(q["z"][0]),
                             int(q["x"][0]),
                             int(q["y"][0]),
-                            q["part"][0],
+                            "all" if fmt == "zip" else q["part"][0],
                         )
                     else:
                         (archive if fmt == "npz" else matlab_archive)(f, p, data)
                         filename = f"litho.{fmt}"
                     self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
+                    mime = (
+                        "application/zip"
+                        if filename.endswith(".zip")
+                        else "application/octet-stream"
+                    )
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header(
                         "Content-Disposition", f'attachment; filename="{filename}"'
                     )
