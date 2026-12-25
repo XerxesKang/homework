@@ -103,6 +103,14 @@ figcaption{margin-top:5px}
 #readout{font-variant-numeric:tabular-nums;white-space:nowrap}
 #metric{max-width:150px}
 #stats{margin-right:auto}
+#txtTools{justify-content:flex-start;gap:8px;padding:12px;background:white;border:1px solid var(--line);border-radius:12px}
+#txtTools :is(button,select,a){font-size:13px;padding:6px 10px}
+#allTxt{background:#2349c6;color:white;border-color:transparent}
+#allTxt:hover{background:#19399f}
+#txtTools small{overflow-wrap:anywhere}
+#txtTools .summary{flex-basis:100%}
+#matStatus:empty{display:none}
+#txtPart{margin-left:auto}
 @media(max-width:1100px){main{grid-template-columns:285px minmax(0,1fr)}#tabs span{display:none}}
 @media(max-width:680px){header{gap:5px}header a,#run{padding:6px 4px}header .brand{font-size:14px}header svg{display:none}#groups{position:sticky;top:0;background:white;z-index:2}.minis{max-width:295px}aside{max-height:42vh}}
 </style>
@@ -142,10 +150,14 @@ figcaption{margin-top:5px}
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
 <div class="title" id="txtTools" hidden>
-<button id="saveMat" type="button" hidden>MAT 另存为…</button><small id="matStatus" role="status"></small>
+<button type="button" id="allTxt">下载完整归档 ZIP</button>
+<button id="saveZip" type="button" hidden>ZIP 另存为…</button>
+<button id="saveMat" type="button" hidden>MAT 另存为…</button>
 <select id="txtPart" aria-label="导出截面"></select>
-<a id="txt" download>导出当前 TXT</a><button type="button" id="allTxt">全部 TXT + MAT · ZIP</button>
-<small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
+<a id="txt" download>导出当前 TXT</a>
+<small class="summary">归档包含完整体数据、各层复系数、当前深度的最强光源点复电场、5 份 CSV、72 份 TXT 和清单。</small>
+<small id="matStatus" role="status"></small>
+</div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
 <article id="plots" hidden>
@@ -179,7 +191,7 @@ const stages=[
  ['光源',{source:'光源权重',jx:'Jones · X',jy:'Jones · Y',jz:'Jones · Z'},'归一化光源坐标。颜色代表权重，箭头表示偏振在 XY 平面的投影。'],
  ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
  ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
- ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。复相位保留在 NPZ 中。'],
+ ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。各层复数系数保留在完整归档、MAT 和 NPZ 中。'],
  ['空间像',{air:'空间像强度'},'三分量电场的模方相加，再对所有光源点做非相干平均。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
  ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
@@ -399,30 +411,59 @@ async function json(url,options){
  return data;
 }
 const bundleButton=$('allTxt');
-bundleButton.onclick=async()=>{
+const saveZip=$('saveZip');
+saveZip.hidden=typeof window.showSaveFilePicker!=='function';
+bundleButton.onclick=()=>downloadBundle(false);
+saveZip.onclick=()=>downloadBundle(true);
+async function downloadBundle(choosePath){
  if(busy||!result||bundleButton.disabled)return;
- bundleButton.disabled=true;
+ const url=bundleButton.dataset.url,status=$('matStatus');
+ bundleButton.disabled=saveZip.disabled=true;
  $('err').hidden=true;
+ status.textContent='';
  const label=bundleButton.textContent;
- bundleButton.textContent='正在打包…';
  try{
-  const response=await fetch(bundleButton.dataset.url,{cache:'no-store'});
+  const handle=choosePath?await window.showSaveFilePicker({
+   suggestedName:'litho_views.zip',excludeAcceptAllOption:true,
+   types:[{description:'完整仿真归档',accept:{'application/zip':['.zip']}}]
+  }):null;
+  if(handle&&!handle.name.toLowerCase().endsWith('.zip'))throw Error('请指定 .zip 文件');
+  bundleButton.textContent='正在打包…';
+  const response=await fetch(url,{cache:'no-store'});
   const type=response.headers.get('Content-Type')||'';
   if(type.includes('json')){
    const error=await response.json();
    throw Error(error.message||'服务返回了 JSON，请重新运行模拟');
   }
-  if(!response.ok||!type.includes('application/zip'))throw Error('未收到 ZIP，请检查服务版本及运行状态');
-  const file=await response.blob();
-  const magic=new Uint8Array(await file.slice(0,4).arrayBuffer());
-  if(magic.join(',')!=='80,75,3,4')throw Error('压缩包文件头无效，请重新导出');
-  const link=document.createElement('a');
-  link.download='litho_views.zip';link.href=URL.createObjectURL(file);
-  document.body.append(link);link.click();link.remove();
-  setTimeout(()=>URL.revokeObjectURL(link.href),60000);
- }catch(e){alertError(Error('导出失败 · '+e.message))}
- finally{bundleButton.disabled=false;bundleButton.textContent=label}
-};
+  if(!response.ok||!response.body||!type.includes('application/zip'))throw Error('未收到 ZIP，请检查服务版本及运行状态');
+  const expected=Number(response.headers.get('Content-Length'));
+  const magic=[80,75,3,4];
+  let size=0;
+  const stream=response.body.pipeThrough(new TransformStream({
+   transform(chunk,controller){
+    for(let j=0;j<chunk.length&&size+j<4;j++){
+     if(chunk[j]!==magic[size+j])throw Error('ZIP 文件头无效');
+    }
+    size+=chunk.length;
+    if(expected)bundleButton.textContent='接收中 '+Math.floor(size*100/expected)+'%';
+    controller.enqueue(chunk);
+   },
+   flush(){if(size<22||(expected&&size!==expected))throw Error('ZIP 文件不完整，请重新导出')}
+  }));
+  if(handle){
+   await stream.pipeTo(await handle.createWritable());
+   status.textContent='已保存 '+handle.name;
+  }else{
+   const file=await new Response(stream,{headers:{'Content-Type':'application/zip'}}).blob();
+   const link=document.createElement('a');
+   link.download='litho_views.zip';link.href=URL.createObjectURL(file);
+   document.body.append(link);link.click();link.remove();
+   setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+   status.textContent='归档已交给浏览器下载 · '+(size/1048576).toFixed(1)+' MiB';
+  }
+ }catch(e){if(e.name!=='AbortError')alertError(Error('导出失败 · '+e.message))}
+ finally{bundleButton.disabled=saveZip.disabled=false;bundleButton.textContent=label}
+}
 const saveMat=$('saveMat');
 saveMat.hidden=typeof window.showSaveFilePicker!=='function';
 saveMat.onclick=async()=>{
@@ -448,7 +489,7 @@ async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
- for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled','true');
+ for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
  try{
   await json('/run',postBody());
   while(true){
@@ -468,7 +509,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
-  for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled',String(!result));
+  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
 function limits(a){

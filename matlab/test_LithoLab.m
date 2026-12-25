@@ -36,6 +36,21 @@ bundle=LithoLab('exportzip',r,'bulk',[3 4 5],fullfile(folder,'result.zip'));
 unzip(bundle,folder);
 saved=load(fullfile(folder,'data.mat'),'data');
 assert(isequaln(saved.data,r) && numel(dir(fullfile(folder,'*.txt')))==72);
+assert(numel(dir(fullfile(folder,'*.csv')))==5);
+info=jsondecode(fileread(fullfile(folder,'manifest.json')));
+assert(strcmp(info.schema,'LithoLab/2') && isequal(info.cursor_xyz(:),[3;4;5]));
+f=load(fullfile(folder,'fields.mat'),'fields');
+assert(isequaln(f.fields,LithoLab('fields',saved.data,info.source_index,5)));
+assert(info.parameters.full_development && strcmp(info.units.theta,'rad'));
+near(saved.data.interface_rp(:,end),r.layer_rp(:,end-1),0);
+near(saved.data.layer_ts(:,p.m),r.ts(r.aperture),0);
+near(saved.data.layer_rp(:,p.m),r.rp(r.aperture),0);
+near(saved.data.wave_import+saved.data.wave_zernike,r.wavefront,0);
+depth=dlmread(fullfile(folder,'depth.csv'),',',1,0);
+near(depth(:,1),r.z(:),1e-13);
+near(depth(:,3),reshape(mean(mean(r.bulk,1),2),[],1),1e-12);
+delete(fullfile(folder,'*.csv')); delete(fullfile(folder,'manifest.json'));
+delete(fullfile(folder,'fields.mat'));
 delete(bundle); delete(fullfile(folder,'data.mat'));
 assert(LithoLab('exporttxt',r,'bulk',[3 4 5],folder)==72);
 v=LithoLab('views',r,'bulk',[3 4 5]);
@@ -230,7 +245,16 @@ for j=find(p.sourceData(:)>0).'
     mixture=mixture+singleRay.bulk*r.source(j);
 end
 near(r.bulk,mixture,1e-12);
-disp('PASS   six mask choices and weighted TXT source sum');
+% Recover original complex fields from the saved optical basis.
+img=zeros(p.N); resist=img;
+for i=1:size(mapped.source_rays,1)
+    f=LithoLab('fields',mapped,i,2);
+    img=img+mapped.air_scale*sum(abs(f.air).^2,3);
+    resist=resist+mapped.bulk_scale*sum(abs(f.bulk).^2,3);
+end
+near(img,mapped.air,1e-12);
+near(resist,mapped.bulk(:,:,2),1e-12);
+disp('PASS   six mask choices, weighted TXT source sum and field recovery');
 
 x=[0 .2 .32 1]; y=[0 .4 .21 0]; rho=hypot(x,y);
 for k=1:37

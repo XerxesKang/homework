@@ -15,6 +15,7 @@ from scipy.io import loadmat
 from litholab.__main__ import (
     export_mat,
     export_text,
+    export_zip,
     matlab_archive,
     parse_settings,
     preview,
@@ -27,6 +28,7 @@ from litholab.optics import (
     aerial_bulk,
     fringe_modes,
     make_mask,
+    ray_fields,
     read_matrix,
     source_fields,
 )
@@ -147,10 +149,36 @@ class Development(unittest.TestCase):
         buf = BytesIO()
         export_text(buf, p, data, "bulk", 4, 2, 3, "all")
         with zipfile.ZipFile(buf) as files:
-            self.assertEqual(len(files.namelist()), 73)
+            self.assertEqual(len(files.namelist()), 80)
+            self.assertIsNone(files.testzip())
+            info = json.loads(files.read("manifest.json"))
+            self.assertEqual(info["cursor_xyz"], [3, 4, 5])
+            self.assertEqual(info["schema"], "LithoLab/2")
+            self.assertFalse(info["full_development"])
+            self.assertEqual(info["source_points"], 4)
+            self.assertEqual(info["parameters"]["polarization"], "s")
+            self.assertEqual(info["units"]["theta"], "rad")
+            summary = np.loadtxt(files.open("depth.csv"), delimiter=",", skiprows=1)
+            assert_allclose(summary[:, 0], data["z"])
+            assert_allclose(summary[:, 2], data["bulk"].mean(axis=(1, 2)))
+            assert_allclose(summary[:, -1], data["remaining"].mean(axis=(1, 2)))
+            assert_allclose(
+                summary[:, 7], np.isfinite(data["arrival"]).mean(axis=(1, 2))
+            )
+            sources = np.loadtxt(files.open("sources.csv"), delimiter=",", skiprows=1)
+            assert_allclose(sources[:, 1:], data["source_rays"])
+            f = loadmat(files.open("fields.mat"), simplify_cells=True)["fields"]
+            self.assertEqual(f["z_index"], 5)
+            self.assertEqual(f["weight"], data["source"].max())
             self.assertEqual(sum(k.endswith(".txt") for k in files.namelist()), 72)
             mat = loadmat(BytesIO(files.read("data.mat")), simplify_cells=True)["data"]
             assert_array_equal(mat["bulk"], data["bulk"].transpose(1, 2, 0))
+            assert_array_equal(mat["arrival"], data["arrival"].transpose(1, 2, 0))
+            assert_array_equal(mat["jones_img"], data["jones_img"])
+            assert_allclose(ray_fields(mat, z_index=5)["bulk"], f["bulk"])
+            assert_array_equal(
+                mat["layer_tp"][:, p.m - 1], mat["tp"].T[mat["aperture"].T.astype(bool)]
+            )
             assert_array_equal(mat["pupil"], data["pupil"])
             self.assertEqual(mat["params"]["model"], p.model)
             for name, plane in (
@@ -163,6 +191,63 @@ class Development(unittest.TestCase):
                 self.assertEqual(files.read(filename), single.getvalue())
                 assert_array_equal(np.loadtxt(files.open(filename)), plane)
             assert_array_equal(np.loadtxt(files.open("mask_X.txt")), data["mask"][3])
+
+    def test_replay_fields(self):
+        p = replace(
+            example(),
+            wave_data=[[0.12, -0.02], [0.09, 0.2]],
+            defocus=-105,
+            zernike=np.eye(37)[6] * 0.034,
+            m=3,
+            dz=60,
+        )
+        r = simulate(p)
+        assert_allclose(r["wave_import"] + r["wave_zernike"], r["wavefront"])
+        assert_allclose(
+            r["apodization"]
+            * np.exp(2j * np.pi * (r["wavefront"] + r["wave_defocus"])),
+            r["pupil"],
+        )
+        assert_allclose(
+            r["mask_spectrum"], np.fft.fftshift(np.fft.fft2(r["mask"])), atol=1e-10
+        )
+        self.assertEqual(
+            r["layer_rs"].shape, (np.count_nonzero(r["aperture"]), len(p.films))
+        )
+        for pol in ("s", "p"):
+            # With a semi-infinite substrate the last interface is the load.
+            assert_array_equal(r["interface_r" + pol][:, -1], r["layer_r" + pol][:, -2])
+            self.assertEqual(r["interface_t" + pol].shape[1], len(p.films) - 1)
+        for i in (1, 3, len(r["z"])):
+            air, bulk = 0, 0
+            for j in range(1, len(r["source_rays"]) + 1):
+                f = ray_fields(r, j, i)
+                air += r["air_scale"] * np.sum(abs(f["air"]) ** 2, axis=-1)
+                bulk += r["bulk_scale"] * np.sum(abs(f["bulk"]) ** 2, axis=-1)
+            assert_allclose(air, r["air"], atol=1e-12)
+            assert_allclose(bulk, r["bulk"][i - 1], atol=1e-12)
+        with self.assertRaises(ValueError):
+            ray_fields(r, 0, 1)
+
+    def test_single_ray_zip_and_cutoff(self):
+        p = Settings(N=16, Ns=1, NA=0.1, sigma_i=0, seconds=0, full_development=False)
+        r = simulate(p)
+        with tempfile.TemporaryDirectory() as folder:
+            path = export_zip(Path(folder) / "归档" / "run", p, r)
+            self.assertEqual(path.name, "run.zip")
+            with zipfile.ZipFile(path) as files:
+                data = loadmat(files.open("data.mat"), simplify_cells=True)["data"]
+                f = ray_fields(data, 1, 1)
+                assert_allclose(abs(f["air"])[:, :, 0] ** 2, r["air"], atol=1e-12)
+                s = np.loadtxt(files.open("depth.csv"), delimiter=",", skiprows=1)
+                self.assertTrue(np.isnan(s[1:, 8]).all())
+                self.assertTrue(
+                    np.isinf(np.loadtxt(files.open("arrival_XY.txt"))).all()
+                )
+            prev = path.read_bytes()
+            with self.assertRaises(ValueError):
+                export_zip(path, p, r, "air", (0, 2, 2))
+            self.assertEqual(prev, path.read_bytes())
 
     def test_models(self):
         p = example()

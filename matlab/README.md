@@ -39,9 +39,25 @@ s = load(path,'data');
 disp(s.data.params)
 ```
 
+## 完整归档 ZIP
+
+结果窗口点击「完整 ZIP」保存 80 份文件，包括完整结构体、单光源复电场、逐深度统计等 5 张 CSV 表、72 份 TXT 和参数清单。脚本指定截面时采用从 1 开始的索引，传入 `[]` 可使用默认截面。
+
+```matlab
+p = LithoLab('defaults');
+r = LithoLab('simulate',p);
+path = LithoLab('exportzip',r,'bulk',[48 48 18],fullfile('results','run01.zip'));
+unzip(path,fullfile('results','run01'));
+s = load(fullfile('results','run01','data.mat'),'data');
+f = LithoLab('fields',s.data,1,18);
+Ez = f.bulk(:,:,3);
+```
+
+两版采用统一的 [LithoLab/2 归档格式](../docs/exports.md)，可根据保存的光学数据恢复任意有效光源点、任意已采样深度的复电场。脚本会替换同名归档。
+
 ## TXT 导出与显影模型
 
-结果区的「当前 TXT」可选择 XY、XZ、YZ 或二维图的 X、Y 剖面。「TXT + MAT」将 72 份数值文件与完整结构体 `data.mat` 合并到指定 ZIP 中。脚本可用 `LithoLab('exportzip',r,'bulk',[ix iy iz],'result.zip')`，同名包会被替换。也可调用 `LithoLab('exporttxt',r,'bulk',[ix iy iz],folder)`，目录需已存在，脚本写入会覆盖同名文件。坐标和单位在首行注释中。
+结果区的「当前 TXT」可选择 XY、XZ、YZ 或二维图的 X、Y 剖面。只需 TXT 时也可调用 `LithoLab('exporttxt',r,'bulk',[ix iy iz],folder)`，目录需已存在，脚本写入会覆盖同名文件。坐标和单位在首行注释中。
 
 在 Wafer 侧选择「显影速率模型」，或设置 `p.model='ENHANCED MACK'`。独立计算曲线可用 `rate=LithoLab('rate',linspace(1,0,101),p)`。默认 ENHANCED NORCH 保留原公式。参见[四种模型的公式和标定说明](../README.md#显影速率模型)。
 

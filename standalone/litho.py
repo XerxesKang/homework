@@ -202,6 +202,8 @@ class Stack:
     phase: np.ndarray  # single pass propagation, 1 for half-spaces
     r: np.ndarray  # effective reflection at each bottom
     t: np.ndarray  # forward field at each top relative to incident wave
+    interface_r: np.ndarray
+    interface_t: np.ndarray
 
 
 def film_stack(pol, theta, n, k, d, wavelength):
@@ -257,7 +259,7 @@ def film_stack(pol, theta, n, k, d, wavelength):
         t[i + 1] = tij[i] / denom
     for j in range(1, len(n)):
         t[j] *= t[j - 1] * phase[j - 1]
-    return Stack(angles, kz, 2 * kz.imag, phase, r, t)
+    return Stack(angles, kz, 2 * kz.imag, phase, r, t, fij, tij)
 
 
 def E_trans_coeff_eff(
@@ -487,18 +489,16 @@ def _spectra(mask, x, sx, sy, rows, cols):
             yield fft2(mask * ex[i] * ey[j, :, None])[rows, cols]
 
 
-def _film_transfer(s, p_stack, layer, z, d, phi):
+def _film_transfer(angle, kz, ts, tp, rs, rp, z, d, phi):
     """Return xyz response to s,p at each depth and active frequency."""
     c, sn = np.cos(phi), np.sin(phi)
-    angle = s.theta[layer]
-    kz = s.kz[layer]
     down = np.exp(1j * z[:, None] * kz)
     up = np.exp(
         1j * (2 * d - z[:, None]) * kz
     )  # avoids multiplying zero by exp(+large)
-    es = s.t[layer] * (down + s.r[layer] * up)
-    ep = p_stack.t[layer] * (down + p_stack.r[layer] * up)
-    ez = p_stack.t[layer] * (down - p_stack.r[layer] * up)
+    es = ts * (down + rs * up)
+    ep = tp * (down + rp * up)
+    ez = tp * (down - rp * up)
     radial = -np.cos(angle) * ep
     return np.stack(
         (
@@ -527,6 +527,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     x, mask = make_mask(p)
     source, sx, sy, js = source_fields(p)
     weights = source["source"]
+    # Column-major active coordinates match MATLAB find() in both archives.
+    source_order = np.lexsort(np.nonzero(weights))
+    source_rays = np.column_stack((sx, sy, weights[weights > 0], js))[source_order]
     js = js * np.sqrt(weights[weights > 0, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
@@ -540,19 +543,25 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     fx, fy = cols * df, rows * df
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
-    wave = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    zernike = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    imported = np.zeros_like(zernike)
     if p.wave_data:
         # Endpoints span the normalized pupil. Array axes are Y, X.
         uv = np.stack([fy, fx]) * w / p.NA
         coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
-        wave += map_coordinates(np.asarray(p.wave_data), coords, order=1, mode="nearest")
-    pupil = np.sqrt(obj[:, 2, 2] / img[:, 2, 2]) * np.exp(
-        2j * np.pi * (n[0] * p.defocus * (1 - img[:, 2, 2]) / w + wave)
-    )
+        imported = map_coordinates(
+            np.asarray(p.wave_data), coords, order=1, mode="nearest"
+        )
+    wave = zernike + imported
+    apodization = np.sqrt(obj[:, 2, 2] / img[:, 2, 2])
+    defocus = n[0] * p.defocus * (1 - img[:, 2, 2]) / w
+    pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s, pp = [film_stack(pol, angle, n, k, d, w) for pol in ("s", "p")]
-    transfer = _film_transfer(s, pp, m, z, d[m], phi)
+    transfer = _film_transfer(
+        s.theta[m], s.kz[m], s.t[m], pp.t[m], s.r[m], pp.r[m], z, d[m], phi
+    )
     # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
     size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
     bulk = np.zeros((len(z), size, size))
@@ -584,8 +593,39 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         result[aperture] = values
         return result
 
+    order = np.lexsort((rows, cols))
+    ns = len(weights)
     return {
         **source,
+        "source_axis": np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1),
+        "source_rays": source_rays,
+        "mask_axis": x,
+        "mask_spectrum": np.fft.fftshift(fft2(mask)),
+        "y": x * p.mag,
+        "fft_size": size,
+        "aperture": aperture,
+        "pupil_rays": np.column_stack((fx, fy))[order],
+        "jones_obj": np.moveaxis(obj[order], 0, -1),
+        "jones_img": np.moveaxis(img[order], 0, -1),
+        "wave_zernike": grid(zernike),
+        "wave_import": grid(imported),
+        "wave_defocus": grid(defocus),
+        "apodization": grid(apodization),
+        "air_scale": n[0],
+        "bulk_scale": abs(n[m] + 1j * k[m]),
+        "interface_rs": s.interface_r.T[order],
+        "interface_rp": pp.interface_r.T[order],
+        "interface_ts": s.interface_t.T[order],
+        "interface_tp": pp.interface_t.T[order],
+        "layer_theta": s.theta.T[order],
+        "layer_kz": s.kz.T[order],
+        "layer_alpha": s.alpha.T[order],
+        "layer_phase": s.phase.T[order],
+        "layer_ts": s.t.T[order],
+        "layer_tp": pp.t.T[order],
+        "layer_rs": s.r.T[order],
+        "layer_rp": pp.r.T[order],
+        "kz": grid(s.kz[m]),
         "wavefront": grid(wave),
         "mask": mask,
         "pupil": grid(pupil),
@@ -605,8 +645,72 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     }
 
 
+def ray_fields(data, source_index=None, z_index=None):
+    """Recover one weighted coherent ray on the full grid, from either MAT or Python.
+
+    Both indices are one-based. XYZ is the last dimension. With source weight
+    already included, sum scale * abs(E)**2 over sources and components.
+    """
+    rays = np.reshape(data["source_rays"], (-1, 6))
+    z = np.ravel(data["z"])
+    if source_index is None:
+        source_index = int(rays[:, 2].argmax()) + 1
+    if z_index is None:
+        z_index = (len(z) + 1) // 2
+    if not (
+        isinstance(source_index, (int, np.integer))
+        and isinstance(z_index, (int, np.integer))
+        and 1 <= source_index <= len(rays)
+        and 1 <= z_index <= len(z)
+    ):
+        raise ValueError("光源点或深度编号越界，编号从 1 开始")
+    sx, sy, weight, *incident = rays[source_index - 1]
+    coord = np.ravel(data["mask_axis"])
+    mask = data["mask"]
+    illumination_phase = sx * coord[None, :] + sy * coord[:, None]
+    spectrum = np.fft.fftshift(fft2(mask * np.exp(2j * np.pi * illumination_phase)))
+    # Work in the saved, column-major pupil order (including single-ray pupils).
+    col, row = np.nonzero(data["aperture"].T)
+    idx = row, col
+    obj = data["jones_obj"].reshape(3, 3, -1)
+    img = data["jones_img"].reshape(3, 3, -1)
+    amplitude = spectrum[idx] * np.sqrt(weight) * data["pupil"][idx]
+    field = np.einsum("jif,j->if", obj, incident) * amplitude
+    projected = np.einsum("ijf,jf->if", img, field)
+    fx, fy = np.reshape(data["pupil_rays"], (-1, 2)).T
+    phi = np.arctan2(fy, fx)
+    c, sn = np.cos(phi), np.sin(phi)
+    px, py = field[:2]
+    sp = np.array([-sn * px + c * py, -c * px - sn * py])
+    transfer = _film_transfer(
+        *(data[key][idx] for key in ("theta", "kz", "ts", "tp", "rs", "rp")),
+        z[z_index - 1 : z_index],
+        z[-1],
+        phi,
+    )
+    xyz = np.einsum("cpf,pf->cf", transfer[0], sp)
+
+    def spatial(values):
+        grid = np.zeros((*mask.shape, 3), complex)
+        grid[idx] = values.T
+        return ifft2(np.fft.ifftshift(grid, axes=(0, 1)), axes=(0, 1))
+
+    return {
+        "source_index": source_index,
+        "z_index": z_index,
+        "z_nm": z[z_index - 1],
+        "weight": weight,
+        "spectrum": spectrum,
+        "sp": sp.T,
+        "air": spatial(projected),
+        "bulk": spatial(xyz),
+    }
+
+
 # process.py
 """Exposure, post-exposure bake and positive-tone dissolution."""
+
+import time
 
 import numpy as np
 import skfmm
@@ -725,6 +829,7 @@ PROCESS_FIELDS = {
 
 def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     """Volumes are (z,y,x) in nm. previous is a read-only (Settings, result) pair."""
+    started = time.perf_counter()
     if p is None:
         p = Settings()
     p.validate()
@@ -765,7 +870,309 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         None if p.full_development else data["rate"],
         spacing,
     )
+    data["solver"] = "scikit-fmm order 1"
+    data["timeLimit"] = np.inf if limit is None else limit
+    data["elapsed"] = time.perf_counter() - started
     return data
+
+
+# export.py
+"""Numerical archives, portable run bundles and GUI planes."""
+
+import json
+import shutil
+import tempfile
+import zipfile
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+from scipy.io import savemat
+
+
+def archive(file, p, result):
+    np.savez(file, settings=json.dumps(asdict(p)), **result)
+
+
+def matlab_archive(file, p, data):
+    """MATLAB volume order (y,x,z) and Jones array order (2,2,ray)."""
+    result = {}
+    for key, value in data.items():
+        value = np.asarray(value)
+        if key == "jones":
+            # The Python source order is row-major, MATLAB find is column-major.
+            row, col = np.nonzero(data["source"])
+            value = value[np.lexsort((row, col))]
+        if value.ndim == 3 and key not in ("jones_obj", "jones_img"):
+            value = np.moveaxis(value, 0, -1)
+        result[key] = value
+    result["params"] = asdict(p)
+    result["settings_json"] = json.dumps(result["params"])
+    savemat(file, {"data": result}, appendmat=False)
+
+
+def _write_file(path, suffix, writer):
+    path = Path(path).expanduser()
+    if not path.suffix:
+        path = path.with_suffix(suffix)
+    if path.suffix.lower() != suffix:
+        raise ValueError(f"请指定 {suffix} 文件")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with tmp.open("wb") as out:
+            writer(out)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path.absolute()
+
+
+def export_mat(path, p, data):
+    """Write an existing simulation to a MAT file, creating its parent folders."""
+    return _write_file(path, ".mat", lambda f: matlab_archive(f, p, data))
+
+
+def planes_for(p, data, key, depth, column, row):
+    """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
+    if key not in VIEW_KEYS:
+        raise ValueError("无效显示量")
+    values = np.angle(data["pupil"]) if key == "pupil_angle" else data[key]
+    if values.ndim == 3:
+        planes = (values[depth], values[:, row, :], values[:, :, column])
+    elif values.ndim == 2:
+        if key not in ("source", "jx", "jy", "jz", "mask", "air", "height"):
+            radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
+            area = slice(p.N // 2 - radius, p.N // 2 + radius + 1)
+            values = values[area, area]
+        if key == "theta":
+            values = np.rad2deg(values.real)
+        elif np.iscomplexobj(values):
+            values = np.abs(values)
+        planes = (values, values[row, :], values[:, column])
+    else:
+        raise ValueError("无效视图")
+    return planes
+
+
+def view(p, data, key, depth, column, row):
+    planes = planes_for(p, data, key, depth, column, row)
+    return np.concatenate([v.ravel() for v in planes]).astype("<f4")
+
+
+SOURCE_KEYS = ("source", "jx", "jy", "jz")
+PUPIL_KEYS = (
+    "pupil",
+    "pupil_angle",
+    "wavefront",
+    "jones_zx",
+    "ts",
+    "tp",
+    "rs",
+    "rp",
+    "theta",
+    "alpha",
+    "phase",
+)
+VIEW_KEYS = (
+    SOURCE_KEYS
+    + PUPIL_KEYS
+    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+)
+UNITS = {
+    "pupil_angle": "rad",
+    "wavefront": "waves",
+    "theta": "deg",
+    "alpha": "1/nm",
+    "air": "relative",
+    "bulk": "relative",
+    "rate": "nm/s",
+    "arrival": "s",
+    "height": "nm",
+}
+
+
+def text_views(p, data, key, depth, column, row):
+    if key not in VIEW_KEYS or not 0 <= depth < len(data["z"]):
+        raise ValueError("无效视图或深度")
+    coord, unit = data["x"], "nm"
+    if key in SOURCE_KEYS:
+        n = len(data["source"])
+        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
+    elif key in PUPIL_KEYS:
+        radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
+        coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
+    elif key == "mask":
+        coord = coord / p.mag
+    if column is None:
+        column = row = int(np.argmin(abs(coord)))
+    if not (0 <= column < len(coord) and 0 <= row < len(coord)):
+        raise ValueError("截面超出网格")
+    planes = planes_for(p, data, key, depth, column, row)
+    names = ("XY", "XZ", "YZ") if planes[1].ndim == 2 else ("XY", "X", "Y")
+    step = coord[1] - coord[0] if len(coord) > 1 else 0
+    z = data["z"]
+    for name, values in zip(names, planes):
+        header = (
+            f"{key} {name} value_unit={UNITS.get(key, '1')} "
+            f"xy_unit={unit} xy_start={coord[0]:.17g} xy_step={step:.17g} "
+            f"x={coord[column]:.17g} y={coord[row]:.17g}"
+        )
+        if names[1] == "XZ":
+            header += (
+                f" z_nm={z[depth]:.17g} z_start_nm={z[0]:.17g} dz_nm={z[1] - z[0]:.17g}"
+            )
+        yield name, header, np.atleast_2d(values)
+
+
+def export_text(file, p, data, key, depth, column, row, part):
+    if key not in VIEW_KEYS:
+        raise ValueError("无效显示量")
+    if part == "all":
+        # Validate indices before creating any large temporary files.
+        next(text_views(p, data, key, depth, column, row))
+        with zipfile.ZipFile(
+            file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as archive_file:
+            _write_supplements(archive_file, p, data, key, depth, column, row)
+            # scipy patches MAT element lengths by seeking, unlike a ZIP stream.
+            with tempfile.TemporaryFile() as mat:
+                matlab_archive(mat, p, data)
+                mat.seek(0)
+                with archive_file.open("data.mat", "w", force_zip64=True) as out:
+                    shutil.copyfileobj(mat, out)
+            for metric in VIEW_KEYS:
+                same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
+                    metric in PUPIL_KEYS
+                ) == (key in PUPIL_KEYS)
+                for name, header, values in text_views(
+                    p, data, metric, depth, column if same else None, row
+                ):
+                    with archive_file.open(f"{metric}_{name}.txt", "w") as out:
+                        np.savetxt(out, values, fmt="%.17g", header=header)
+        return "litho_views.zip"
+    for name, header, values in text_views(p, data, key, depth, column, row):
+        if name == part:
+            np.savetxt(file, values, fmt="%.17g", header=header)
+            return f"{key}_{name}.txt"
+    raise ValueError("无效截面")
+
+
+def export_zip(path, p, data, key="bulk", indices=None):
+    """Save a run bundle. Optional (x,y,z) view indices are one-based, like MATLAB."""
+    if indices is None:
+        # The default image cursor is the sample nearest the optical axis.
+        plane, *_ = planes_for(p, data, key, 0, 0, 0)
+        mid = (len(plane) + 1) // 2
+        indices = (mid, mid, (len(data["z"]) + 1) // 2)
+    x, y, z = indices
+    return _write_file(
+        path, ".zip", lambda f: export_text(f, p, data, key, z - 1, x - 1, y - 1, "all")
+    )
+
+
+def _depth_summary(data):
+    """Preserve the distinction between unseen voxels and later arrival times."""
+    for i, depth in enumerate(data["z"]):
+        light = data["bulk"][i]
+        times = data["arrival"][i]
+        known = times[np.isfinite(times)]
+        yield (
+            depth,
+            light.min(),
+            light.mean(),
+            light.max(),
+            data["latent"][i].mean(),
+            data["peb"][i].mean(),
+            data["rate"][i].mean(),
+            known.size / times.size,
+            known.mean() if known.size else np.nan,
+            data["remaining"][i].mean(),
+        )
+
+
+def _write_supplements(bundle, p, data, key, depth, column, row):
+    fields = ray_fields(data, z_index=depth + 1)
+    with tempfile.TemporaryFile() as tmp:
+        savemat(tmp, {"fields": fields}, appendmat=False)
+        tmp.seek(0)
+        with bundle.open("fields.mat", "w") as out:
+            shutil.copyfileobj(tmp, out)
+
+    rays = data["source_rays"]
+    # Small, readable run settings. Full matrices retain their shape in data.params.
+    controls = {k: v for k, v in vars(p).items() if not isinstance(v, tuple)}
+    manifest = {
+        "schema": "LithoLab/2",
+        "producer": "Python",
+        "parameters": controls,
+        "units": {
+            "length": "nm",
+            "frequency": "1/nm",
+            "wavefront": "waves",
+            "theta": "rad",
+            "kz": "rad/nm",
+            "alpha": "1/nm",
+            "rate": "nm/s",
+            "arrival": "s",
+            "intensity": "relative",
+        },
+        "solver": data["solver"],
+        "elapsed_s": data["elapsed"],
+        "model": p.model,
+        "full_development": p.full_development,
+        "seconds": p.seconds,
+        "unknown_arrival": "Inf",
+        "grid_yxz": [p.N, p.N, len(data["z"])],
+        "dx_nm": p.dx,
+        "dz_nm": data["z"][1],
+        "wavelength_nm": p.wavelength,
+        "target_layer": p.m,
+        "fft_size": data["fft_size"],
+        "source_points": len(rays),
+        "pupil_points": len(data["pupil_rays"]),
+        "index_base": 1,
+        "view": key,
+        "cursor_xyz": [int(column) + 1, int(row) + 1, int(depth) + 1],
+        "source_index": fields["source_index"],
+        "z_nm": fields["z_nm"],
+        "volume_axes": "y,x,z",
+        "field_axes": "y,x,component",
+        "layer_axes": "pupil_ray,medium",
+        "ray_order": "column-major",
+        "field_weight": "sqrt(weight) included",
+        "settings": "data.mat/data.params",
+    }
+    bundle.writestr("manifest.json", json.dumps(manifest, indent=2, allow_nan=False))
+
+    def csv(name, header, a):
+        with bundle.open(name + ".csv", "w") as out:
+            np.savetxt(out, a, header=header, comments="", delimiter=",", fmt="%.17g")
+
+    csv(
+        "sources",
+        "index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez",
+        np.column_stack((np.arange(1, len(rays) + 1), rays)),
+    )
+    csv(
+        "films",
+        "layer,n,kappa,thickness_nm",
+        np.column_stack((np.arange(1, len(p.films) + 1), p.films)),
+    )
+    csv(
+        "zernike",
+        "fringe,n,m,waves",
+        np.column_stack((np.arange(1, 38), fringe_modes(), p.zernike)),
+    )
+    m = np.linspace(0, 1, 1001)
+    csv("rate_curve", "m,rate_nm_s", np.column_stack((m, development_rate(m, p))))
+    csv(
+        "depth",
+        "z_nm,bulk_min,bulk_mean,bulk_max,latent_mean,peb_mean,"
+        "rate_mean_nm_s,arrival_finite_fraction,arrival_finite_mean_s,remaining_fraction",
+        list(_depth_summary(data)),
+    )
 
 
 # __main__.py
@@ -778,14 +1185,12 @@ import tempfile
 import threading
 import time
 import webbrowser
-import zipfile
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
-from scipy.io import savemat
 
 HTML = r'''<!doctype html>
 <html lang="zh-CN">
@@ -892,6 +1297,14 @@ figcaption{margin-top:5px}
 #readout{font-variant-numeric:tabular-nums;white-space:nowrap}
 #metric{max-width:150px}
 #stats{margin-right:auto}
+#txtTools{justify-content:flex-start;gap:8px;padding:12px;background:white;border:1px solid var(--line);border-radius:12px}
+#txtTools :is(button,select,a){font-size:13px;padding:6px 10px}
+#allTxt{background:#2349c6;color:white;border-color:transparent}
+#allTxt:hover{background:#19399f}
+#txtTools small{overflow-wrap:anywhere}
+#txtTools .summary{flex-basis:100%}
+#matStatus:empty{display:none}
+#txtPart{margin-left:auto}
 @media(max-width:1100px){main{grid-template-columns:285px minmax(0,1fr)}#tabs span{display:none}}
 @media(max-width:680px){header{gap:5px}header a,#run{padding:6px 4px}header .brand{font-size:14px}header svg{display:none}#groups{position:sticky;top:0;background:white;z-index:2}.minis{max-width:295px}aside{max-height:42vh}}
 </style>
@@ -931,10 +1344,14 @@ figcaption{margin-top:5px}
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
 <div class="title" id="txtTools" hidden>
-<button id="saveMat" type="button" hidden>MAT 另存为…</button><small id="matStatus" role="status"></small>
+<button type="button" id="allTxt">下载完整归档 ZIP</button>
+<button id="saveZip" type="button" hidden>ZIP 另存为…</button>
+<button id="saveMat" type="button" hidden>MAT 另存为…</button>
 <select id="txtPart" aria-label="导出截面"></select>
-<a id="txt" download>导出当前 TXT</a><button type="button" id="allTxt">全部 TXT + MAT · ZIP</button>
-<small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
+<a id="txt" download>导出当前 TXT</a>
+<small class="summary">归档包含完整体数据、各层复系数、当前深度的最强光源点复电场、5 份 CSV、72 份 TXT 和清单。</small>
+<small id="matStatus" role="status"></small>
+</div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
 <article id="plots" hidden>
@@ -968,7 +1385,7 @@ const stages=[
  ['光源',{source:'光源权重',jx:'Jones · X',jy:'Jones · Y',jz:'Jones · Z'},'归一化光源坐标。颜色代表权重，箭头表示偏振在 XY 平面的投影。'],
  ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
  ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
- ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。复相位保留在 NPZ 中。'],
+ ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。各层复数系数保留在完整归档、MAT 和 NPZ 中。'],
  ['空间像',{air:'空间像强度'},'三分量电场的模方相加，再对所有光源点做非相干平均。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
  ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
@@ -1188,30 +1605,59 @@ async function json(url,options){
  return data;
 }
 const bundleButton=$('allTxt');
-bundleButton.onclick=async()=>{
+const saveZip=$('saveZip');
+saveZip.hidden=typeof window.showSaveFilePicker!=='function';
+bundleButton.onclick=()=>downloadBundle(false);
+saveZip.onclick=()=>downloadBundle(true);
+async function downloadBundle(choosePath){
  if(busy||!result||bundleButton.disabled)return;
- bundleButton.disabled=true;
+ const url=bundleButton.dataset.url,status=$('matStatus');
+ bundleButton.disabled=saveZip.disabled=true;
  $('err').hidden=true;
+ status.textContent='';
  const label=bundleButton.textContent;
- bundleButton.textContent='正在打包…';
  try{
-  const response=await fetch(bundleButton.dataset.url,{cache:'no-store'});
+  const handle=choosePath?await window.showSaveFilePicker({
+   suggestedName:'litho_views.zip',excludeAcceptAllOption:true,
+   types:[{description:'完整仿真归档',accept:{'application/zip':['.zip']}}]
+  }):null;
+  if(handle&&!handle.name.toLowerCase().endsWith('.zip'))throw Error('请指定 .zip 文件');
+  bundleButton.textContent='正在打包…';
+  const response=await fetch(url,{cache:'no-store'});
   const type=response.headers.get('Content-Type')||'';
   if(type.includes('json')){
    const error=await response.json();
    throw Error(error.message||'服务返回了 JSON，请重新运行模拟');
   }
-  if(!response.ok||!type.includes('application/zip'))throw Error('未收到 ZIP，请检查服务版本及运行状态');
-  const file=await response.blob();
-  const magic=new Uint8Array(await file.slice(0,4).arrayBuffer());
-  if(magic.join(',')!=='80,75,3,4')throw Error('压缩包文件头无效，请重新导出');
-  const link=document.createElement('a');
-  link.download='litho_views.zip';link.href=URL.createObjectURL(file);
-  document.body.append(link);link.click();link.remove();
-  setTimeout(()=>URL.revokeObjectURL(link.href),60000);
- }catch(e){alertError(Error('导出失败 · '+e.message))}
- finally{bundleButton.disabled=false;bundleButton.textContent=label}
-};
+  if(!response.ok||!response.body||!type.includes('application/zip'))throw Error('未收到 ZIP，请检查服务版本及运行状态');
+  const expected=Number(response.headers.get('Content-Length'));
+  const magic=[80,75,3,4];
+  let size=0;
+  const stream=response.body.pipeThrough(new TransformStream({
+   transform(chunk,controller){
+    for(let j=0;j<chunk.length&&size+j<4;j++){
+     if(chunk[j]!==magic[size+j])throw Error('ZIP 文件头无效');
+    }
+    size+=chunk.length;
+    if(expected)bundleButton.textContent='接收中 '+Math.floor(size*100/expected)+'%';
+    controller.enqueue(chunk);
+   },
+   flush(){if(size<22||(expected&&size!==expected))throw Error('ZIP 文件不完整，请重新导出')}
+  }));
+  if(handle){
+   await stream.pipeTo(await handle.createWritable());
+   status.textContent='已保存 '+handle.name;
+  }else{
+   const file=await new Response(stream,{headers:{'Content-Type':'application/zip'}}).blob();
+   const link=document.createElement('a');
+   link.download='litho_views.zip';link.href=URL.createObjectURL(file);
+   document.body.append(link);link.click();link.remove();
+   setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+   status.textContent='归档已交给浏览器下载 · '+(size/1048576).toFixed(1)+' MiB';
+  }
+ }catch(e){if(e.name!=='AbortError')alertError(Error('导出失败 · '+e.message))}
+ finally{bundleButton.disabled=saveZip.disabled=false;bundleButton.textContent=label}
+}
 const saveMat=$('saveMat');
 saveMat.hidden=typeof window.showSaveFilePicker!=='function';
 saveMat.onclick=async()=>{
@@ -1237,7 +1683,7 @@ async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
- for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled','true');
+ for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
  try{
   await json('/run',postBody());
   while(true){
@@ -1257,7 +1703,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
-  for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled',String(!result));
+  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
 function limits(a){
@@ -1424,43 +1870,6 @@ json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5
 '''
 
 
-def archive(file, p, result):
-    np.savez(file, settings=json.dumps(asdict(p)), **result)
-
-
-def matlab_archive(file, p, data):
-    """MATLAB volume order (y,x,z) and Jones array order (2,2,ray)."""
-    result = {}
-    for key, value in data.items():
-        if key == "jones":
-            # The Python source order is row-major, MATLAB find is column-major.
-            row, col = np.nonzero(data["source"])
-            value = value[np.lexsort((row, col))]
-        result[key] = np.moveaxis(value, 0, -1) if value.ndim == 3 else value
-    result["params"] = asdict(p)
-    result["settings_json"] = json.dumps(result["params"])
-    savemat(file, {"data": result}, appendmat=False)
-
-
-def export_mat(path, p, data):
-    """Write an existing simulation to a MAT file, creating its parent folders."""
-    path = Path(path).expanduser()
-    if not path.suffix:
-        path = path.with_suffix(".mat")
-    if path.suffix.lower() != ".mat":
-        raise ValueError("请指定 .mat 文件")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-    try:
-        with tmp.open("wb") as out:
-            matlab_archive(out, p, data)
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return path.absolute()
-
-
 def arrows(data):
     y, x = np.nonzero(data["source"])
     x, y = x[:: max(1, len(x) // 180)], y[:: max(1, len(y) // 180)]
@@ -1552,128 +1961,6 @@ class Experiment:
             }
         except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI
             self.status = {"state": "error", "message": str(exc)}
-
-
-def planes_for(p, data, key, depth, column, row):
-    """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
-    if key == "jones":
-        raise ValueError("请选择光源 X、Y 或 Z 分量")
-    values = np.angle(data["pupil"]) if key == "pupil_angle" else data[key]
-    if values.ndim == 3:
-        planes = (values[depth], values[:, row, :], values[:, :, column])
-    elif values.ndim == 2:
-        if key not in ("source", "jx", "jy", "jz", "mask", "air", "height"):
-            radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
-            area = slice(p.N // 2 - radius, p.N // 2 + radius + 1)
-            values = values[area, area]
-        if key == "theta":
-            values = np.rad2deg(values.real)
-        elif np.iscomplexobj(values):
-            values = np.abs(values)
-        planes = (values, values[row, :], values[:, column])
-    else:
-        raise ValueError("无效视图")
-    return planes
-
-
-def view(p, data, key, depth, column, row):
-    planes = planes_for(p, data, key, depth, column, row)
-    return np.concatenate([v.ravel() for v in planes]).astype("<f4")
-
-
-SOURCE_KEYS = ("source", "jx", "jy", "jz")
-PUPIL_KEYS = (
-    "pupil",
-    "pupil_angle",
-    "wavefront",
-    "jones_zx",
-    "ts",
-    "tp",
-    "rs",
-    "rp",
-    "theta",
-    "alpha",
-    "phase",
-)
-VIEW_KEYS = (
-    SOURCE_KEYS
-    + PUPIL_KEYS
-    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
-)
-UNITS = {
-    "pupil_angle": "rad",
-    "wavefront": "waves",
-    "theta": "deg",
-    "alpha": "1/nm",
-    "air": "relative",
-    "bulk": "relative",
-    "rate": "nm/s",
-    "arrival": "s",
-    "height": "nm",
-}
-
-
-def text_views(p, data, key, depth, column, row):
-    if key not in VIEW_KEYS or not 0 <= depth < len(data["z"]):
-        raise ValueError("无效视图或深度")
-    coord, unit = data["x"], "nm"
-    if key in SOURCE_KEYS:
-        n = len(data["source"])
-        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
-    elif key in PUPIL_KEYS:
-        radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
-        coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
-    elif key == "mask":
-        coord = coord / p.mag
-    if column is None:
-        column = row = int(np.argmin(abs(coord)))
-    if not (0 <= column < len(coord) and 0 <= row < len(coord)):
-        raise ValueError("截面超出网格")
-    planes = planes_for(p, data, key, depth, column, row)
-    names = ("XY", "XZ", "YZ") if planes[1].ndim == 2 else ("XY", "X", "Y")
-    step = coord[1] - coord[0] if len(coord) > 1 else 0
-    z = data["z"]
-    for name, values in zip(names, planes):
-        header = (
-            f"{key} {name} value_unit={UNITS.get(key, '1')} "
-            f"xy_unit={unit} xy_start={coord[0]:.17g} xy_step={step:.17g} "
-            f"x={coord[column]:.17g} y={coord[row]:.17g}"
-        )
-        if names[1] == "XZ":
-            header += (
-                f" z_nm={z[depth]:.17g} z_start_nm={z[0]:.17g} dz_nm={z[1] - z[0]:.17g}"
-            )
-        yield name, header, np.atleast_2d(values)
-
-
-def export_text(file, p, data, key, depth, column, row, part):
-    if key not in VIEW_KEYS:
-        raise ValueError("无效显示量")
-    if part == "all":
-        with zipfile.ZipFile(
-            file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
-        ) as archive_file:
-            # scipy patches MAT element lengths by seeking, unlike a ZIP stream.
-            with tempfile.TemporaryFile() as mat:
-                matlab_archive(mat, p, data)
-                mat.seek(0)
-                with archive_file.open("data.mat", "w", force_zip64=True) as out:
-                    shutil.copyfileobj(mat, out)
-            for metric in VIEW_KEYS:
-                same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
-                    metric in PUPIL_KEYS
-                ) == (key in PUPIL_KEYS)
-                for name, header, values in text_views(
-                    p, data, metric, depth, column if same else None, row
-                ):
-                    with archive_file.open(f"{metric}_{name}.txt", "w") as out:
-                        np.savetxt(out, values, fmt="%.17g", header=header)
-        return "litho_views.zip"
-    for name, header, values in text_views(p, data, key, depth, column, row):
-        if name == part:
-            np.savetxt(file, values, fmt="%.17g", header=header)
-            return f"{key}_{name}.txt"
-    raise ValueError("无效截面")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1783,6 +2070,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"message": str(exc)}, 400)
         except (ConnectionResetError, BrokenPipeError):
             return
+        except OSError as exc:
+            return self.reply({"message": f"读写失败，请检查可用磁盘空间和权限 · {exc}"}, 500)
 
     def do_GET(self):
         self.dispatch()
@@ -1795,7 +2084,7 @@ def main():
     parser = argparse.ArgumentParser(description="计算光刻 · 本地工作台")
     parser.add_argument("--full", action="store_true", help="使用 All.m 的采样参数")
     parser.add_argument(
-        "--output", type=Path, help="直接计算并保存 NPZ 或 MAT，跳过界面"
+        "--output", type=Path, help="直接计算并保存 ZIP、NPZ 或 MAT，跳过界面"
     )
     parser.add_argument("--until", type=float, help="仅计算到指定显影时间（秒）")
     parser.add_argument("--no-browser", action="store_true", help="只启动本地服务器")
@@ -1811,7 +2100,9 @@ def main():
                 print(stage, i, "/", n, flush=True)
 
         result = simulate(p, report)
-        if args.output.suffix.lower() == ".mat":
+        if args.output.suffix.lower() == ".zip":
+            export_zip(args.output, p, result)
+        elif args.output.suffix.lower() == ".mat":
             export_mat(args.output, p, result)
         else:
             with args.output.open("wb") as f:

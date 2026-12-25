@@ -7,16 +7,22 @@ import tempfile
 import threading
 import time
 import webbrowser
-import zipfile
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
-from scipy.io import savemat
 
 if __package__:
+    from .export import (
+        archive,
+        export_mat,
+        export_text,
+        export_zip,
+        matlab_archive,
+        view,
+    )
     from .optics import (
         FULL,
         Settings,
@@ -28,43 +34,6 @@ if __package__:
     from .process import simulate
 
 HTML = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
-
-
-def archive(file, p, result):
-    np.savez(file, settings=json.dumps(asdict(p)), **result)
-
-
-def matlab_archive(file, p, data):
-    """MATLAB volume order (y,x,z) and Jones array order (2,2,ray)."""
-    result = {}
-    for key, value in data.items():
-        if key == "jones":
-            # The Python source order is row-major, MATLAB find is column-major.
-            row, col = np.nonzero(data["source"])
-            value = value[np.lexsort((row, col))]
-        result[key] = np.moveaxis(value, 0, -1) if value.ndim == 3 else value
-    result["params"] = asdict(p)
-    result["settings_json"] = json.dumps(result["params"])
-    savemat(file, {"data": result}, appendmat=False)
-
-
-def export_mat(path, p, data):
-    """Write an existing simulation to a MAT file, creating its parent folders."""
-    path = Path(path).expanduser()
-    if not path.suffix:
-        path = path.with_suffix(".mat")
-    if path.suffix.lower() != ".mat":
-        raise ValueError("请指定 .mat 文件")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-    try:
-        with tmp.open("wb") as out:
-            matlab_archive(out, p, data)
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return path.absolute()
 
 
 def arrows(data):
@@ -158,128 +127,6 @@ class Experiment:
             }
         except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI
             self.status = {"state": "error", "message": str(exc)}
-
-
-def planes_for(p, data, key, depth, column, row):
-    """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
-    if key == "jones":
-        raise ValueError("请选择光源 X、Y 或 Z 分量")
-    values = np.angle(data["pupil"]) if key == "pupil_angle" else data[key]
-    if values.ndim == 3:
-        planes = (values[depth], values[:, row, :], values[:, :, column])
-    elif values.ndim == 2:
-        if key not in ("source", "jx", "jy", "jz", "mask", "air", "height"):
-            radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
-            area = slice(p.N // 2 - radius, p.N // 2 + radius + 1)
-            values = values[area, area]
-        if key == "theta":
-            values = np.rad2deg(values.real)
-        elif np.iscomplexobj(values):
-            values = np.abs(values)
-        planes = (values, values[row, :], values[:, column])
-    else:
-        raise ValueError("无效视图")
-    return planes
-
-
-def view(p, data, key, depth, column, row):
-    planes = planes_for(p, data, key, depth, column, row)
-    return np.concatenate([v.ravel() for v in planes]).astype("<f4")
-
-
-SOURCE_KEYS = ("source", "jx", "jy", "jz")
-PUPIL_KEYS = (
-    "pupil",
-    "pupil_angle",
-    "wavefront",
-    "jones_zx",
-    "ts",
-    "tp",
-    "rs",
-    "rp",
-    "theta",
-    "alpha",
-    "phase",
-)
-VIEW_KEYS = (
-    SOURCE_KEYS
-    + PUPIL_KEYS
-    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
-)
-UNITS = {
-    "pupil_angle": "rad",
-    "wavefront": "waves",
-    "theta": "deg",
-    "alpha": "1/nm",
-    "air": "relative",
-    "bulk": "relative",
-    "rate": "nm/s",
-    "arrival": "s",
-    "height": "nm",
-}
-
-
-def text_views(p, data, key, depth, column, row):
-    if key not in VIEW_KEYS or not 0 <= depth < len(data["z"]):
-        raise ValueError("无效视图或深度")
-    coord, unit = data["x"], "nm"
-    if key in SOURCE_KEYS:
-        n = len(data["source"])
-        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
-    elif key in PUPIL_KEYS:
-        radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
-        coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
-    elif key == "mask":
-        coord = coord / p.mag
-    if column is None:
-        column = row = int(np.argmin(abs(coord)))
-    if not (0 <= column < len(coord) and 0 <= row < len(coord)):
-        raise ValueError("截面超出网格")
-    planes = planes_for(p, data, key, depth, column, row)
-    names = ("XY", "XZ", "YZ") if planes[1].ndim == 2 else ("XY", "X", "Y")
-    step = coord[1] - coord[0] if len(coord) > 1 else 0
-    z = data["z"]
-    for name, values in zip(names, planes):
-        header = (
-            f"{key} {name} value_unit={UNITS.get(key, '1')} "
-            f"xy_unit={unit} xy_start={coord[0]:.17g} xy_step={step:.17g} "
-            f"x={coord[column]:.17g} y={coord[row]:.17g}"
-        )
-        if names[1] == "XZ":
-            header += (
-                f" z_nm={z[depth]:.17g} z_start_nm={z[0]:.17g} dz_nm={z[1] - z[0]:.17g}"
-            )
-        yield name, header, np.atleast_2d(values)
-
-
-def export_text(file, p, data, key, depth, column, row, part):
-    if key not in VIEW_KEYS:
-        raise ValueError("无效显示量")
-    if part == "all":
-        with zipfile.ZipFile(
-            file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
-        ) as archive_file:
-            # scipy patches MAT element lengths by seeking, unlike a ZIP stream.
-            with tempfile.TemporaryFile() as mat:
-                matlab_archive(mat, p, data)
-                mat.seek(0)
-                with archive_file.open("data.mat", "w", force_zip64=True) as out:
-                    shutil.copyfileobj(mat, out)
-            for metric in VIEW_KEYS:
-                same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
-                    metric in PUPIL_KEYS
-                ) == (key in PUPIL_KEYS)
-                for name, header, values in text_views(
-                    p, data, metric, depth, column if same else None, row
-                ):
-                    with archive_file.open(f"{metric}_{name}.txt", "w") as out:
-                        np.savetxt(out, values, fmt="%.17g", header=header)
-        return "litho_views.zip"
-    for name, header, values in text_views(p, data, key, depth, column, row):
-        if name == part:
-            np.savetxt(file, values, fmt="%.17g", header=header)
-            return f"{key}_{name}.txt"
-    raise ValueError("无效截面")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -389,6 +236,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"message": str(exc)}, 400)
         except (ConnectionResetError, BrokenPipeError):
             return
+        except OSError as exc:
+            return self.reply({"message": f"读写失败，请检查可用磁盘空间和权限 · {exc}"}, 500)
 
     def do_GET(self):
         self.dispatch()
@@ -401,7 +250,7 @@ def main():
     parser = argparse.ArgumentParser(description="计算光刻 · 本地工作台")
     parser.add_argument("--full", action="store_true", help="使用 All.m 的采样参数")
     parser.add_argument(
-        "--output", type=Path, help="直接计算并保存 NPZ 或 MAT，跳过界面"
+        "--output", type=Path, help="直接计算并保存 ZIP、NPZ 或 MAT，跳过界面"
     )
     parser.add_argument("--until", type=float, help="仅计算到指定显影时间（秒）")
     parser.add_argument("--no-browser", action="store_true", help="只启动本地服务器")
@@ -417,7 +266,9 @@ def main():
                 print(stage, i, "/", n, flush=True)
 
         result = simulate(p, report)
-        if args.output.suffix.lower() == ".mat":
+        if args.output.suffix.lower() == ".zip":
+            export_zip(args.output, p, result)
+        elif args.output.suffix.lower() == ".mat":
             export_mat(args.output, p, result)
         else:
             with args.output.open("wb") as f:

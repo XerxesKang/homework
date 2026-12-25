@@ -193,6 +193,8 @@ class Stack:
     phase: np.ndarray  # single pass propagation, 1 for half-spaces
     r: np.ndarray  # effective reflection at each bottom
     t: np.ndarray  # forward field at each top relative to incident wave
+    interface_r: np.ndarray
+    interface_t: np.ndarray
 
 
 def film_stack(pol, theta, n, k, d, wavelength):
@@ -248,7 +250,7 @@ def film_stack(pol, theta, n, k, d, wavelength):
         t[i + 1] = tij[i] / denom
     for j in range(1, len(n)):
         t[j] *= t[j - 1] * phase[j - 1]
-    return Stack(angles, kz, 2 * kz.imag, phase, r, t)
+    return Stack(angles, kz, 2 * kz.imag, phase, r, t, fij, tij)
 
 
 def E_trans_coeff_eff(
@@ -478,18 +480,16 @@ def _spectra(mask, x, sx, sy, rows, cols):
             yield fft2(mask * ex[i] * ey[j, :, None])[rows, cols]
 
 
-def _film_transfer(s, p_stack, layer, z, d, phi):
+def _film_transfer(angle, kz, ts, tp, rs, rp, z, d, phi):
     """Return xyz response to s,p at each depth and active frequency."""
     c, sn = np.cos(phi), np.sin(phi)
-    angle = s.theta[layer]
-    kz = s.kz[layer]
     down = np.exp(1j * z[:, None] * kz)
     up = np.exp(
         1j * (2 * d - z[:, None]) * kz
     )  # avoids multiplying zero by exp(+large)
-    es = s.t[layer] * (down + s.r[layer] * up)
-    ep = p_stack.t[layer] * (down + p_stack.r[layer] * up)
-    ez = p_stack.t[layer] * (down - p_stack.r[layer] * up)
+    es = ts * (down + rs * up)
+    ep = tp * (down + rp * up)
+    ez = tp * (down - rp * up)
     radial = -np.cos(angle) * ep
     return np.stack(
         (
@@ -518,6 +518,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     x, mask = make_mask(p)
     source, sx, sy, js = source_fields(p)
     weights = source["source"]
+    # Column-major active coordinates match MATLAB find() in both archives.
+    source_order = np.lexsort(np.nonzero(weights))
+    source_rays = np.column_stack((sx, sy, weights[weights > 0], js))[source_order]
     js = js * np.sqrt(weights[weights > 0, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
@@ -531,19 +534,25 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     fx, fy = cols * df, rows * df
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
-    wave = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    zernike = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    imported = np.zeros_like(zernike)
     if p.wave_data:
         # Endpoints span the normalized pupil. Array axes are Y, X.
         uv = np.stack([fy, fx]) * w / p.NA
         coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
-        wave += map_coordinates(np.asarray(p.wave_data), coords, order=1, mode="nearest")
-    pupil = np.sqrt(obj[:, 2, 2] / img[:, 2, 2]) * np.exp(
-        2j * np.pi * (n[0] * p.defocus * (1 - img[:, 2, 2]) / w + wave)
-    )
+        imported = map_coordinates(
+            np.asarray(p.wave_data), coords, order=1, mode="nearest"
+        )
+    wave = zernike + imported
+    apodization = np.sqrt(obj[:, 2, 2] / img[:, 2, 2])
+    defocus = n[0] * p.defocus * (1 - img[:, 2, 2]) / w
+    pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s, pp = [film_stack(pol, angle, n, k, d, w) for pol in ("s", "p")]
-    transfer = _film_transfer(s, pp, m, z, d[m], phi)
+    transfer = _film_transfer(
+        s.theta[m], s.kz[m], s.t[m], pp.t[m], s.r[m], pp.r[m], z, d[m], phi
+    )
     # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
     size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
     bulk = np.zeros((len(z), size, size))
@@ -575,8 +584,39 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         result[aperture] = values
         return result
 
+    order = np.lexsort((rows, cols))
+    ns = len(weights)
     return {
         **source,
+        "source_axis": np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1),
+        "source_rays": source_rays,
+        "mask_axis": x,
+        "mask_spectrum": np.fft.fftshift(fft2(mask)),
+        "y": x * p.mag,
+        "fft_size": size,
+        "aperture": aperture,
+        "pupil_rays": np.column_stack((fx, fy))[order],
+        "jones_obj": np.moveaxis(obj[order], 0, -1),
+        "jones_img": np.moveaxis(img[order], 0, -1),
+        "wave_zernike": grid(zernike),
+        "wave_import": grid(imported),
+        "wave_defocus": grid(defocus),
+        "apodization": grid(apodization),
+        "air_scale": n[0],
+        "bulk_scale": abs(n[m] + 1j * k[m]),
+        "interface_rs": s.interface_r.T[order],
+        "interface_rp": pp.interface_r.T[order],
+        "interface_ts": s.interface_t.T[order],
+        "interface_tp": pp.interface_t.T[order],
+        "layer_theta": s.theta.T[order],
+        "layer_kz": s.kz.T[order],
+        "layer_alpha": s.alpha.T[order],
+        "layer_phase": s.phase.T[order],
+        "layer_ts": s.t.T[order],
+        "layer_tp": pp.t.T[order],
+        "layer_rs": s.r.T[order],
+        "layer_rp": pp.r.T[order],
+        "kz": grid(s.kz[m]),
         "wavefront": grid(wave),
         "mask": mask,
         "pupil": grid(pupil),
@@ -593,4 +633,66 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "z": z,
         "x": x * p.mag,
         "frequency": axis * df,
+    }
+
+
+def ray_fields(data, source_index=None, z_index=None):
+    """Recover one weighted coherent ray on the full grid, from either MAT or Python.
+
+    Both indices are one-based. XYZ is the last dimension. With source weight
+    already included, sum scale * abs(E)**2 over sources and components.
+    """
+    rays = np.reshape(data["source_rays"], (-1, 6))
+    z = np.ravel(data["z"])
+    if source_index is None:
+        source_index = int(rays[:, 2].argmax()) + 1
+    if z_index is None:
+        z_index = (len(z) + 1) // 2
+    if not (
+        isinstance(source_index, (int, np.integer))
+        and isinstance(z_index, (int, np.integer))
+        and 1 <= source_index <= len(rays)
+        and 1 <= z_index <= len(z)
+    ):
+        raise ValueError("光源点或深度编号越界，编号从 1 开始")
+    sx, sy, weight, *incident = rays[source_index - 1]
+    coord = np.ravel(data["mask_axis"])
+    mask = data["mask"]
+    illumination_phase = sx * coord[None, :] + sy * coord[:, None]
+    spectrum = np.fft.fftshift(fft2(mask * np.exp(2j * np.pi * illumination_phase)))
+    # Work in the saved, column-major pupil order (including single-ray pupils).
+    col, row = np.nonzero(data["aperture"].T)
+    idx = row, col
+    obj = data["jones_obj"].reshape(3, 3, -1)
+    img = data["jones_img"].reshape(3, 3, -1)
+    amplitude = spectrum[idx] * np.sqrt(weight) * data["pupil"][idx]
+    field = np.einsum("jif,j->if", obj, incident) * amplitude
+    projected = np.einsum("ijf,jf->if", img, field)
+    fx, fy = np.reshape(data["pupil_rays"], (-1, 2)).T
+    phi = np.arctan2(fy, fx)
+    c, sn = np.cos(phi), np.sin(phi)
+    px, py = field[:2]
+    sp = np.array([-sn * px + c * py, -c * px - sn * py])
+    transfer = _film_transfer(
+        *(data[key][idx] for key in ("theta", "kz", "ts", "tp", "rs", "rp")),
+        z[z_index - 1 : z_index],
+        z[-1],
+        phi,
+    )
+    xyz = np.einsum("cpf,pf->cf", transfer[0], sp)
+
+    def spatial(values):
+        grid = np.zeros((*mask.shape, 3), complex)
+        grid[idx] = values.T
+        return ifft2(np.fft.ifftshift(grid, axes=(0, 1)), axes=(0, 1))
+
+    return {
+        "source_index": source_index,
+        "z_index": z_index,
+        "z_nm": z[z_index - 1],
+        "weight": weight,
+        "spectrum": spectrum,
+        "sp": sp.T,
+        "air": spatial(projected),
+        "bulk": spatial(xyz),
     }

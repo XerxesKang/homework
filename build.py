@@ -21,7 +21,7 @@ def bundle():
 """
     )
     parts = [header]
-    for name in ("optics.py", "process.py", "__main__.py"):
+    for name in ("optics.py", "process.py", "export.py", "__main__.py"):
         source = (SRC / name).read_text(encoding="utf8")
         # Imports of earlier modules are unnecessary in a single namespace.
         if "if __package__:" in source:

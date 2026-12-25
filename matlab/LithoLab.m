@@ -6,6 +6,7 @@ function out = LithoLab(action, varargin)
 %   r = LithoLab('simulate', p);       volumes indexed as (y,x,z)
 %   r2 = LithoLab('simulate', p2, r); reuse unchanged stages
 %   v = LithoLab('views', r, 'bulk', [ix iy iz]);
+%   f = LithoLab('fields',r,1,2); % one-based source and depth
 %   s = LithoLab('source',p); mask = LithoLab('mask',p);
 %   a = LithoLab('readtxt','mask.txt');   % numeric data, no code evaluation
 %   W = LithoLab('zernike',x,y,p.zernike); % normalized pupil, wave units
@@ -19,6 +20,8 @@ switch lower(action)
         out = defaults(strcmpi(action,'full'));
     case 'simulate'
         out = simulate(varargin{:});
+    case 'fields'
+        out = rayFields(varargin{:});
     case 'exportmat'
         out = exportMat(varargin{:});
     case 'exportzip'
@@ -172,6 +175,7 @@ if computeTime || old.seconds~=p.seconds
 end
 r.params = p;
 r.timing = struct('optics',opticsTime,'development',toc(start)-beforeDevelop,'total',toc(start));
+r.elapsed=r.timing.total;
 progress('完成',1);
 end
 
@@ -230,6 +234,7 @@ else
 end
 rij = (left-right)./(left+right);
 tij = 2*gamma(:,1:end-1)./(left+right);
+f.interface_r=rij; f.interface_t=tij;
 f.r = zeros(size(gamma));
 f.t = ones(size(gamma));
 for j = numel(n)-1:-1:1
@@ -426,6 +431,9 @@ r.source = illum.weights; r.jones = illum.jones;
 r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
 sx=illum.sx; sy=illum.sy; js=illum.js;
 weight = r.source(r.source>0);
+r.y=r.x; r.mask_axis=xm; r.source_axis=illum.axis;
+r.source_rays=[sx sy weight js];
+r.mask_spectrum=fftshift(fft2(r.mask));
 % Reuse 1D FFTs whenever the sampled mask actually has rank one.
 [peak,pivot] = max(r.mask(:));
 [py,px]=ind2sub(size(r.mask),pivot);
@@ -448,21 +456,29 @@ obj = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1);
 img = Jones_Polar_ex(fx,fy,w,n0);
 co = reshape(obj(3,3,:),[],1);
 ci = reshape(img(3,3,:),[],1);
-wave = Zernike37(fx*w/p.NA,fy*w/p.NA,p.zernike);
+zernike = Zernike37(fx*w/p.NA,fy*w/p.NA,p.zernike);
+imported=zeros(size(zernike));
 if ~isempty(p.waveData)
     a=p.waveData;
     assert(isnumeric(a) && isreal(a) && ismatrix(a) && size(a,1)==size(a,2) && ...
         all(isfinite(a(:))),'像差 TXT 需为有限实数方阵，单位 waves');
     if isscalar(a)
-        wave=wave+a;
+        imported(:)=a;
     else
         axisP=linspace(-1,1,size(a,1));
         u=max(-1,min(1,fx*w/p.NA)); v=max(-1,min(1,fy*w/p.NA));
-        wave=wave+interp2(axisP,axisP,a,u,v,'linear');
+        imported=reshape(interp2(axisP,axisP,a,u,v,'linear'),[],1);
     end
 end
+wave=zernike+imported;
+defocus=n0*p.defocus*(1-ci)/w;
+apodization=sqrt(co./ci);
+r.wave_zernike=toGrid(ap,zernike);
+r.wave_import=toGrid(ap,imported);
+r.wave_defocus=toGrid(ap,defocus);
+r.apodization=toGrid(ap,apodization);
 r.wavefront = toGrid(ap,wave);
-pupil = sqrt(co./ci).*exp(2i*pi*(n0*p.defocus*(1-ci)/w+wave));
+pupil = apodization.*exp(2i*pi*(defocus+wave));
 phi = atan2(fy,fx); sn = sin(phi); c = cos(phi);
 angle = asin(w*hypot(fx,fy)/n0);
 fs = E_trans_coeff_eff('s',angle,p.films,w);
@@ -475,13 +491,17 @@ r.phase = toGrid(ap,fs.a(:,m));
 r.ts = toGrid(ap,fs.t(:,m)); r.rs = toGrid(ap,fs.r(:,m));
 r.tp = toGrid(ap,fp.t(:,m)); r.rp = toGrid(ap,fp.r(:,m));
 
-% Compute the upgoing wave over distance 2d-z to avoid exponential overflow.
-down = exp(1i*fs.kz(:,m)*r.z);
-up = exp(1i*fs.kz(:,m)*(2*d-r.z));
-es = fs.t(:,m).*(down+fs.r(:,m).*up);
-er = -cos(fs.theta(:,m)).*fp.t(:,m).*(down+fp.r(:,m).*up);
-ez = sin(fs.theta(:,m)).*fp.t(:,m).*(down-fp.r(:,m).*up);
-clear down up fs fp
+% Compact optical basis in find(ap) order, without a source x volume cube.
+r.aperture=ap; r.pupil_rays=[fx fy];
+r.jones_obj=obj; r.jones_img=img;
+r.interface_rs=fs.interface_r; r.interface_rp=fp.interface_r;
+r.interface_ts=fs.interface_t; r.interface_tp=fp.interface_t;
+r.layer_theta=fs.theta; r.layer_kz=fs.kz; r.layer_alpha=fs.alpha; r.layer_phase=fs.a;
+r.layer_ts=fs.t; r.layer_tp=fp.t; r.layer_rs=fs.r; r.layer_rp=fp.r;
+r.kz=toGrid(ap,fs.kz(:,m));
+[es,er,ez]=filmTransfer(fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m), ...
+    fs.r(:,m),fp.r(:,m),r.z,d);
+clear fs fp
 % Intensity has at most twice the field bandwidth. Find a smooth FFT size.
 L = 4*max(ix)+1;
 while L<N && any(factor(L)>5), L=L+1; end
@@ -516,8 +536,53 @@ for i = 1:numel(sx)
     end
 end
 scale = (L/N)^4;
-r.air = n0*scale*interpolateIntensity(air,N);
-r.bulk = hypot(p.films(m,1),p.films(m,2))*scale*interpolateIntensity(bulk,N);
+r.fft_size=L; r.air_scale=n0; r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
+r.air = r.air_scale*scale*interpolateIntensity(air,N);
+r.bulk = r.bulk_scale*scale*interpolateIntensity(bulk,N);
+end
+
+function fields = rayFields(r,sourceIndex,zIndex)
+% One weighted coherent source. Reconstruct on the full N x N grid.
+rays=r.source_rays;
+if nargin<2 || isempty(sourceIndex), [~,sourceIndex]=max(rays(:,3)); end
+if nargin<3 || isempty(zIndex), zIndex=ceil(numel(r.z)/2); end
+assert(isscalar(sourceIndex) && sourceIndex==fix(sourceIndex) && sourceIndex>=1 && ...
+    sourceIndex<=size(rays,1) && isscalar(zIndex) && zIndex==fix(zIndex) && ...
+    zIndex>=1 && zIndex<=numel(r.z),'光源点或深度编号越界，编号从 1 开始');
+ray=rays(sourceIndex,:);
+fields.source_index=sourceIndex; fields.z_index=zIndex;
+fields.z_nm=r.z(zIndex); fields.weight=ray(3);
+x=r.mask_axis(:).';
+fields.spectrum=fftshift(fft2(r.mask.*exp(2i*pi*(ray(1)*x+ray(2)*x.'))));
+ap=logical(r.aperture);
+spec=fields.spectrum(ap)*sqrt(ray(3));
+field=rotateRays(r.jones_obj,ray(4:6),true).*(spec.*r.pupil(ap));
+fields.air=spatialField(ap,rotateRays(r.jones_img,field,false));
+phi=atan2(r.pupil_rays(:,2),r.pupil_rays(:,1));
+sn=sin(phi); c=cos(phi);
+ps=-sn.*field(:,1)+c.*field(:,2);
+pp=-c.*field(:,1)-sn.*field(:,2);
+fields.sp=[ps pp];
+[es,er,ez]=filmTransfer(r.theta(ap),r.kz(ap),r.ts(ap),r.tp(ap),r.rs(ap),r.rp(ap), ...
+    fields.z_nm,r.z(end));
+sField=es.*ps; radial=er.*pp;
+fields.bulk=spatialField(ap,[-sn.*sField+c.*radial c.*sField+sn.*radial ez.*pp]);
+end
+
+function field = spatialField(ap,values)
+field=complex(zeros([size(ap) 3]));
+for j=1:3
+    field(:,:,j)=ifft2(ifftshift(toGrid(ap,values(:,j))));
+end
+end
+
+function [es,er,ez] = filmTransfer(theta,kz,ts,tp,rs,rp,z,d)
+% Upgoing distance 2d-z avoids growing exponentials in absorbing films.
+down=exp(1i*kz*z);
+up=exp(1i*kz*(2*d-z));
+es=ts.*(down+rs.*up);
+er=-cos(theta).*tp.*(down+rp.*up);
+ez=sin(theta).*tp.*(down-rp.*up);
 end
 
 function a = toGrid(ap,values)
@@ -629,7 +694,7 @@ items = {
     'mask',    '02   掩模透过率',         '0 / 1'
     'wavefront','03   总像差波前',     'waves'
     'pupil',   '03   投影光瞳 · 振幅',    '|P|'
-    'defocus', '03   投影光瞳 · 相位',    'rad'
+    'pupil_angle', '03   投影光瞳 · 相位',    'rad'
     'jones_zx','03   Jones 矩阵 · Jzx',   'Jzx'
     'theta',   '04   膜系 · 折射角实部',  'deg'
     'alpha',   '04   膜系 · 轴向衰减系数','1/nm'
@@ -652,7 +717,8 @@ end
 function v = makeViews(r,key,idx)
 % idx is [x y z], one-based. Cut planes have horizontal axis first in name.
 p = r.params;
-if strcmp(key,'defocus')
+if strcmp(key,'defocus'), key='pupil_angle'; end  % legacy view name
+if strcmp(key,'pupil_angle')
     a = angle(r.pupil);
 else
     a = r.(key);
@@ -664,14 +730,14 @@ switch key
         if size(a,1)==1, v.coord = 0; end
     case 'mask'
         v.coord = r.x/p.mag;
-    case {'wavefront','pupil','defocus','jones_zx','theta','alpha','phase','ts','tp','rs','rp'}
+    case {'wavefront','pupil','pupil_angle','jones_zx','theta','alpha','phase','ts','tp','rs','rp'}
         radius = floor(p.N*p.dx*p.NA/p.wavelength);
         sub = p.N/2+1+(-radius:radius);
         v.coord = 1000*r.frequency(sub); v.unit = '1/um';
         a = a(sub,sub);
         if strcmp(key,'theta')
             a = real(a)*180/pi;
-        elseif ~any(strcmp(key,{'defocus','jones_zx','wavefront'}))
+        elseif ~any(strcmp(key,{'pupil_angle','jones_zx','wavefront'}))
             a = abs(a);
         end
 end
@@ -727,7 +793,7 @@ switch p.model
 end
 end
 
-function path = exportMat(data,path)
+function path = exportMat(data,path,portable)
 assert(isstruct(data) && isscalar(data) && isfield(data,'params'),'需要仿真结果结构体');
 [folder,name,ext]=fileparts(char(path));
 assert(~isempty(name) && (isempty(ext) || strcmpi(ext,'.mat')),'请指定 .mat 文件');
@@ -740,8 +806,11 @@ path=fullfile(folder,[name ext]);
 assert(~exist(path,'dir'),'目标文件名与目录重名');
 tmp=[tempname(folder) '.mat'];
 try
+    meta=whos('data');
     if exist('OCTAVE_VERSION','builtin')
-        save(tmp,'data','-mat7-binary');
+        save(tmp,'data','-mat-binary');
+    elseif nargin>=3 && portable && meta.bytes < 2^31-2^20
+        save(tmp,'data','-v6');  % ZIP provides the outer compression
     else
         save(tmp,'data','-v7.3');
     end
@@ -765,12 +834,89 @@ assert(~exist(path,'dir'),'目标文件名与目录重名');
 work=tempname;
 [ok,msg]=mkdir(work); assert(ok,'%s',msg);
 cleanup=onCleanup(@() rmdir(work,'s')); %#ok<NASGU>
+if strcmp(key,'defocus'), key='pupil_angle'; end
+items=stages();
+assert(any(strcmp(key,items(:,1))),'无效显示量');
+base=makeViews(r,key);
+if isempty(idx), idx=base.idx; end
+idx=idx(:).';
+assert(numel(idx)==3 && all(idx>=1) && all(idx==fix(idx)) && ...
+    all(idx<=[numel(base.coord) numel(base.coord) numel(r.z)]),'无效的截面索引');
 exportViews(r,key,idx,work);
-exportMat(r,fullfile(work,'data.mat'));
-items=dir(fullfile(work,'*.txt'));
+writeSupplements(work,r,key,idx);
+exportMat(r,fullfile(work,'data.mat'),true);
+items=dir(work);
 tmp=fullfile(work,'bundle.zip');
-zip(tmp,[{items.name} {'data.mat'}],work);
+zip(tmp,{items(~[items.isdir]).name},work);
 [ok,msg]=movefile(tmp,path,'f'); assert(ok,'%s',msg);
+end
+
+function writeSupplements(folder,r,key,idx)
+p=r.params;
+fields=rayFields(r,[],idx(3));
+% Use a level-5 MAT container inside the ZIP for SciPy interoperability.
+if exist('OCTAVE_VERSION','builtin')
+    producer='Octave';
+    save(fullfile(folder,'fields.mat'),'fields','-mat-binary');
+else
+    producer='MATLAB';
+    save(fullfile(folder,'fields.mat'),'fields','-v6');
+end
+rays=r.source_rays;
+info=struct('schema','LithoLab/2','producer',producer,'solver',r.solver, ...
+    'elapsed_s',r.elapsed,'model',p.model,'full_development',logical(p.fullDevelopment), ...
+    'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.bulk), ...
+    'dx_nm',p.dx,'dz_nm',r.z(2),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
+    'fft_size',r.fft_size,'source_points',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
+    'index_base',1,'view',key,'cursor_xyz',idx,'source_index',fields.source_index, ...
+    'z_nm',fields.z_nm,'volume_axes','y,x,z','field_axes','y,x,component', ...
+    'layer_axes','pupil_ray,medium','ray_order','column-major', ...
+    'field_weight','sqrt(weight) included','settings','data.mat/data.params');
+info.units=struct('length','nm','frequency','1/nm','wavefront','waves','theta','rad', ...
+    'kz','rad/nm','alpha','1/nm','rate','nm/s','arrival','s','intensity','relative');
+% Match Python scalar names in the manifest. Matrices stay in data.params.
+controls=rmfield(p,{'films','sourceData','waveData','maskData','rectangles','zernike','dense','useMex'});
+names=fieldnames(controls);
+for j=1:numel(names)
+    key=names{j};
+    if strcmp(key,'Ns') || numel(key)==1 || strcmp(key,'NA')
+        name=key;
+    else
+        name=lower(regexprep(key,'([a-z])([A-Z])','$1_$2'));
+    end
+    info.parameters.(name)=controls.(key);
+end
+writeTable(fullfile(folder,'manifest.json'),jsonencode(info),[]);
+writeTable(fullfile(folder,'sources.csv'),'index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez', ...
+    [(1:size(rays,1)).' rays]);
+writeTable(fullfile(folder,'films.csv'),'layer,n,kappa,thickness_nm', ...
+    [(1:size(p.films,1)).' p.films]);
+[~,modes]=Zernike37(0,0,p.zernike);
+writeTable(fullfile(folder,'zernike.csv'),'fringe,n,m,waves',[(1:37).' modes p.zernike(:)]);
+m=linspace(0,1,1001).';
+writeTable(fullfile(folder,'rate_curve.csv'),'m,rate_nm_s',[m rateModel(m,p)]);
+summary=zeros(numel(r.z),10);
+for j=1:numel(r.z)
+    a=r.bulk(:,:,j); t=r.arrival(:,:,j); known=t(isfinite(t));
+    summary(j,:)=[r.z(j) min(a(:)) mean(a(:)) max(a(:)) ...
+        mean(reshape(r.latent(:,:,j),[],1)) mean(reshape(r.peb(:,:,j),[],1)) ...
+        mean(reshape(r.rate(:,:,j),[],1)) numel(known)/numel(t) mean(known(:)) ...
+        mean(reshape(r.remaining(:,:,j),[],1))];
+end
+writeTable(fullfile(folder,'depth.csv'), ...
+    ['z_nm,bulk_min,bulk_mean,bulk_max,latent_mean,peb_mean,' ...
+     'rate_mean_nm_s,arrival_finite_fraction,arrival_finite_mean_s,remaining_fraction'],summary);
+end
+
+function writeTable(path,header,a)
+fid=fopen(path,'wt');
+assert(fid>=0,'无法写入 %s',path);
+closer=onCleanup(@() fclose(fid)); %#ok<NASGU>
+fprintf(fid,'%s\n',header);
+if ~isempty(a)
+    fprintf(fid,[repmat('%.17g,',1,size(a,2)-1) '%.17g\n'],a.');
+end
+assert(isempty(ferror(fid)),'写入失败 %s',path);
 end
 
 function count = exportViews(r,key,idx,folder)
@@ -793,6 +939,14 @@ function writePlane(file,v,key,unit,part,name)
 fid=fopen(file,'wt'); assert(fid>=0,'无法创建 TXT');
 closer=onCleanup(@() fclose(fid)); %#ok<NASGU>
 planes={v.xy,v.xz,v.yz}; a=planes{part};
+% NaN is only a display mask. Keep the simulation sentinel in TXT.
+if strcmp(key,'arrival'), a(isnan(a))=Inf; end
+switch key
+    case {'air','bulk'}, unit='relative';
+    case {'pupil_angle','alpha','theta','rate','arrival','height','wavefront'}
+        % Physical units already supplied by stages().
+    otherwise, unit='1';
+end
 step=0; if numel(v.coord)>1, step=v.coord(2)-v.coord(1); end
 fprintf(fid,'# %s %s value_unit=%s xy_unit=%s xy_start=%.17g xy_step=%.17g x=%.17g y=%.17g', ...
     key,name,unit,v.unit,v.coord(1),step,v.coord(v.idx(1)),v.coord(v.idx(2)));
@@ -947,7 +1101,7 @@ selector = control(fig,'popupmenu',[.458 .925 .285 .052],items(:,2), ...
 mode = control(fig,'popupmenu',[.76 .925 .226 .052],{'正交切片 / 双向剖面','俯视图 / 双角度曲面'}, ...
     'Tag','mode','Callback',@redraw);
 control(fig,'pushbutton',[.737 .871 .12 .047],'当前 TXT','Callback',@(~,~) saveText(false));
-control(fig,'pushbutton',[.864 .871 .122 .047],'TXT + MAT','Callback',@(~,~) saveText(true));
+control(fig,'pushbutton',[.864 .871 .122 .047],'完整 ZIP','TooltipString','仿真结构体、单点复电场、72 份 TXT、5 份 CSV 和清单','Callback',@(~,~) saveText(true));
 status = control(fig,'text',[.309 .868 .425 .047],'准备就绪','HorizontalAlignment','left', ...
     'BackgroundColor',bg,'ForegroundColor',blue,'Tag','status');
 card = uipanel('Parent',fig,'BorderType','none','BackgroundColor','white', ...
@@ -1229,9 +1383,9 @@ runModel();
         j=get(selector,'Value'); key=items{j,1};
         try
             if allViews
-                [file,folder]=uiputfile('*.zip','全部 TXT 和完整 MAT','litho_views.zip');
+                [file,folder]=uiputfile('*.zip','完整仿真归档','litho_views.zip');
                 if isequal(file,0), return; end
-                set(status,'String','正在打包 TXT 和 MAT…'); drawnow;
+                set(status,'String','正在打包完整仿真结果…'); drawnow;
                 path=exportZip(result,key,cursor,fullfile(folder,file));
             else
                 v=makeViews(result,key,cursor);

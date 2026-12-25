@@ -28,6 +28,7 @@ python litho.py
 单文件内可以直接在 `Jones_Polar_ex`、`film_stack`、`aerial_bulk` 和 `simulate` 设断点。需要避免 GUI 工作线程时，可用下面的命令在主线程运行并导出。
 
 ```bash
+uv run litho.py --output results/run01.zip
 uv run litho.py --output preview.npz
 uv run litho.py --full --output full.npz
 uv run litho.py --full --until 60 --output limited.mat
@@ -51,6 +52,12 @@ uv run litho.py --full --until 60 --output limited.mat
 - 全量模式可复用到达时间场。取消「计算全胶到达时间场」会按指定秒数限制快速行进法的传播范围。未到达位置显示为灰色，导出为正无穷。更改截止时间会重算显影。前沿插值使用已到达邻点估计，测量精确胶厚时建议使用全量模式。
 - 导出 NPZ 保留原始复数和双精度数组，体数据按 (z, y, x) 排列。导出 MAT 可在 MATLAB 中用 `load('litho.mat')` 打开，体数据在 `data` 中按 (y, x, z) 排列。参数保存在 `data.settings_json` 中，使用 `jsondecode` 读取。原始网格文件约 0.8 GB，建议预留数 GB 空闲内存及磁盘空间。
 
+### 完整归档 ZIP
+
+Python 点击「下载完整归档 ZIP」，MATLAB 点击「完整 ZIP」。每个包有 80 份文件，包含完整仿真结构体 `data.mat`、一组可直接查看的复电场 `fields.mat`、5 张 CSV 表、72 份 TXT 与参数清单 `manifest.json`。Python 的「ZIP 另存为…」支持指定路径和流式写入。
+
+解压后可先打开 `depth.csv` 检查各深度的驻波与保留比例。两版均保存每个界面的 Fresnel 系数、所有膜层的有效系数、完整偏振旋转矩阵、分项波前及原始输入矩阵。利用这些数据可以恢复任意有效光源点、任意已采样深度的 Ex、Ey、Ez 复数分量。详见[归档字段、单位与复电场恢复示例](docs/exports.md)。
+
 ### 指定路径保存 MAT 结构体
 
 在支持文件保存对话框的本地 Chrome 或 Edge 中，结果区的「MAT 另存为…」可指定目录和文件名。其他浏览器请用顶部「导出 MAT」并在浏览器设置中启用下载前询问位置。保存最近一次成功仿真的完整结果，修改参数后需重新运行才能导出新结果。
@@ -65,13 +72,13 @@ result = simulate(p)
 path = export_mat("results/run01.mat", p, result)
 ```
 
-模块版从 `litholab.__main__` 导入 `export_mat`。函数会创建父目录，省略扩展名时补上 .mat，同名文件会被替换。MATLAB 中可用 `s = load('results/run01.mat','data');` 读取，参数为 `s.data.params`，胶内光强为 `s.data.bulk`，同时保留原有 JSON 字段。
+模块版从 `litholab.export` 导入 `export_mat`。函数会创建父目录，省略扩展名时补上 .mat，同名文件会被替换。MATLAB 中可用 `s = load('results/run01.mat','data');` 读取，参数为 `s.data.params`，胶内光强为 `s.data.bulk`，同时保留原有 JSON 字段。
 
 ### 导出 TXT
 
-在结果窗口选择显示量和截线，点击「导出当前 TXT」。二维显示量可选 XY 矩阵、X 或 Y 剖面，三维显示量可选 XY、XZ、YZ。双角度曲面共用原始 XY 网格。点击「全部 TXT + MAT · ZIP」（MATLAB 版为「TXT + MAT」）可一次导出 24 个显示量的 72 份 TXT 和同一次仿真的完整 `data.mat`。解压后用 `load('data.mat','data')` 读取。大网格打包需要为临时 MAT 和 ZIP 预留磁盘空间。光源、光瞳和实空间各使用自己的网格，同类沿用当前截线，其余取中心，所有体数据使用同一深度。
+在结果窗口选择显示量和截线，点击「导出当前 TXT」。二维显示量可选 XY 矩阵、X 或 Y 剖面，三维显示量可选 XY、XZ、YZ。双角度曲面共用原始 XY 网格。完整 ZIP 会同时导出所有显示量。光源、光瞳和实空间各使用自己的网格，同类沿用当前截线，其余取中心，所有体数据使用同一深度。
 
-每份文件第一行以 `#` 开头，记录数值单位、坐标起点、步长与截面位置。文件名中第一个轴对应列，第二个轴对应行，单条剖面写成一行。用 `numpy.loadtxt` 可直接读取。导出的是最近成功计算的显示量，复数按图中振幅、相位或实部保存。限时未到达点在 Python 为 Inf，MATLAB 视图为 NaN。完整复数及全部深度请用 MAT 或 NPZ。
+每份文件第一行以 `#` 开头，记录数值单位、坐标起点、步长与截面位置。文件名中第一个轴对应列，第二个轴对应行，单条剖面写成一行。用 `numpy.loadtxt` 可直接读取。导出的是最近成功计算的显示量，复数按图中振幅、相位或实部保存。两版 TXT 均将限时未到达点记为 Inf。完整复数及全部深度请用 MAT 或 NPZ。
 
 ### 显影速率模型
 
@@ -136,7 +143,7 @@ python build.py
 python -m unittest discover -v
 ```
 
-光学计算见 [optics.py](litholab/optics.py)，工艺模型见 [process.py](litholab/process.py)，GUI 在 [ui.html](litholab/ui.html) 和 [本地服务](litholab/__main__.py)。修改后运行 `python build.py` 重新生成独立版，避免直接改生成文件导致两份代码漂移。
+光学计算见 [optics.py](litholab/optics.py)，工艺模型见 [process.py](litholab/process.py)，导出见 [export.py](litholab/export.py)，GUI 在 [ui.html](litholab/ui.html) 和 [本地服务](litholab/__main__.py)。修改后运行 `python build.py` 重新生成独立版，避免直接改生成文件导致两份代码漂移。
 
 ```python
 from dataclasses import replace

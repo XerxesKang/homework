@@ -1,5 +1,7 @@
 """Exposure, post-exposure bake and positive-tone dissolution."""
 
+import time
+
 import numpy as np
 import skfmm
 from scipy.ndimage import gaussian_filter
@@ -120,6 +122,7 @@ PROCESS_FIELDS = {
 
 def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     """Volumes are (z,y,x) in nm. previous is a read-only (Settings, result) pair."""
+    started = time.perf_counter()
     if p is None:
         p = Settings()
     p.validate()
@@ -160,4 +163,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         None if p.full_development else data["rate"],
         spacing,
     )
+    data["solver"] = "scikit-fmm order 1"
+    data["timeLimit"] = np.inf if limit is None else limit
+    data["elapsed"] = time.perf_counter() - started
     return data
