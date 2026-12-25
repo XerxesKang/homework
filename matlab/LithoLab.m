@@ -54,6 +54,7 @@ p.m = 2; p.C = 0.008; p.dose = 220; p.diffusion = 36.2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
 p.fullDevelopment = true;
+p.waveData = [];
 p.zernike = zeros(37,1);
 p.sourceType = 'annular'; p.sourceData = []; p.polarization = 'linear';
 p.maskType = 'denseLines'; p.cd = 0; p.holeX = 800; p.holeY = 800;
@@ -68,7 +69,7 @@ function validate(p)
 names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
-    if any(strcmp(key,{'films','zernike','sourceType','sourceData','polarization', ...
+    if any(strcmp(key,{'films','zernike','waveData','sourceType','sourceData','polarization', ...
             'maskType','rectangles','maskData'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
@@ -103,7 +104,7 @@ start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
-    'defocus','pol_deg','pitch','length','periods','films','m','dense','zernike', ...
+    'defocus','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
     'sourceType','sourceData','polarization','maskType','cd','holeX','holeY','pitchX', ...
     'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
 exposure = [optical {'dose','C'}];
@@ -440,6 +441,18 @@ img = Jones_Polar_ex(fx,fy,w,n0);
 co = reshape(obj(3,3,:),[],1);
 ci = reshape(img(3,3,:),[],1);
 wave = Zernike37(fx*w/p.NA,fy*w/p.NA,p.zernike);
+if ~isempty(p.waveData)
+    a=p.waveData;
+    assert(isnumeric(a) && isreal(a) && ismatrix(a) && size(a,1)==size(a,2) && ...
+        all(isfinite(a(:))),'像差 TXT 需为有限实数方阵，单位 waves');
+    if isscalar(a)
+        wave=wave+a;
+    else
+        axisP=linspace(-1,1,size(a,1));
+        u=max(-1,min(1,fx*w/p.NA)); v=max(-1,min(1,fy*w/p.NA));
+        wave=wave+interp2(axisP,axisP,a,u,v,'linear');
+    end
+end
 r.wavefront = toGrid(ap,wave);
 pupil = sqrt(co./ci).*exp(2i*pi*(n0*p.defocus*(1-ci)/w+wave));
 phi = atan2(fy,fx); sn = sin(phi); c = cos(phi);
@@ -606,7 +619,7 @@ items = {
     'jy',      '01   光源 Jones · Y',   'Ey'
     'jz',      '01   光源 Jones · Z',   'Ez'
     'mask',    '02   掩模透过率',         '0 / 1'
-    'wavefront','03   Zernike 波前',     'waves'
+    'wavefront','03   总像差波前',     'waves'
     'pupil',   '03   投影光瞳 · 振幅',    '|P|'
     'defocus', '03   投影光瞳 · 相位',    'rad'
     'jones_zx','03   Jones 矩阵 · Jzx',   'Jzx'
@@ -696,7 +709,7 @@ edits = struct(); captions = struct();
 sourceTypes = {'circular','annular','txt'};
 maskTypes = {'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'};
 polarizations = {'x','y','s','p','linear'};
-sourceData=[]; maskData=[]; sourceFile='未导入光源'; maskFile='未导入掩膜';
+waveData=[]; sourceData=[]; maskData=[]; sourceFile='未导入光源'; maskFile='未导入掩膜';
 panel = uipanel('Parent',fig,'Units','normalized','Position',[.012 .021 .275 .958], ...
     'BackgroundColor','white','BorderType','none');
 label(panel,[.048 .935 .37 .046],'仿真条件',12,ink);
@@ -767,16 +780,19 @@ page=pages{3};
 fieldBox(page,'NA','数值孔径  NA',0,.856);
 fieldBox(page,'mag','缩小倍率',1,.856);
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
-control(page,'pushbutton',[.52 .704 .48 .08],'清零像差','Callback',@clearWave);
+control(page,'pushbutton',[.52 .704 .48 .08],'清零 Z1–Z37','Callback',@clearWave);
 label(page,[0 .603 1 .063],'Zernike   /   Fringe 37 项 · 单位为波长',10,ink);
 [~,modes] = Zernike37(0,0,initial.zernike);
 znames=cell(37,1);
 for k=1:37
     znames{k}=sprintf('Z%02d    (%d, %+d)',k,modes(k,1),modes(k,2));
 end
-zTable=uitable('Parent',page,'Units','normalized','Position',[0 .105 1 .486], ...
+zTable=uitable('Parent',page,'Units','normalized','Position',[0 .105 1 .345], ...
     'Data',initial.zernike,'RowName',znames,'ColumnName',{'系数   / waves'}, ...
     'ColumnEditable',true,'ColumnWidth',{135},'CellEditCallback',@dirty,'Tag','zernike');
+control(page,'pushbutton',[0 .52 .6 .075],'导入像差 TXT', 'Callback',@(~,~) waveFile(true));
+control(page,'pushbutton',[.62 .52 .38 .075],'移除方阵','Callback',@(~,~) waveFile(false));
+waveInfo=label(page,[0 .453 1 .059],'方阵 / waves · 叠加 Z1–Z37',9,muted);
 label(page,[0 .003 1 .08],'Z1 活塞   ·   Z2 / Z3 倾斜   ·   Z4 离焦',9,muted);
 
 % Wafer: avoid mixing mask coordinates and image-side sampling.
@@ -867,6 +883,7 @@ runModel();
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
+        config.waveData = waveData;
         config.zernike = get(zTable,'Data');
         config.polarization = polarizations{get(pol,'Value')};
         config.sourceType = sourceTypes{get(sourceKind,'Value')};
@@ -992,13 +1009,31 @@ runModel();
         set(rectTable,'Data',a); dirty();
     end
 
+    function waveFile(loadFile)
+        if loadFile
+            [file,folder]=uigetfile('*.txt','像差方阵 / waves');
+            if isequal(file,0), return; end
+            try
+                a=readMatrix(fullfile(folder,file));
+                assert(size(a,1)==size(a,2),'像差 TXT 需为方阵');
+                waveData=a;
+                set(waveInfo,'String',sprintf('%d × %d · %.4g 至 %.4g waves + Z',size(a,1),size(a,2),min(a(:)),max(a(:))));
+            catch err
+                set(status,'String',['导入失败 · ' err.message]); return
+            end
+        else
+            waveData=[]; set(waveInfo,'String','方阵 / waves · 叠加 Z1–Z37');
+        end
+        dirty();
+    end
+
     function importFile(isSource)
         [file,folder]=uigetfile({'*.txt','TXT 矩阵'},'选择数值矩阵');
         if isequal(file,0), return; end
         try
             a=readMatrix(fullfile(folder,file));
             config=readForm();
-            name=sprintf('%s   ·   %d × %d',file,size(a,1),size(a,2));
+            name=sprintf('%d × %d · %.4g 至 %.4g · %s',size(a,1),size(a,2),min(a(:)),max(a(:)),file);
             if isSource
                 config.sourceType='txt'; config.sourceData=a;
                 illumination(config);

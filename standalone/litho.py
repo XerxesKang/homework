@@ -16,6 +16,7 @@ from math import factorial
 import numpy as np
 from scipy.fft import fft, fft2, ifft2, next_fast_len
 from scipy.signal import resample
+from scipy.ndimage import map_coordinates
 
 
 @dataclass(frozen=True)
@@ -66,11 +67,12 @@ class Settings:
     ellipse: bool = False
     invert: bool = False
     rectangles: tuple = ((0, 0, 3200, 800, 1), (0, 0, 800, 3200, 1))
+    wave_data: tuple = ()
     zernike: tuple = (0.0,) * 37
 
     def __post_init__(self):
         # Freeze imported arrays so equality-based cache keys remain stable.
-        for key in ("source_data", "mask_data", "films", "rectangles"):
+        for key in ("source_data", "mask_data", "wave_data", "films", "rectangles"):
             object.__setattr__(
                 self, key, tuple(tuple(map(float, row)) for row in getattr(self, key))
             )
@@ -87,6 +89,7 @@ class Settings:
                 "source_data",
                 "source_type",
                 "mask_data",
+                "wave_data",
                 "mask_type",
                 "rectangles",
                 "polarization",
@@ -124,6 +127,10 @@ class Settings:
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
+        if self.wave_data:
+            a = np.asarray(self.wave_data)
+            if a.shape != (len(a), len(a)) or not np.isfinite(a).all():
+                raise ValueError("像差 TXT 需为有限实数方阵，单位 waves")
         if len(self.zernike) != 37 or not np.isfinite(self.zernike).all():
             raise ValueError("请填写 37 项有限的像差系数")
         inner = self.sigma_i if self.source_type == "annular" else 0
@@ -522,6 +529,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
     wave = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    if p.wave_data:
+        # Endpoints span the normalized pupil. Array axes are Y, X.
+        uv = np.stack([fy, fx]) * w / p.NA
+        coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
+        wave += map_coordinates(np.asarray(p.wave_data), coords, order=1, mode="nearest")
     pupil = np.sqrt(obj[:, 2, 2] / img[:, 2, 2]) * np.exp(
         2j * np.pi * (n[0] * p.defocus * (1 - img[:, 2, 2]) / w + wave)
     )
@@ -926,7 +938,7 @@ const $=id=>document.getElementById(id);
 const stages=[
  ['光源',{source:'光源权重',jx:'Jones · X',jy:'Jones · Y',jz:'Jones · Z'},'归一化光源坐标。颜色代表权重，箭头表示偏振在 XY 平面的投影。'],
  ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
- ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'Zernike 波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
+ ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
  ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。复相位保留在 NPZ 中。'],
  ['空间像',{air:'空间像强度'},'三分量电场的模方相加，再对所有光源点做非相干平均。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
@@ -949,7 +961,7 @@ const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 / nm',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X',pitch:'周期 Y / nm',periods:'重复数 Y',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'旋转角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm'}],
+ ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
@@ -989,9 +1001,36 @@ function buildControls(){
       if(!upload.files.length)return;
       const f=upload.files[0];
       if(f.size>12*1024*1024){alertError(Error('文件过大，请限制在 12 MiB 内'));return;}
-      input.value=await f.text();markChanged();
+      try{
+       const text=await f.text();
+       let rows=0,cols=0,lo=Infinity,hi=-Infinity;
+       for(const line of text.split(/\r\n?|\n/)){
+        const clean=line.replace(/[#%].*/,'').trim();
+        if(!clean)continue;
+        const row=clean.split(/[\s,;]+/);
+        if(rows && row.length!==cols)throw Error('TXT 各行列数必须相同');
+        cols=row.length;rows++;
+        for(const token of row){
+         const v=Number(token);
+         if(!token||!Number.isFinite(v)||/^0[xob]/i.test(token))throw Error('TXT 仅支持有限实数');
+         lo=Math.min(lo,v);hi=Math.max(hi,v);
+        }
+       }
+       if(!rows||key!=='mask_data'&&rows!==cols)throw Error('请输入非空方阵');
+       if(key==='source_data'&&(lo<0||hi===0))throw Error('光源权重须非负且有正值');
+       if(key==='mask_data'&&(lo<0||hi>1))throw Error('掩膜振幅须在 0–1 之间');
+       input.value=text;info.textContent=rows+' × '+cols+' · 数值 '+lo+' 至 '+hi;
+       $('err').hidden=true;markChanged();
+      }catch(e){upload.value='';alertError(e)}
      };
-     label.append(upload);input.placeholder='选择本机 TXT 或直接粘贴矩阵';
+     const info=document.createElement('small');info.className='muted';
+     input.oninput=()=>{info.textContent='';upload.value=''};
+     label.append(upload,info);
+     if(key==='wave_data'){
+      const clear=document.createElement('button');clear.type='button';clear.textContent='移除方阵';
+      clear.onclick=()=>{input.value='';input.oninput();markChanged()};label.append(clear);
+     }
+     input.placeholder='选择本机 TXT 或直接粘贴矩阵';
     }
    }else if(['invert','ellipse'].includes(key)){
     input.type='checkbox';caption.className='check';caption.prepend(input);
@@ -1035,7 +1074,7 @@ function setForm(p,sampling=false){
  }
  if(!sampling){
   p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
-  $('upload_source_data').value=$('upload_mask_data').value='';
+  for(const key of ['source_data','mask_data','wave_data'])entry(key).oninput();
   if(p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
   if(!p.cd)entry('cd').value=p.pitch/2;
  }
@@ -1346,7 +1385,7 @@ def preview(p):
 
 
 def parse_settings(obj):
-    for key in ("source_data", "mask_data", "films", "rectangles"):
+    for key in ("source_data", "mask_data", "wave_data", "films", "rectangles"):
         if isinstance(obj.get(key), str):
             obj[key] = read_matrix(obj[key]) if obj[key].strip() else ()
     p = Settings(**obj)

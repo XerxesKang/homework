@@ -75,7 +75,7 @@ def preview(p):
 
 
 def parse_settings(obj):
-    for key in ("source_data", "mask_data", "films", "rectangles"):
+    for key in ("source_data", "mask_data", "wave_data", "films", "rectangles"):
         if isinstance(obj.get(key), str):
             obj[key] = read_matrix(obj[key]) if obj[key].strip() else ()
     p = Settings(**obj)

@@ -1,0 +1,4 @@
+# Optical path difference in waves: 0.02*x + 0.04*y
+-0.06 -0.04 -0.02
+-0.02  0     0.02
+ 0.02  0.04  0.06

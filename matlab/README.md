@@ -44,9 +44,11 @@ disp([nnz(reached),numel(reached)])
 - 胶厚需要在两个体素之间插值。限时模式仅用前沿外一层的暂估时间插值，不从该层继续传播。体素保留判定与全量模式使用同一阈值，胶厚可能有亚网格差异。需要精确对比胶厚时请勾选全量模式。默认预览 60 s 的对照中，保留区域相同，最大胶厚差约 0.414 nm。
 - 如果本机有旧版 `litho_fmm.mex*`，请用本版源码重新编译以支持第三个时间参数，或取消「优先使用 MEX」。
 
-## 光源与掩膜 TXT
+## 光源、掩膜与像差 TXT
 
-两个导入按钮都读取无表头的实数矩阵，按行排列，可用空格、制表符或逗号分隔。支持空行和以 `#` 或 `%` 开始的注释。矩阵行沿 Y 向下，列沿 X 向右。MAT 文件中同时保存输入矩阵，后续重算无需原文件。
+在「物镜」导入[像差 TXT 方阵](examples/wave.txt)，数值单位为 waves。边长由文件自动识别，列沿 X 向右，行沿 Y 向下，两轴端点对应归一化瞳坐标 −1 和 1。程序在单位圆内双线性插值，1 × 1 表示常量。总波前为方阵插值与 Fringe Z1–Z37 之和。仅使用文件时请清零 Z 系数，移除方阵会保留 Z 系数。
+
+三个导入按钮都读取无表头的实数矩阵，按行排列，可用空格、制表符或逗号分隔。支持空行和以 `#` 或 `%` 开始的注释。矩阵行沿 Y 向下，列沿 X 向右。MAT 文件中同时保存输入矩阵，后续重算无需原文件。
 
 ```matlab
 p = LithoLab('defaults');
@@ -55,6 +57,7 @@ p.sourceData = LithoLab('readtxt',fullfile('examples','source.txt'));
 p.polarization = 's';
 p.maskType = 'txt';
 p.maskData = LithoLab('readtxt',fullfile('examples','mask.txt'));
+p.waveData = LithoLab('readtxt',fullfile('examples','wave.txt'));
 s = LithoLab('source',p);
 mask = LithoLab('mask',p);
 r = LithoLab('simulate',p);

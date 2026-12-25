@@ -40,6 +40,19 @@ def example():
 
 
 class Inputs(unittest.TestCase):
+    def test_wave_map(self):
+        p = parse_settings({"wave_data": (EXAMPLES / "wave.txt").read_text()})
+        r = aerial_bulk(replace(p, zernike=[0.1] + [0] * 36))
+        x, y = np.meshgrid(*([r["frequency"] * p.wavelength / p.NA] * 2))
+        inside = abs(r["pupil"]) > 0
+        expected = 0.1 + 0.02 * x + 0.04 * y
+        assert_allclose(r["wavefront"][inside], expected[inside], atol=1e-14)
+        assert_array_equal(r["wavefront"][~inside], 0)
+        for bad in ("1 2", "NaN", "1 2\n3"):
+            with self.assertRaises(ValueError):
+                parse_settings({"wave_data": bad})
+
+
     def test_matrix_validation(self):
         self.assertEqual(read_matrix("\ufeff1, 0\n 0\t1 # example"), ((1, 0), (0, 1)))
         for text in ("# empty", "1 2\n1 2 3", "nan", "inf"):

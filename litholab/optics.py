@@ -7,6 +7,7 @@ from math import factorial
 import numpy as np
 from scipy.fft import fft, fft2, ifft2, next_fast_len
 from scipy.signal import resample
+from scipy.ndimage import map_coordinates
 
 
 @dataclass(frozen=True)
@@ -57,11 +58,12 @@ class Settings:
     ellipse: bool = False
     invert: bool = False
     rectangles: tuple = ((0, 0, 3200, 800, 1), (0, 0, 800, 3200, 1))
+    wave_data: tuple = ()
     zernike: tuple = (0.0,) * 37
 
     def __post_init__(self):
         # Freeze imported arrays so equality-based cache keys remain stable.
-        for key in ("source_data", "mask_data", "films", "rectangles"):
+        for key in ("source_data", "mask_data", "wave_data", "films", "rectangles"):
             object.__setattr__(
                 self, key, tuple(tuple(map(float, row)) for row in getattr(self, key))
             )
@@ -78,6 +80,7 @@ class Settings:
                 "source_data",
                 "source_type",
                 "mask_data",
+                "wave_data",
                 "mask_type",
                 "rectangles",
                 "polarization",
@@ -115,6 +118,10 @@ class Settings:
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
+        if self.wave_data:
+            a = np.asarray(self.wave_data)
+            if a.shape != (len(a), len(a)) or not np.isfinite(a).all():
+                raise ValueError("像差 TXT 需为有限实数方阵，单位 waves")
         if len(self.zernike) != 37 or not np.isfinite(self.zernike).all():
             raise ValueError("请填写 37 项有限的像差系数")
         inner = self.sigma_i if self.source_type == "annular" else 0
@@ -513,6 +520,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
     wave = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    if p.wave_data:
+        # Endpoints span the normalized pupil. Array axes are Y, X.
+        uv = np.stack([fy, fx]) * w / p.NA
+        coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
+        wave += map_coordinates(np.asarray(p.wave_data), coords, order=1, mode="nearest")
     pupil = np.sqrt(obj[:, 2, 2] / img[:, 2, 2]) * np.exp(
         2j * np.pi * (n[0] * p.defocus * (1 - img[:, 2, 2]) / w + wave)
     )

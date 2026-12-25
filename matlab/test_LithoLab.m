@@ -193,6 +193,12 @@ p.maskData=LithoLab('readtxt',fullfile(directory,'mask.txt'));
 p.fullDevelopment=false;
 r=LithoLab('simulate',p);
 near(r.source,p.sourceData/6,1e-13);
+q=p; q.waveData=LithoLab('readtxt',fullfile(directory,'wave.txt'));
+mapped=LithoLab('simulate',q,r);
+[wx,wy]=meshgrid(r.frequency*p.wavelength/p.NA);
+inside=abs(r.pupil)>0;
+delta=mapped.wavefront-r.wavefront;
+near(delta(inside),.02*wx(inside)+.04*wy(inside),1e-12);
 assert(any(r.mask(:)==.6));
 mixture=zeros(size(r.bulk));
 for j=find(p.sourceData(:)>0).'
