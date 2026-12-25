@@ -2,6 +2,7 @@ function test_LithoLab(testGUI)
 % Run test_LithoLab for numerical tests or test_LithoLab(true) with a desktop.
 if nargin==0, testGUI = false; end
 p = LithoLab('defaults');
+p.length=8000; p.periods=3;
 J = LithoLab('jones',[0 .8]/365,[0 0],365,1);
 near(J(:,:,1),eye(3),1e-14);
 near(J(:,:,2),[.6 0 .8;0 1 0;-.8 0 .6],1e-14);
@@ -108,6 +109,7 @@ near(dark.height,(700-p.seconds*p.r_min)*ones(p.N),1e-10);
 disp('PASS   caching, zero development time and uniform dissolution');
 
 p = LithoLab('defaults');
+p.length=8000; p.periods=3;
 p.N = 64; p.Ns = 7; p.dz = 70; p.pol_deg = 33; p.defocus = 210;
 small = LithoLab('simulate',p);
 p.dense = true;
@@ -132,6 +134,7 @@ assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testFeatures();
+testLines();
 if testGUI, checkGUI(items); end
 end
 
@@ -181,6 +184,34 @@ set(h,'Value',value);
 feval(get(h,'Callback'),h,[]);
 end
 
+function testLines()
+p=LithoLab('defaults');
+p.N=64; p.Ns=1; p.sigma_i=0; p.pitch=2560; p.cd=960; p.dz=140;
+p.fullDevelopment=false; p.seconds=0;
+for angle=[0 90]
+    p.rotation=angle;
+    if angle==90, p.maskType='isolatedLine'; end
+    r=LithoLab('simulate',p);
+    q=p; q.maskType='txt'; q.maskData=r.mask; q.dense=true;
+    ref=LithoLab('simulate',q);
+    near(r.air,ref.air,1e-12); near(r.bulk,ref.bulk,1e-12);
+    near(r.mask_spectrum,ref.mask_spectrum,1e-11);
+    assert(isequal(r.air,circshift(r.air,[angle==90 angle==0]+0)));
+end
+p.maskType='denseLines'; p.rotation=31; p.Ns=5;
+p.polarization='p'; p.offsetX=70; p.defocus=50;
+r=LithoLab('simulate',p);
+air=zeros(p.N); bulk=air;
+for i=1:size(r.source_rays,1)
+    f=LithoLab('fields',r,i,2);
+    air=air+sum(abs(f.air).^2,3);
+    bulk=bulk+sum(abs(f.bulk).^2,3);
+end
+near(air*r.air_scale,r.air,1e-12);
+near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
+disp('PASS   1D lines, 2D reference and oblique field reconstruction');
+end
+
 function testFeatures()
 p = LithoLab('defaults');
 p.N = 48; p.Ns = 7; p.dz = 50;
@@ -204,7 +235,7 @@ disp('PASS   circular / annular illumination, Jones polarization and transversal
 
 % The preview does not sample the half-period boundaries at ±1200 nm.
 fullGrid=LithoLab('full');
-fullGrid.cd=800;
+fullGrid.cd=800; fullGrid.length=8000; fullGrid.periods=3;
 xm=(-256:255)*80;
 original = (mod(round(abs(xm)*2/1600),2)==0 & abs(xm)<2400).' & abs(xm)<=4000;
 assert(isequal(LithoLab('mask',fullGrid),double(original)));

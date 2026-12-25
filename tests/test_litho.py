@@ -108,7 +108,7 @@ class Imaging(unittest.TestCase):
             assert_allclose(t, ty[:, None] * tx, atol=1e-11)
 
     def test_small_fft_matches_dense(self):
-        p = Settings(N=64, Ns=7, dz=70, defocus=210, pol_deg=33)
+        p = Settings(N=64, Ns=7, dz=70, defocus=210, pol_deg=33, length=8000, periods=3)
         fast = aerial_bulk(p)
         dense = aerial_bulk(p, dense=True)
         for key in ["air", "bulk"]:

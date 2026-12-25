@@ -97,12 +97,36 @@ class Inputs(unittest.TestCase):
         self.assertGreater(circ["source"][4, 4], 0)
         self.assertAlmostEqual(circ["source"].sum(), 1)
 
+    def test_infinite_lines(self):
+        # Integer number of periods, on-axis illumination: independent 2D reference.
+        base = Settings(N=64, Ns=1, sigma_i=0, pitch=2560, cd=960, dz=140)
+        for kind, angle in (("denseLines", 0), ("isolatedLine", 90)):
+            p = replace(base, mask_type=kind, rotation=angle)
+            r = aerial_bulk(p)
+            ref = aerial_bulk(
+                replace(p, mask_type="txt", mask_data=r["mask"]), dense=True
+            )
+            for key in ("air", "bulk", "mask_spectrum"):
+                assert_allclose(r[key], ref[key], atol=1e-11)
+            self.assertTrue(
+                np.all(np.diff(r["bulk"], axis=2 if angle == 0 else 1) == 0)
+            )
+        p = replace(base, rotation=31, Ns=5, polarization="p", offset_x=70, defocus=50)
+        r = aerial_bulk(p)
+        fields = [ray_fields(r, j + 1, 2) for j in range(len(r["source_rays"]))]
+        for key, expected in (("air", r["air"]), ("bulk", r["bulk"][1])):
+            total = sum(np.sum(abs(f[key]) ** 2, axis=-1) for f in fields)
+            assert_allclose(total * r[key + "_scale"], expected, atol=1e-12)
+        self.assertNotIn(
+            "line_orders", aerial_bulk(replace(base, mask_type="isolatedHole"))
+        )
+
     def test_mask_geometry(self):
-        x, m = make_mask(FULL)
+        x, m = make_mask(replace(FULL, length=8000, periods=3))
         self.assertEqual(m.sum(), 29 * 101)
         self.assertEqual((x[0], x[256], x[-1]), (-20480, 0, 20400))
         self.assertTrue(m[abs(x) == 1200, 256].all())
-        p = Settings()
+        p = Settings(periods=3)
 
         def count(kind):
             return make_mask(replace(p, mask_type=kind))[1].sum()
@@ -272,7 +296,7 @@ class Development(unittest.TestCase):
                 self.assertIsNot(r["arrival"], baseline["arrival"])
 
     def test_cutoff_and_cache(self):
-        p = Settings()
+        p = Settings(length=8000, periods=3)
         full = simulate(p)
         old = p, full
         for seconds in (0.0, 60.0, 120.0, 5.0, 50000.0):

@@ -58,7 +58,7 @@ if fullGrid
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
 p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.pol_deg = 0;
-p.pitch = 1600; p.length = 8000; p.periods = 3;
+p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
 p.m = 2; p.C = 0.008; p.dose = 220; p.diffusion = 36.2;
@@ -92,8 +92,8 @@ for j = 1:numel(names)
 end
 assert(p.N >= 16 && p.N <= 512 && mod(p.N,2)==0, 'N 须为 16 至 512 的偶数');
 assert(p.Ns>=1 && p.Ns<=61 && mod(p.Ns,2)==1, 'Ns 须为 1 至 61 的奇数');
-assert(p.periods >= 1 && fix(p.periods)==p.periods, '周期数须为正整数');
-assert(min([p.dx p.dz p.mag p.pitch p.length p.wavelength p.S p.r_min p.exponent])>0, ...
+assert(p.periods >= 0 && p.length>=0 && fix(p.periods)==p.periods, '线长和周期数须非负，周期数须为整数');
+assert(min([p.dx p.dz p.mag p.pitch p.wavelength p.S p.r_min p.exponent])>0, ...
     '采样、波长、倍率、掩模尺寸及速率参数须为正');
 assert(min([p.dose p.C p.seconds p.diffusion p.r_max])>=0 && ...
     p.notch>1 && p.threshold>0 && p.threshold<1,'请检查曝光、烘烤及显影参数');
@@ -360,28 +360,14 @@ x = cosd(p.rotation)*X+sind(p.rotation)*Y;
 y = -sind(p.rotation)*X+cosd(p.rotation)*Y;
 switch p.maskType
     case {'denseLines','isolatedLine'}
-        if p.cd==0, p.cd=p.pitch/2; end  % original 50% duty cycle
-        assert(p.cd>0 && p.length>0,'线宽和线长须为正');
-        if strcmp(p.maskType,'denseLines')
-            assert(p.cd<=p.pitch,'线宽不能大于周期');
-            if mod(p.periods,2)==1 && p.cd==p.pitch/2
-                % Match All.m half-period ties, including the inner edge of
-                % the two outer lines on the 80 nm mask grid.
-                lines = mod(round(abs(y)*2/p.pitch),2)==0 & abs(y)<p.pitch*p.periods/2;
-            else
-                local = latticeDistance(y,p.pitch,p.periods);
-                lines = local>=-p.cd/2 & local<p.cd/2;
-            end
-        else
-            lines = abs(y)<p.cd/2;
-        end
-        mask = double(lines & abs(x)<=p.length/2);
+        mask = double(lineProfile(p,y) & (p.length==0 | abs(x)<=p.length/2));
     case {'denseHoles','isolatedHole'}
         assert(p.holeX>0 && p.holeY>0,'孔径须为正');
         if strcmp(p.maskType,'denseHoles')
             assert(p.holeX<=p.pitchX && p.holeY<=p.pitch,'孔径不能大于周期');
             x=latticeDistance(x,p.pitchX,p.countX);
-            y=latticeDistance(y,p.pitch,p.periods);
+            countY=p.periods; if countY==0, countY=3; end
+            y=latticeDistance(y,p.pitch,countY);
         end
         if p.ellipse
             mask = double((2*x/p.holeX).^2+(2*y/p.holeY).^2<=1);
@@ -419,39 +405,29 @@ index = min(count-1,max(0,index));
 local = pos-(index-(count-1)/2)*pitch;
 end
 
-function r = imageFields(p,progress)
-N = p.N; w = p.wavelength; m = p.m;
-n0 = p.films(1,1); d = p.films(m,3);
-r.z = linspace(0,d,ceil(d/p.dz)+1);
-r.x = (-N/2:N/2-1)*p.dx;
-xm = r.x/p.mag;
-r.mask = makeMask(p);
-illum = illumination(p);
-r.source = illum.weights; r.jones = illum.jones;
-r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
-sx=illum.sx; sy=illum.sy; js=illum.js;
-weight = r.source(r.source>0);
-r.y=r.x; r.mask_axis=xm; r.source_axis=illum.axis;
-r.source_rays=[sx sy weight js];
-r.mask_spectrum=fftshift(fft2(r.mask));
-% Reuse 1D FFTs whenever the sampled mask actually has rank one.
-[peak,pivot] = max(r.mask(:));
-[py,px]=ind2sub(size(r.mask),pivot);
-window = r.mask(py,:); stripes = r.mask(:,px).';
-if peak>0, stripes=stripes/peak; end
-separable = isequal(stripes.'*window,r.mask);
-if separable
-    % Repeated x/y coordinates in a source grid share the same 1D FFT.
-    [ux,~,sourceCol]=unique(sx);
-    [uy,~,sourceRow]=unique(sy);
-    tx = fft(window.*exp(2i*pi*ux*xm),[],2);
-    ty = fft(stripes.*exp(2i*pi*uy*xm),[],2);
+function lines=lineProfile(p,y)
+if p.cd==0, p.cd=p.pitch/2; end  % original 50% duty cycle
+assert(p.cd>0 && p.length>=0,'检查线宽和线长');
+if strcmp(p.maskType,'denseLines')
+    assert(p.cd<=p.pitch,'线宽不能大于周期');
+    if p.periods==0
+        local=mod(y+p.pitch/2,p.pitch)-p.pitch/2;
+        lines=local>=-p.cd/2 & local<p.cd/2;
+    elseif mod(p.periods,2)==1 && p.cd==p.pitch/2
+        % Match All.m half-period ties, including the inner edge of
+        % the two outer lines on the 80 nm mask grid.
+        lines = mod(round(abs(y)*2/p.pitch),2)==0 & abs(y)<p.pitch*p.periods/2;
+    else
+        local = latticeDistance(y,p.pitch,p.periods);
+        lines = local>=-p.cd/2 & local<p.cd/2;
+    end
+else
+    lines = abs(y)<p.cd/2;
 end
-r.frequency = (-N/2:N/2-1)/(N*p.dx);
-[ix,iy] = meshgrid(-N/2:N/2-1);
-ap = hypot(ix,iy)/(N*p.dx)<=p.NA/w;
-ix = ix(ap); iy = iy(ap);
-fx = ix/(N*p.dx); fy = iy/(N*p.dx);
+end
+
+function [obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis(p,fx,fy)
+w=p.wavelength; n0=p.films(1,1);
 obj = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1);
 img = Jones_Polar_ex(fx,fy,w,n0);
 co = reshape(obj(3,3,:),[],1);
@@ -473,16 +449,134 @@ end
 wave=zernike+imported;
 defocus=n0*p.defocus*(1-ci)/w;
 apodization=sqrt(co./ci);
+pupil = apodization.*exp(2i*pi*(defocus+wave));
+angle = asin(w*hypot(fx,fy)/n0);
+fs = E_trans_coeff_eff('s',angle,p.films,w);
+fp = E_trans_coeff_eff('p',angle,p.films,w);
+end
+
+function r = lineImage(p,r,progress)
+% The source shifts every order in both pupil coordinates.
+normal=[-sind(p.rotation),cosd(p.rotation)];
+dx=p.dx/p.mag;
+span=p.N*dx;
+if strcmp(p.maskType,'denseLines') && p.periods==0 && p.pitch<=span
+    span=p.pitch;
+elseif all(normal)
+    span=2*span;
+end
+L=max(4,2*ceil(span/(2*dx)-1e-12));
+orders=(-L/2:L/2-1).';
+profile=double(lineProfile(p,orders*span/L-normal*[p.offsetX;p.offsetY]));
+if p.invert, profile=1-profile; end
+coeff=fft(ifftshift(profile))/L;
+m=p.m; nz=numel(r.z);
+total=zeros(L,nz+1);
+nr=size(r.source_rays,1);
+records=cell(nr,1);
+for i=1:nr
+    ray=r.source_rays(i,:);
+    f=(ray(1:2)+orders*normal/span)/p.mag;
+    keep=hypot(f(:,1),f(:,2))<=p.NA/p.wavelength*(1+1e-13);
+    k=orders(keep); idx=1+mod(k,L);
+    fx=f(keep,1); fy=f(keep,2);
+    [obj,img,pupil,fs,fp]=opticalBasis(p,fx,fy);
+    field=rotateRays(obj,ray(4:6),true).*(pupil.*coeff(idx)*sqrt(ray(3)));
+    air=rotateRays(img,field,false);
+    phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
+    sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
+    film=[fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m),fs.r(:,m),fp.r(:,m)];
+    bulk=lineBulk(phi,sp,film,r.z,r.z(end));
+    freq=complex(zeros(L,3*(nz+1)));
+    freq(idx,:)=[air bulk];
+    power=abs(ifft(freq,[],1)*L).^2;
+    total(:,1)=total(:,1)+sum(power(:,1:3),2);
+    total(:,2:end)=total(:,2:end)+sum(reshape(power(:,4:end),L,nz,3),3);
+    records{i}=[i*ones(size(k)),k,fx,fy,coeff(idx),air,sp,film];
+    if mod(i,10)==0 || i==nr
+        progress(sprintf('一维成像 %d / %d',i,nr),.68*i/nr);
+    end
+end
+% Evaluate the summed 1D Fourier series on the rotated wafer grid.
+modes=fftshift(fft(total,[],1),1)/L;
+active=abs(orders)<=2*p.NA*span*p.mag/p.wavelength+1e-10;
+orders=orders(active); modes=modes(active,:);
+phase=2i*pi*r.mask_axis(:)*orders.'/span;
+if ~all(normal)
+    values=real(exp(sum(normal)*phase)*modes);
+    out=repmat(reshape(values,p.N,1,[]),1,p.N,1);
+    if normal(1), out=permute(out,[2 1 3]); end
+else
+    ex=exp(normal(1)*phase); ey=exp(normal(2)*phase);
+    out=zeros(p.N,p.N,nz+1);
+    for h=1:nz+1
+        out(:,:,h)=real((ey.*modes(:,h).')*ex.');
+    end
+end
+r.line_orders=vertcat(records{:});
+r.fft_size=L; r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
+r.air=r.air_scale*max(out(:,:,1),0);
+r.bulk=r.bulk_scale*max(out(:,:,2:end),0);
+end
+
+function bulk=lineBulk(phi,sp,f,z,d)
+[es,er,ez]=filmTransfer(f(:,1),f(:,2),f(:,3),f(:,4),f(:,5),f(:,6),z,d);
+s=es.*sp(:,1); radial=er.*sp(:,2);
+bulk=[-sin(phi).*s+cos(phi).*radial cos(phi).*s+sin(phi).*radial ez.*sp(:,2)];
+end
+
+function fields=lineFields(r,fields)
+rows=r.line_orders(real(r.line_orders(:,1))==fields.source_index,:);
+f=real(rows(:,3:4));
+fields.frequencies=f;
+fields.spectrum=rows(:,5); fields.sp=rows(:,9:10);
+bulk=lineBulk(atan2(f(:,2),f(:,1)),fields.sp,rows(:,11:16),fields.z_nm,r.z(end));
+ex=exp(2i*pi*r.x(:)*f(:,1).'); ey=exp(2i*pi*r.x(:)*f(:,2).');
+for j=1:3
+    fields.air(:,:,j)=(ey.*rows(:,5+j).')*ex.';
+    fields.bulk(:,:,j)=(ey.*bulk(:,j).')*ex.';
+end
+end
+
+function r = imageFields(p,progress)
+N = p.N; w = p.wavelength; m = p.m;
+n0 = p.films(1,1); d = p.films(m,3);
+r.z = linspace(0,d,ceil(d/p.dz)+1);
+r.x = (-N/2:N/2-1)*p.dx;
+xm = r.x/p.mag;
+r.mask = makeMask(p);
+illum = illumination(p);
+r.source = illum.weights; r.jones = illum.jones;
+r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
+sx=illum.sx; sy=illum.sy; js=illum.js;
+weight = r.source(r.source>0);
+r.y=r.x; r.mask_axis=xm; r.source_axis=illum.axis;
+r.source_rays=[sx sy weight js];
+isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
+% Diagnostic of the displayed raster, independent of the diffraction orders.
+if isLine && mod(p.rotation,90)==0
+    r.mask_spectrum=zeros(N);
+    if mod(p.rotation,180)==0
+        r.mask_spectrum(:,N/2+1)=N*fftshift(fft(r.mask(:,1)));
+    else
+        r.mask_spectrum(N/2+1,:)=N*fftshift(fft(r.mask(1,:)));
+    end
+else
+    r.mask_spectrum=fftshift(fft2(r.mask));
+end
+r.frequency = (-N/2:N/2-1)/(N*p.dx);
+[ix,iy] = meshgrid(-N/2:N/2-1);
+ap = hypot(ix,iy)/(N*p.dx)<=p.NA/w;
+ix = ix(ap); iy = iy(ap);
+fx = ix/(N*p.dx); fy = iy/(N*p.dx);
+[obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis(p,fx,fy);
+phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
+wave=zernike+imported;
 r.wave_zernike=toGrid(ap,zernike);
 r.wave_import=toGrid(ap,imported);
 r.wave_defocus=toGrid(ap,defocus);
 r.apodization=toGrid(ap,apodization);
 r.wavefront = toGrid(ap,wave);
-pupil = apodization.*exp(2i*pi*(defocus+wave));
-phi = atan2(fy,fx); sn = sin(phi); c = cos(phi);
-angle = asin(w*hypot(fx,fy)/n0);
-fs = E_trans_coeff_eff('s',angle,p.films,w);
-fp = E_trans_coeff_eff('p',angle,p.films,w);
 r.pupil = toGrid(ap,pupil);
 r.jones_zx = toGrid(ap,img(3,1,:));
 r.theta = toGrid(ap,fs.theta(:,m));
@@ -499,6 +593,23 @@ r.interface_ts=fs.interface_t; r.interface_tp=fp.interface_t;
 r.layer_theta=fs.theta; r.layer_kz=fs.kz; r.layer_alpha=fs.alpha; r.layer_phase=fs.a;
 r.layer_ts=fs.t; r.layer_tp=fp.t; r.layer_rs=fs.r; r.layer_rp=fp.r;
 r.kz=toGrid(ap,fs.kz(:,m));
+if isLine
+    r=lineImage(p,r,progress);
+    return
+end
+% Reuse 1D FFTs whenever the sampled mask actually has rank one.
+[peak,pivot] = max(r.mask(:));
+[py,px]=ind2sub(size(r.mask),pivot);
+window = r.mask(py,:); stripes = r.mask(:,px).';
+if peak>0, stripes=stripes/peak; end
+separable = isequal(stripes.'*window,r.mask);
+if separable
+    % Repeated x/y coordinates in a source grid share the same 1D FFT.
+    [ux,~,sourceCol]=unique(sx);
+    [uy,~,sourceRow]=unique(sy);
+    tx = fft(window.*exp(2i*pi*ux*xm),[],2);
+    ty = fft(stripes.*exp(2i*pi*uy*xm),[],2);
+end
 [es,er,ez]=filmTransfer(fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m), ...
     fs.r(:,m),fp.r(:,m),r.z,d);
 clear fs fp
@@ -552,6 +663,10 @@ assert(isscalar(sourceIndex) && sourceIndex==fix(sourceIndex) && sourceIndex>=1 
 ray=rays(sourceIndex,:);
 fields.source_index=sourceIndex; fields.z_index=zIndex;
 fields.z_nm=r.z(zIndex); fields.weight=ray(3);
+if isfield(r,'line_orders')
+    fields=lineFields(r,fields);
+    return
+end
 x=r.mask_axis(:).';
 fields.spectrum=fftshift(fft2(r.mask.*exp(2i*pi*(ray(1)*x+ray(2)*x.'))));
 ap=logical(r.aperture);
@@ -1008,11 +1123,11 @@ maskKind = control(page,'popupmenu',[0 .908 .62 .084], ...
     'Tag','maskType','Callback',@dirty);
 invert = control(page,'checkbox',[.66 .917 .34 .07],'明暗反转','Callback',@dirty,'Tag','invert');
 fieldBox(page,'cd','线宽  / nm',0,.783);
-fieldBox(page,'length','线长  / nm',1,.783);
+fieldBox(page,'length','线长 nm (0 无限)',1,.783);
 fieldBox(page,'holeX','孔宽 X  / nm',0,.783);
 fieldBox(page,'holeY','孔高 Y  / nm',1,.783);
 fieldBox(page,'pitch','周期 Y  / nm',0,.65);
-fieldBox(page,'periods','重复数 Y',1,.65);
+fieldBox(page,'periods','重复数 Y (0 铺线)',1,.65);
 fieldBox(page,'pitchX','周期 X  / nm',0,.517);
 fieldBox(page,'countX','重复数 X',1,.517);
 fieldBox(page,'offsetX','中心 X  / nm',0,.384);
@@ -1216,7 +1331,8 @@ runModel();
         toggleFields({'pol_deg'},get(pol,'Value')==5);
         toggleFields({'cd','length'},kind<=2);
         toggleFields({'holeX','holeY'},kind==3 || kind==4);
-        toggleFields({'periods','pitch'},kind==1 || kind==4);
+        toggleFields({'periods'},kind==1 || kind==4);
+        toggleFields({'pitch'},kind<=2 || kind==4);
         toggleFields({'pitchX','countX'},kind==4);
         toggleFields({'offsetX','offsetY','rotation'},kind~=6);
         show(ellipse,kind==3 || kind==4);
