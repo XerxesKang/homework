@@ -931,6 +931,7 @@ figcaption{margin-top:5px}
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
 <div class="title" id="txtTools" hidden>
+<button id="saveMat" type="button" hidden>MAT 另存为…</button><small id="matStatus" role="status"></small>
 <select id="txtPart" aria-label="导出截面"></select>
 <a id="txt" download>导出当前 TXT</a><a id="allTxt" download>全部 TXT · ZIP</a>
 <small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
@@ -1186,6 +1187,27 @@ async function json(url,options){
  if(!response.ok)throw Error(data.message||'请求失败');
  return data;
 }
+const saveMat=$('saveMat');
+saveMat.hidden=typeof window.showSaveFilePicker!=='function';
+saveMat.onclick=async()=>{
+ if(busy||!result)return;
+ saveMat.disabled=true;
+ const status=$('matStatus');
+ try{
+  const handle=await window.showSaveFilePicker({
+   suggestedName:'litho_result.mat',excludeAcceptAllOption:true,
+   types:[{description:'MATLAB 结构体',accept:{'application/octet-stream':['.mat']}}]
+  });
+  if(!handle.name.toLowerCase().endsWith('.mat'))throw Error('请指定 .mat 文件');
+  status.textContent='正在写入 '+handle.name;
+  const response=await fetch('/data.mat');
+  if(!response.ok||!response.body)throw Error('无法读取仿真结果');
+  await response.body.pipeTo(await handle.createWritable());
+  status.textContent='已保存 '+handle.name;
+ }catch(e){
+  status.textContent=e.name==='AbortError'?'已取消保存':'保存失败 · '+e.message;
+ }finally{saveMat.disabled=false}
+};
 async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
@@ -1390,8 +1412,28 @@ def matlab_archive(file, p, data):
             row, col = np.nonzero(data["source"])
             value = value[np.lexsort((row, col))]
         result[key] = np.moveaxis(value, 0, -1) if value.ndim == 3 else value
-    result["settings_json"] = json.dumps(asdict(p))
+    result["params"] = asdict(p)
+    result["settings_json"] = json.dumps(result["params"])
     savemat(file, {"data": result}, appendmat=False)
+
+
+def export_mat(path, p, data):
+    """Write an existing simulation to a MAT file, creating its parent folders."""
+    path = Path(path).expanduser()
+    if not path.suffix:
+        path = path.with_suffix(".mat")
+    if path.suffix.lower() != ".mat":
+        raise ValueError("请指定 .mat 文件")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with tmp.open("wb") as out:
+            matlab_archive(out, p, data)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path.absolute()
 
 
 def arrows(data):
@@ -1732,10 +1774,11 @@ def main():
                 print(stage, i, "/", n, flush=True)
 
         result = simulate(p, report)
-        with args.output.open("wb") as f:
-            (matlab_archive if args.output.suffix.lower() == ".mat" else archive)(
-                f, p, result
-            )
+        if args.output.suffix.lower() == ".mat":
+            export_mat(args.output, p, result)
+        else:
+            with args.output.open("wb") as f:
+                archive(f, p, result)
         print("已保存", args.output)
         return
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:

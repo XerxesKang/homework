@@ -27,6 +27,18 @@ LithoLab
 - 三维数据显示 XY、固定 Y 的 XZ 和固定 X 的 YZ 三个截面，深度向下增大。点击图像或移动滑块定位。二维数据显示 XY 图与 X、Y 两条截线。切换「俯视图 / 双角度曲面」可从 −42° 和 48° 两个方位观察当前 XY 平面的标量值。
 - 「导出 MAT」保存最近一次成功计算的 `data` 结构体，包含参数、复振幅、三维场和计时。体数组顺序为 **(y, x, z)**。对比 Python 结果时用 `permute(data.bulk,[3 1 2])` 对齐。
 
+## 指定路径保存 MAT
+
+在界面点击「导出 MAT」选择文件。脚本可把已有仿真结果直接保存到指定路径，自动创建父目录并补齐省略的 .mat 后缀。同名文件会被替换。
+
+```matlab
+p = LithoLab('defaults');
+r = LithoLab('simulate',p);
+path = LithoLab('exportmat',r,fullfile(pwd,'results','run01.mat'));
+s = load(path,'data');
+disp(s.data.params)
+```
+
 ## TXT 导出与显影模型
 
 结果区的「当前 TXT」可选择 XY、XZ、YZ 或二维图的 X、Y 剖面。「全部 TXT」在所选位置创建独立子目录，写入 24 个显示量的 72 份数值文件。也可调用 `LithoLab('exporttxt',r,'bulk',[ix iy iz],folder)`，目录需已存在，脚本写入会覆盖同名文件。坐标和单位在首行注释中。

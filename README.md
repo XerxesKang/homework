@@ -51,6 +51,22 @@ uv run litho.py --full --until 60 --output limited.mat
 - 全量模式可复用到达时间场。取消「计算全胶到达时间场」会按指定秒数限制快速行进法的传播范围。未到达位置显示为灰色，导出为正无穷。更改截止时间会重算显影。前沿插值使用已到达邻点估计，测量精确胶厚时建议使用全量模式。
 - 导出 NPZ 保留原始复数和双精度数组，体数据按 (z, y, x) 排列。导出 MAT 可在 MATLAB 中用 `load('litho.mat')` 打开，体数据在 `data` 中按 (y, x, z) 排列。参数保存在 `data.settings_json` 中，使用 `jsondecode` 读取。原始网格文件约 0.8 GB，建议预留数 GB 空闲内存及磁盘空间。
 
+### 指定路径保存 MAT 结构体
+
+在支持文件保存对话框的本地 Chrome 或 Edge 中，结果区的「MAT 另存为…」可指定目录和文件名。其他浏览器请用顶部「导出 MAT」并在浏览器设置中启用下载前询问位置。保存最近一次成功仿真的完整结果，修改参数后需重新运行才能导出新结果。
+
+单文件版可运行 `uv run litho.py --output "results/run01.mat"`。已有结果可直接保存，不需要重算。请传入该次仿真的参数，避免参数与结果不一致。
+
+```python
+from litho import Settings, simulate, export_mat
+
+p = Settings()
+result = simulate(p)
+path = export_mat("results/run01.mat", p, result)
+```
+
+模块版从 `litholab.__main__` 导入 `export_mat`。函数会创建父目录，省略扩展名时补上 .mat，同名文件会被替换。MATLAB 中可用 `s = load('results/run01.mat','data');` 读取，参数为 `s.data.params`，胶内光强为 `s.data.bulk`，同时保留原有 JSON 字段。
+
 ### 导出 TXT
 
 在结果窗口选择显示量和截线，点击「导出当前 TXT」。二维显示量可选 XY 矩阵、X 或 Y 剖面，三维显示量可选 XY、XZ、YZ。双角度曲面共用原始 XY 网格。点击「全部 TXT · ZIP」一次下载 24 个显示量共 72 份 TXT。MATLAB 版写入新目录。光源、光瞳和实空间各使用自己的网格，同类沿用当前截线，其余取中心，所有体数据使用同一深度。

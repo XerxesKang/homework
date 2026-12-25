@@ -19,6 +19,8 @@ switch lower(action)
         out = defaults(strcmpi(action,'full'));
     case 'simulate'
         out = simulate(varargin{:});
+    case 'exportmat'
+        out = exportMat(varargin{:});
     case 'exporttxt'
         out = exportViews(varargin{:});
     case 'rate'
@@ -723,6 +725,31 @@ switch p.model
 end
 end
 
+function path = exportMat(data,path)
+assert(isstruct(data) && isscalar(data) && isfield(data,'params'),'需要仿真结果结构体');
+[folder,name,ext]=fileparts(char(path));
+assert(~isempty(name) && (isempty(ext) || strcmpi(ext,'.mat')),'请指定 .mat 文件');
+if isempty(ext), ext='.mat'; end
+if isempty(folder), folder=pwd; end
+if ~exist(folder,'dir')
+    [ok,msg]=mkdir(folder); assert(ok,'%s',msg);
+end
+path=fullfile(folder,[name ext]);
+assert(~exist(path,'dir'),'目标文件名与目录重名');
+tmp=[tempname(folder) '.mat'];
+try
+    if exist('OCTAVE_VERSION','builtin')
+        save(tmp,'data','-mat7-binary');
+    else
+        save(tmp,'data','-v7.3');
+    end
+    [ok,msg]=movefile(tmp,path,'f'); assert(ok,'%s',msg);
+catch err
+    if exist(tmp,'file'), delete(tmp); end
+    rethrow(err);
+end
+end
+
 function count = exportViews(r,key,idx,folder)
 items=stages(); base=makeViews(r,key,idx); count=0;
 for j=1:size(items,1)
@@ -1206,13 +1233,12 @@ runModel();
         if isempty(result) || busy, return; end
         [file,folder] = uiputfile('*.mat','保存仿真结果','litho_result.mat');
         if isequal(file,0), return; end
-        data = result; %#ok<NASGU>
-        if exist('OCTAVE_VERSION','builtin')
-            save(fullfile(folder,file),'data','-mat7-binary');
-        else
-            save(fullfile(folder,file),'data','-v7.3');
+        try
+            path=exportMat(result,fullfile(folder,file));
+            set(status,'String',['已保存   ' path]);
+        catch err
+            set(status,'String',['保存失败   ' err.message]);
         end
-        set(status,'String',['已保存   ' fullfile(folder,file)]);
     end
 
     function switchStage(varargin)

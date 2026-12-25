@@ -1,6 +1,7 @@
 """Numerical and interchange checks for the Python and MATLAB workbenches."""
 
 import json
+import tempfile
 import unittest
 import zipfile
 from dataclasses import replace
@@ -11,7 +12,14 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.io import loadmat
 
-from litholab.__main__ import export_text, matlab_archive, parse_settings, preview, view
+from litholab.__main__ import (
+    export_mat,
+    export_text,
+    matlab_archive,
+    parse_settings,
+    preview,
+    view,
+)
 from litholab.optics import (
     FULL,
     Settings,
@@ -201,6 +209,15 @@ class Development(unittest.TestCase):
         assert_allclose(mat["bulk"], data["bulk"].transpose(1, 2, 0))
         assert_allclose(mat["jones"][:, :, 0], data["jones"][1])
         self.assertEqual(json.loads(mat["settings_json"])["mask_type"], "txt")
+        with tempfile.TemporaryDirectory() as folder:
+            path = export_mat(Path(folder) / "结果" / "run", p, data)
+            self.assertEqual(path.name, "run.mat")
+            saved = loadmat(path, simplify_cells=True)["data"]
+            self.assertEqual(saved["params"]["model"], p.model)
+            assert_array_equal(saved["bulk"], mat["bulk"])
+            assert_array_equal(saved["pupil"], data["pupil"])
+            with self.assertRaises(ValueError):
+                export_mat(path.with_suffix(".txt"), p, data)
         packed = view(p, data, "bulk", 4, 12, 21)
         base = data["bulk"]
         assert_allclose(

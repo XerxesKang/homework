@@ -43,8 +43,28 @@ def matlab_archive(file, p, data):
             row, col = np.nonzero(data["source"])
             value = value[np.lexsort((row, col))]
         result[key] = np.moveaxis(value, 0, -1) if value.ndim == 3 else value
-    result["settings_json"] = json.dumps(asdict(p))
+    result["params"] = asdict(p)
+    result["settings_json"] = json.dumps(result["params"])
     savemat(file, {"data": result}, appendmat=False)
+
+
+def export_mat(path, p, data):
+    """Write an existing simulation to a MAT file, creating its parent folders."""
+    path = Path(path).expanduser()
+    if not path.suffix:
+        path = path.with_suffix(".mat")
+    if path.suffix.lower() != ".mat":
+        raise ValueError("请指定 .mat 文件")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with tmp.open("wb") as out:
+            matlab_archive(out, p, data)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path.absolute()
 
 
 def arrows(data):
@@ -385,10 +405,11 @@ def main():
                 print(stage, i, "/", n, flush=True)
 
         result = simulate(p, report)
-        with args.output.open("wb") as f:
-            (matlab_archive if args.output.suffix.lower() == ".mat" else archive)(
-                f, p, result
-            )
+        if args.output.suffix.lower() == ".mat":
+            export_mat(args.output, p, result)
+        else:
+            with args.output.open("wb") as f:
+                archive(f, p, result)
         print("已保存", args.output)
         return
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
