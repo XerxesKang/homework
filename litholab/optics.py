@@ -1,9 +1,11 @@
 """Vector imaging with exp(+i k z), n + i*kappa. Lengths in nm."""
 
+import re
 from dataclasses import dataclass
+from math import factorial
 
 import numpy as np
-from scipy.fft import fft, ifft2, next_fast_len
+from scipy.fft import fft, fft2, ifft2, next_fast_len
 from scipy.signal import resample
 
 
@@ -38,9 +40,49 @@ class Settings:
     S: float = 201.6
     seconds: float = 60
 
+    full_development: bool = True
+    source_type: str = "annular"
+    source_data: tuple = ()
+    polarization: str = "linear"
+    mask_type: str = "denseLines"
+    mask_data: tuple = ()
+    cd: float = 0
+    hole_x: float = 800
+    hole_y: float = 800
+    pitch_x: float = 1600
+    count_x: int = 3
+    offset_x: float = 0
+    offset_y: float = 0
+    rotation: float = 0
+    ellipse: bool = False
+    invert: bool = False
+    rectangles: tuple = ((0, 0, 3200, 800, 1), (0, 0, 800, 3200, 1))
+    zernike: tuple = (0.0,) * 37
+
+    def __post_init__(self):
+        # Freeze imported arrays so equality-based cache keys remain stable.
+        for key in ("source_data", "mask_data", "films", "rectangles"):
+            object.__setattr__(
+                self, key, tuple(tuple(map(float, row)) for row in getattr(self, key))
+            )
+        object.__setattr__(self, "zernike", tuple(map(float, self.zernike)))
+
     def validate(self):
         for name, value in vars(self).items():
-            if name == "films":
+            if name in ("full_development", "ellipse", "invert"):
+                if not isinstance(value, bool):
+                    raise ValueError(f"{name} 须为布尔值")
+                continue
+            if name in (
+                "films",
+                "source_data",
+                "source_type",
+                "mask_data",
+                "mask_type",
+                "rectangles",
+                "polarization",
+                "zernike",
+            ):
                 continue
             if type(value) not in (int, float) or not np.isfinite(value):
                 raise ValueError(f"{name} 必须是有限数值")
@@ -73,7 +115,10 @@ class Settings:
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
-        if not 0 <= self.sigma_i <= self.sigma_o <= 1:
+        if len(self.zernike) != 37 or not np.isfinite(self.zernike).all():
+            raise ValueError("请填写 37 项有限的像差系数")
+        inner = self.sigma_i if self.source_type == "annular" else 0
+        if self.source_type != "txt" and not 0 <= inner <= self.sigma_o <= 1:
             raise ValueError("需要 0 ≤ σ 内 ≤ σ 外 ≤ 1")
         films = np.asarray(self.films, float)
         if (
@@ -204,30 +249,214 @@ def E_trans_coeff_eff(
     return tuple(x[m - 1] for x in fields)
 
 
+def read_matrix(text):
+    """Parse pasted/loaded TXT data without interpreting Python expressions."""
+    rows = []
+    for line in text.lstrip("\ufeff").splitlines():
+        line = re.split(r"[#%]", line, 1)[0].strip()
+        if not line:
+            continue
+        row = tuple(float(v) for v in re.split(r"[\s,;]+", line))
+        if (rows and len(row) != len(rows[0])) or not np.isfinite(row).all():
+            raise ValueError("TXT 每行须有相同列数且均为有限实数")
+        rows.append(row)
+    if not rows:
+        raise ValueError("TXT 中没有数据")
+    return tuple(rows)
+
+
+def fringe_modes():
+    """Fringe ordering, signed m specifies cosine (+) or sine (-)."""
+    modes = []
+    for band in range(6):
+        for m in range(band, 0, -1):
+            modes.extend(((2 * band - m, m), (2 * band - m, -m)))
+        modes.append((2 * band, 0))
+    return (*modes, (12, 0))
+
+
+def Zernike37(x, y, coeff):
+    """Unnormalized Fringe Z1–Z37, coordinates in pupil radii, result in waves."""
+    coeff = np.asarray(coeff, float)
+    if coeff.shape != (37,) or not np.isfinite(coeff).all():
+        raise ValueError("需要 37 个有限实数像差系数")
+    rho, phi = np.hypot(x, y), np.arctan2(y, x)
+    inside = rho <= 1 + 1e-12
+    rho = np.where(inside, rho, 0.0)
+    wave = np.zeros_like(rho)
+    for a, (n, signed_m) in zip(coeff, fringe_modes(), strict=True):
+        if a == 0:
+            continue
+        m = abs(signed_m)
+        radial = sum(
+            (-1) ** k
+            * factorial(n - k)
+            / (factorial(k) * factorial((n + m) // 2 - k) * factorial((n - m) // 2 - k))
+            * rho ** (n - 2 * k)
+            for k in range((n - m) // 2 + 1)
+        )
+        wave += a * radial * (np.sin(m * phi) if signed_m < 0 else np.cos(m * phi))
+    return np.where(inside, wave, 0.0)
+
+
+def _distance(pos, pitch, count):
+    if not pitch > 0 or type(count) is not int or count < 1:
+        raise ValueError("周期须为正，重复数须为正整数")
+    index = np.clip(np.floor(pos / pitch + count / 2), 0, count - 1)
+    return pos - (index - (count - 1) / 2) * pitch
+
+
 def make_mask(p):
-    # MATLAB's tm(rowMask,colMask) varies periodically along the row axis.
-    x = (np.arange(p.N) - p.N // 2 + 1) * p.dx / p.mag
-    lines = (np.floor(np.abs(x) * 2 / p.pitch + 0.5) % 2 == 0) & (
-        abs(x) < p.pitch * p.periods / 2
-    )
-    window = abs(x) <= p.length / 2
-    if not (lines.any() and window.any()):
-        raise ValueError("掩模为空")
-    return x, lines[:, None] * window
+    """Sample a mask at mask scale. Rows increase downwards, as in All.m."""
+    axis = (np.arange(p.N) - p.N // 2 + 1) * p.dx / p.mag
+    X, Y = np.meshgrid(axis - p.offset_x, axis - p.offset_y)
+    rad = np.deg2rad(p.rotation)
+    c, s = np.cos(rad), np.sin(rad)
+    if p.rotation % 90 == 0:
+        c, s = np.rint(c), np.rint(s)
+    x, y = c * X + s * Y, -s * X + c * Y
+    if p.mask_type in ("denseLines", "isolatedLine"):
+        width = p.cd or p.pitch / 2
+        if width <= 0:
+            raise ValueError("线宽须为正，填 0 表示半周期")
+        if p.mask_type == "isolatedLine":
+            lines = abs(y) < width / 2
+        elif width > p.pitch:
+            raise ValueError("线宽不能超过周期")
+        elif p.periods % 2 and width == p.pitch / 2:
+            # Match the original MATLAB tie-breaking on pixel boundaries.
+            lines = (np.floor(abs(y) * 2 / p.pitch + 0.5) % 2 == 0) & (
+                abs(y) < p.pitch * p.periods / 2
+            )
+        else:
+            local = _distance(y, p.pitch, p.periods)
+            lines = (local >= -width / 2) & (local < width / 2)
+        mask = lines & (abs(x) <= p.length / 2)
+    elif p.mask_type in ("isolatedHole", "denseHoles"):
+        if min(p.hole_x, p.hole_y) <= 0:
+            raise ValueError("孔径须为正")
+        if p.mask_type == "denseHoles":
+            if p.hole_x > p.pitch_x or p.hole_y > p.pitch:
+                raise ValueError("孔径不能大于周期")
+            x = _distance(x, p.pitch_x, p.count_x)
+            y = _distance(y, p.pitch, p.periods)
+        if p.ellipse:
+            mask = (2 * x / p.hole_x) ** 2 + (2 * y / p.hole_y) ** 2 <= 1
+        else:
+            mask = (abs(x) < p.hole_x / 2) & (abs(y) < p.hole_y / 2)
+    elif p.mask_type == "custom":
+        rects = np.asarray(p.rectangles, float)
+        if (
+            rects.ndim != 2
+            or rects.shape[1] != 5
+            or not len(rects)
+            or not np.isfinite(rects).all()
+            or (rects[:, 2:4] <= 0).any()
+            or (rects[:, 4] < 0).any()
+            or (rects[:, 4] > 1).any()
+        ):
+            raise ValueError("自定义矩形每行需为 中心X、中心Y、宽、高、振幅(0–1)")
+        mask = np.zeros_like(x)
+        for cx, cy, w, h, a in rects:
+            mask[(abs(x - cx) < w / 2) & (abs(y - cy) < h / 2)] = a
+    elif p.mask_type == "txt":
+        a = np.asarray(p.mask_data, float)
+        if (
+            a.ndim != 2
+            or not a.size
+            or not np.isfinite(a).all()
+            or a.min() < 0
+            or a.max() > 1
+        ):
+            raise ValueError("请导入 0 到 1 的掩膜振幅矩阵")
+        fy, fx = [((np.arange(p.N) + 0.5) * n / p.N).astype(int) for n in a.shape]
+        mask = a[np.ix_(fy, fx)]
+    else:
+        raise ValueError("未知掩膜类型")
+    return axis, 1.0 - mask if p.invert else mask.astype(float)
 
 
 def illumination(p):
-    s = np.linspace(-1, 1, p.Ns) if p.Ns > 1 else np.zeros(1)
-    sx, sy = np.meshgrid(s, s)
-    radius = np.hypot(sx, sy)
-    active = (radius >= p.sigma_i - 1e-12) & (radius <= p.sigma_o + 1e-12)
-    if not active.any():
-        raise ValueError("没有采到光源点，请增大 Ns 或放宽 σ 范围")
+    if p.source_type == "txt":
+        a = np.asarray(p.source_data, float)
+        if (
+            a.ndim != 2
+            or not a.size
+            or a.shape[0] != a.shape[1]
+            or not np.isfinite(a).all()
+            or a.min() < 0
+        ):
+            raise ValueError("请导入非负、有限的光源权重方阵")
+        ns = len(a)
+    else:
+        ns = p.Ns
+    s = np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1)
+    x, y = np.meshgrid(s, s)
+    rho = np.hypot(x, y)
+    if p.source_type == "txt":
+        weights = np.where(rho <= 1 + 1e-12, a, 0.0)
+    elif p.source_type in ("annular", "circular"):
+        inner = p.sigma_i if p.source_type == "annular" else 0
+        weights = ((rho >= inner - 1e-12) & (rho <= p.sigma_o + 1e-12)).astype(float)
+    else:
+        raise ValueError("未知光源类型")
+    if weights.max() <= 0:
+        raise ValueError("单位圆内没有光源点，请检查权重或采样")
+    weights /= weights.max()
+    weights /= weights.sum()
+    scale = p.mag * p.NA / p.wavelength
+    return weights, x[weights > 0] * scale, y[weights > 0] * scale
+
+
+def source_fields(p):
+    weights, sx, sy = illumination(p)
+    phi = np.arctan2(sy, sx)
+    angles = {
+        "x": 0,
+        "y": np.pi / 2,
+        "linear": np.deg2rad(p.pol_deg),
+        "s": phi + np.pi / 2,
+        "p": phi,
+    }
+    if p.polarization not in angles:
+        raise ValueError("未知偏振类型")
+    a = np.broadcast_to(angles[p.polarization], sx.shape)
+    c, s = np.cos(a), np.sin(a)
+    jones = np.stack([c, -s, s, c], axis=-1).reshape(-1, 2, 2)
+    transverse = np.column_stack([jones[:, :, 0], np.zeros_like(c)])
+    js = (Jones_Polar_ex(sx, sy, p.wavelength) @ transverse[..., None])[..., 0]
+    components = np.zeros((*weights.shape, 3))
+    components[weights > 0] = js
     return (
-        active,
-        sx[active] * p.mag * p.NA / p.wavelength,
-        sy[active] * p.mag * p.NA / p.wavelength,
+        {
+            "source": weights,
+            "jones": jones,
+            "jx": components[..., 0],
+            "jy": components[..., 1],
+            "jz": components[..., 2],
+        },
+        sx,
+        sy,
+        js,
     )
+
+
+def _spectra(mask, x, sx, sy, rows, cols):
+    """Cache 1D spectra for separable masks. Stream arbitrary 2D masks."""
+    py, px = np.unravel_index(mask.argmax(), mask.shape)
+    window = mask[py]
+    stripe = mask[:, px] / (mask[py, px] or 1.0)
+    ux, ix = np.unique(sx, return_inverse=True)
+    uy, iy = np.unique(sy, return_inverse=True)
+    ex = np.exp(2j * np.pi * ux[:, None] * x)
+    ey = np.exp(2j * np.pi * uy[:, None] * x)
+    if np.array_equal(stripe[:, None] * window, mask):
+        tx, ty = fft(window * ex), fft(stripe * ey)
+        for i, j in zip(ix, iy, strict=True):
+            yield tx[i, cols] * ty[j, rows]
+    else:
+        for i, j in zip(ix, iy, strict=True):
+            yield fft2(mask * ex[i] * ey[j, :, None])[rows, cols]
 
 
 def _film_transfer(s, p_stack, layer, z, d, phi):
@@ -268,7 +497,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     """Return diagnostics and 3D intensity. dense=True uses full inverse FFTs."""
     p.validate()
     x, mask = make_mask(p)
-    source, sx, sy = illumination(p)
+    source, sx, sy, js = source_fields(p)
+    weights = source["source"]
+    js = js * np.sqrt(weights[weights > 0, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
     z = np.linspace(0, d[m], int(np.ceil(d[m] / p.dz)) + 1)
@@ -281,8 +512,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     fx, fy = cols * df, rows * df
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
+    wave = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
     pupil = np.sqrt(obj[:, 2, 2] / img[:, 2, 2]) * np.exp(
-        2j * np.pi * n[0] * p.defocus * (1 - img[:, 2, 2]) / w
+        2j * np.pi * (n[0] * p.defocus * (1 - img[:, 2, 2]) / w + wave)
     )
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
@@ -292,18 +524,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
     bulk = np.zeros((len(z), size, size))
     air = np.zeros((size, size))
-    polarization = np.deg2rad(p.pol_deg)
-    js = Jones_Polar_ex(sx, sy, w) @ np.array(
-        [np.cos(polarization), np.sin(polarization), 0]
-    )
-    # The mask is an outer product: two 1D FFTs replace each 2D mask FFT.
-    mid = N // 2 - 1
-    tx = fft(mask[mid, :] * np.exp(2j * np.pi * sx[:, None] * x))
-    ty = fft(mask[:, mid] * np.exp(2j * np.pi * sy[:, None] * x))
+    spectra = _spectra(mask, x, sx, sy, rows, cols)
     sn, c = np.sin(phi), np.cos(phi)
     batch = max(1, 500000 // size**2)
     for i, incident in enumerate(js):
-        spectrum = tx[i, cols] * ty[i, rows]
+        spectrum = next(spectra)
         field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
         projected = np.einsum("fij,fj->if", img, field)
         air += _intensity(projected, rows, cols, size, N)
@@ -319,7 +544,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     def expand(a):
         if size != N:
             a = resample(resample(a, N, axis=-1), N, axis=-2)
-        return np.maximum(a, 0) / len(sx)
+        return np.maximum(a, 0)
 
     def grid(values):
         result = np.zeros((N, N), values.dtype)
@@ -327,7 +552,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         return result
 
     return {
-        "source": source,
+        **source,
+        "wavefront": grid(wave),
         "mask": mask,
         "pupil": grid(pupil),
         "jones_zx": grid(img[:, 2, 0]),

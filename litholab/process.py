@@ -18,16 +18,63 @@ def development_rate(peb, p):
     )
 
 
-def fmm3d_develop(rate, spacing):
+def fmm3d_develop(rate, spacing, limit=None):
     """First-order isotropic Eikonal solve with an exposed z=0 seed plane."""
     if not np.isfinite(rate).all() or rate.min() <= 0:
         raise ValueError("显影速率须为正且有限")
+    if limit is not None and (not np.isfinite(limit) or limit < 0):
+        raise ValueError("显影时间须为有限非负数")
+    # scikit-fmm interprets narrow=0 as unlimited, so handle t=0 separately.
+    if limit == 0:
+        arrival = np.full(rate.shape, np.inf)
+        arrival[0] = 0.0
+        return arrival
     seed = np.ones_like(rate)
     seed[0] = 0
-    return skfmm.travel_time(seed, rate, dx=list(spacing), order=1)
+    times = skfmm.travel_time(
+        seed, rate, dx=list(spacing), order=1, narrow=limit or 0.0
+    )
+    return np.ma.filled(times, np.inf)
 
 
-def remaining_profile(arrival, z, seconds):
+def _front_estimates(arrival, rate, spacing, upper, found):
+    """One causal upwind update at first retained points for height interpolation.
+
+    Use only neighbors reached at the cutoff. Trial times never propagate.
+    """
+    y, x = np.nonzero(found)
+    z = upper[y, x]
+    pos = [z, y, x]
+    neighbors = []
+    for axis, n in enumerate(arrival.shape):
+        pair = []
+        for sign in (-1, 1):
+            idx = pos.copy()
+            j = pos[axis] + sign
+            idx[axis] = j.clip(0, n - 1)
+            pair.append(np.where((j >= 0) & (j < n), arrival[tuple(idx)], np.inf))
+        neighbors.append(np.minimum(*pair))
+    a = np.stack(neighbors, axis=1)
+    order = a.argsort(axis=1)
+    a = np.take_along_axis(a, order, axis=1)
+    w = (1 / np.square(spacing))[order]
+    mean = a[:, 0].copy()
+    weight = w[:, 0].copy()
+    residual = 1 / rate[z, y, x] ** 2
+    root = mean + np.sqrt(residual / weight)
+    for k in (1, 2):
+        use = root > a[:, k]
+        gap = a[use, k] - mean[use]
+        wk = w[use, k]
+        total = weight[use] + wk
+        residual[use] -= gap**2 * weight[use] * wk / total
+        mean[use] += gap * wk / total
+        weight[use] = total
+        root[use] = mean[use] + np.sqrt(np.maximum(0, residual[use] / total))
+    return root
+
+
+def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
     """First retained point in each column, with linear sub-voxel interpolation."""
     remaining = arrival > seconds
     upper = remaining.argmax(axis=0)
@@ -37,9 +84,12 @@ def remaining_profile(arrival, z, seconds):
         return np.take_along_axis(arrival, index[None], axis=0)[0]
 
     a, b = sample(lower), sample(upper)
+    found = remaining.any(axis=0)
+    if rate is not None and found.any():
+        b[found] = _front_estimates(arrival, rate, spacing, upper, found)
     fraction = np.divide(seconds - a, b - a, out=np.zeros_like(a), where=b > a)
     surface = z[lower] + fraction * (z[upper] - z[lower])
-    return remaining, np.where(remaining.any(axis=0), z[-1] - surface, 0)
+    return remaining, np.where(found, z[-1] - surface, 0)
 
 
 PROCESS_FIELDS = {
@@ -53,6 +103,7 @@ PROCESS_FIELDS = {
     "notch",
     "S",
     "seconds",
+    "full_development",
 }
 
 
@@ -71,19 +122,31 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         )
     else:
         data = results.copy()
-    if "arrival" not in data or changed - {"seconds"}:
-        progress("曝光与烘烤", 0, 1)
-        spacing = (data["z"][1], p.dx, p.dx)
+    spacing = (data["z"][1], p.dx, p.dx)
+    if "latent" not in data or changed & {"C", "dose"}:
+        progress("曝光潜像", 0, 1)
+        data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
+    if "peb" not in data or changed & {"C", "dose", "diffusion"}:
+        progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
-        latent = np.exp(-p.C * p.dose * data["bulk"])
-        peb = gaussian_filter(
-            latent, sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
+        data["peb"] = gaussian_filter(
+            data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
         )
-        rate = development_rate(peb, p)
-        progress("三维快速行进法显影", 0, 1)
-        arrival = fmm3d_develop(rate, spacing)
-        data.update(latent=latent, peb=peb, rate=rate, arrival=arrival)
+    if "rate" not in data or changed - {"seconds", "full_development"}:
+        data["rate"] = development_rate(data["peb"], p)
+    limit = None if p.full_development else p.seconds
+    if (
+        "arrival" not in data
+        or changed - {"seconds"}
+        or (not p.full_development and "seconds" in changed)
+    ):
+        progress("全量显影" if p.full_development else "限时显影", 0, 1)
+        data["arrival"] = fmm3d_develop(data["rate"], spacing, limit)
     data["remaining"], data["height"] = remaining_profile(
-        data["arrival"], data["z"], p.seconds
+        data["arrival"],
+        data["z"],
+        p.seconds,
+        None if p.full_development else data["rate"],
+        spacing,
     )
     return data

@@ -7,15 +7,23 @@ import tempfile
 import threading
 import time
 import webbrowser
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
+from scipy.io import savemat
 
 if __package__:
-    from .optics import FULL, Settings
+    from .optics import (
+        FULL,
+        Settings,
+        fringe_modes,
+        make_mask,
+        read_matrix,
+        source_fields,
+    )
     from .process import simulate
 
 HTML = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
@@ -23,6 +31,56 @@ HTML = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
 
 def archive(file, p, result):
     np.savez(file, settings=json.dumps(asdict(p)), **result)
+
+
+def matlab_archive(file, p, data):
+    """MATLAB volume order (y,x,z) and Jones array order (2,2,ray)."""
+    result = {}
+    for key, value in data.items():
+        if key == "jones":
+            # The Python source order is row-major, MATLAB find is column-major.
+            row, col = np.nonzero(data["source"])
+            value = value[np.lexsort((row, col))]
+        result[key] = np.moveaxis(value, 0, -1) if value.ndim == 3 else value
+    result["settings_json"] = json.dumps(asdict(p))
+    savemat(file, {"data": result}, appendmat=False)
+
+
+def arrows(data):
+    y, x = np.nonzero(data["source"])
+    x, y = x[:: max(1, len(x) // 180)], y[:: max(1, len(y) // 180)]
+    return np.column_stack((x, y, data["jx"][y, x], data["jy"][y, x])).tolist()
+
+
+def preview(p):
+    data, *_ = source_fields(p)
+    _, mask = make_mask(p)
+
+    def small(a):
+        if len(a) <= 192:
+            return a.tolist()
+        # Keep isolated source points and thin lines visible at thumbnail size.
+        idx = np.arange(192) * len(a) // 192
+        return np.maximum.reduceat(
+            np.maximum.reduceat(a, idx, axis=0), idx, axis=1
+        ).tolist()
+
+    return {
+        "source": small(data["source"]),
+        "mask": small(mask),
+        "arrows": arrows(data),
+        "ns": len(data["source"]),
+        "count": int(np.count_nonzero(data["source"])),
+    }
+
+
+def parse_settings(obj):
+    for key in ("source_data", "mask_data", "films", "rectangles"):
+        if isinstance(obj.get(key), str):
+            obj[key] = read_matrix(obj[key]) if obj[key].strip() else ()
+    p = Settings(**obj)
+    p.validate()
+    return p
 
 
 class Experiment:
@@ -44,7 +102,7 @@ class Experiment:
         start = time.perf_counter()
 
         def progress(stage, i, n):
-            f = 0.72 * i / n if i else (0.8 if stage == "曝光与烘烤" else 0.85)
+            f = 0.72 * i / n if i else (0.77 if stage.startswith("曝光") else 0.86)
             self.status = {"state": "running", "stage": stage, "fraction": f}
 
         try:
@@ -54,36 +112,53 @@ class Experiment:
             self.status = {
                 "state": "done",
                 "elapsed": round(time.perf_counter() - start, 3),
-                "sources": int(data["source"].sum()),
+                "sources": int(np.count_nonzero(data["source"])),
+                "arrows": arrows(data),
+                "reached": int(
+                    data["arrival"].size - np.count_nonzero(data["remaining"])
+                ),
                 "z": data["z"].tolist(),
-                "settings": asdict(p),
+                "settings": {
+                    **{
+                        k: getattr(p, k)
+                        for k in (
+                            "N",
+                            "NA",
+                            "dx",
+                            "wavelength",
+                            "mag",
+                            "seconds",
+                            "full_development",
+                        )
+                    },
+                    "Ns": len(data["source"]),
+                },
                 "height": float(data["height"].max()),
             }
         except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI
             self.status = {"state": "error", "message": str(exc)}
 
 
-def view(p, data, key, depth, column):
-    """A plan view and either a y-z section or the selected column."""
+def view(p, data, key, depth, column, row):
+    """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
+    if key == "jones":
+        raise ValueError("请选择光源 X、Y 或 Z 分量")
     values = np.angle(data["pupil"]) if key == "pupil_angle" else data[key]
-    if values.ndim not in (2, 3):
-        raise ValueError("无效视图")
-    volume = values.ndim == 3
-    if volume:
-        plane = values[depth]
-        section = values[:, :, column]
-    else:
-        if key not in ("source", "mask", "air", "height"):
+    if values.ndim == 3:
+        planes = (values[depth], values[:, row, :], values[:, :, column])
+    elif values.ndim == 2:
+        if key not in ("source", "jx", "jy", "jz", "mask", "air", "height"):
             radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
             area = slice(p.N // 2 - radius, p.N // 2 + radius + 1)
             values = values[area, area]
-        plane = values
         if key == "theta":
-            plane = np.rad2deg(plane.real)
-        elif np.iscomplexobj(plane):
-            plane = np.abs(plane)
-        section = plane[:, min(column, len(plane) - 1)][None, :]
-    return np.concatenate((plane.ravel(), section.ravel())).astype("<f4")
+            values = np.rad2deg(values.real)
+        elif np.iscomplexobj(values):
+            values = np.abs(values)
+        planes = (values, values[row, :], values[:, column])
+    else:
+        raise ValueError("无效视图")
+    return np.concatenate([v.ravel() for v in planes]).astype("<f4")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -115,12 +190,17 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path != "/run"
-                    or not 0 < size < 16384
+                    url.path not in ("/run", "/preview")
+                    or not 0 < size <= 16 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
-                    return self.send_error(400)
-                exp.start(Settings(**json.loads(self.rfile.read(size))))
+                    return self.reply(
+                        {"message": "请提交不超过 16 MiB 的参数及矩阵"}, 400
+                    )
+                p = parse_settings(json.loads(self.rfile.read(size)))
+                if url.path == "/preview":
+                    return self.reply(preview(p))
+                exp.start(p)
                 return self.reply({"ok": True})
             if url.path == "/":
                 return self.send_bytes(HTML.encode(), "text/html; charset=utf-8")
@@ -128,6 +208,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(
                     {
                         "initial": asdict(exp.initial),
+                        "modes": fringe_modes(),
                         "preview": asdict(Settings()),
                         "full": asdict(FULL),
                     }
@@ -140,16 +221,22 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/view":
                 query = parse_qs(url.query)
                 buf = view(
-                    p, data, query["key"][0], int(query["z"][0]), int(query["x"][0])
+                    p,
+                    data,
+                    query["key"][0],
+                    int(query["z"][0]),
+                    int(query["x"][0]),
+                    int(query["y"][0]),
                 )
                 return self.send_bytes(buf.tobytes(), "application/octet-stream")
-            if url.path == "/data.npz":
+            if url.path in ("/data.npz", "/data.mat"):
+                fmt = url.path.split(".")[-1]
                 with tempfile.TemporaryFile() as f:
-                    archive(f, p, data)
+                    (archive if fmt == "npz" else matlab_archive)(f, p, data)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header(
-                        "Content-Disposition", 'attachment; filename="litho.npz"'
+                        "Content-Disposition", f'attachment; filename="litho.{fmt}"'
                     )
                     self.send_header("Content-Length", str(f.tell()))
                     self.end_headers()
@@ -172,11 +259,16 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="计算光刻 · 本地工作台")
     parser.add_argument("--full", action="store_true", help="使用 All.m 的采样参数")
-    parser.add_argument("--output", type=Path, help="直接计算并保存 NPZ，跳过界面")
+    parser.add_argument(
+        "--output", type=Path, help="直接计算并保存 NPZ 或 MAT，跳过界面"
+    )
+    parser.add_argument("--until", type=float, help="仅计算到指定显影时间（秒）")
     parser.add_argument("--no-browser", action="store_true", help="只启动本地服务器")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     p = FULL if args.full else Settings()
+    if args.until is not None:
+        p = replace(p, full_development=False, seconds=args.until)
     if args.output:
 
         def report(stage, i, n):
@@ -185,7 +277,9 @@ def main():
 
         result = simulate(p, report)
         with args.output.open("wb") as f:
-            archive(f, p, result)
+            (matlab_archive if args.output.suffix.lower() == ".mat" else archive)(
+                f, p, result
+            )
         print("已保存", args.output)
         return
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:

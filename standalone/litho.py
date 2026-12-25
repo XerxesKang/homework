@@ -9,10 +9,12 @@
 # optics.py
 """Vector imaging with exp(+i k z), n + i*kappa. Lengths in nm."""
 
+import re
 from dataclasses import dataclass
+from math import factorial
 
 import numpy as np
-from scipy.fft import fft, ifft2, next_fast_len
+from scipy.fft import fft, fft2, ifft2, next_fast_len
 from scipy.signal import resample
 
 
@@ -47,9 +49,49 @@ class Settings:
     S: float = 201.6
     seconds: float = 60
 
+    full_development: bool = True
+    source_type: str = "annular"
+    source_data: tuple = ()
+    polarization: str = "linear"
+    mask_type: str = "denseLines"
+    mask_data: tuple = ()
+    cd: float = 0
+    hole_x: float = 800
+    hole_y: float = 800
+    pitch_x: float = 1600
+    count_x: int = 3
+    offset_x: float = 0
+    offset_y: float = 0
+    rotation: float = 0
+    ellipse: bool = False
+    invert: bool = False
+    rectangles: tuple = ((0, 0, 3200, 800, 1), (0, 0, 800, 3200, 1))
+    zernike: tuple = (0.0,) * 37
+
+    def __post_init__(self):
+        # Freeze imported arrays so equality-based cache keys remain stable.
+        for key in ("source_data", "mask_data", "films", "rectangles"):
+            object.__setattr__(
+                self, key, tuple(tuple(map(float, row)) for row in getattr(self, key))
+            )
+        object.__setattr__(self, "zernike", tuple(map(float, self.zernike)))
+
     def validate(self):
         for name, value in vars(self).items():
-            if name == "films":
+            if name in ("full_development", "ellipse", "invert"):
+                if not isinstance(value, bool):
+                    raise ValueError(f"{name} 须为布尔值")
+                continue
+            if name in (
+                "films",
+                "source_data",
+                "source_type",
+                "mask_data",
+                "mask_type",
+                "rectangles",
+                "polarization",
+                "zernike",
+            ):
                 continue
             if type(value) not in (int, float) or not np.isfinite(value):
                 raise ValueError(f"{name} 必须是有限数值")
@@ -82,7 +124,10 @@ class Settings:
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
-        if not 0 <= self.sigma_i <= self.sigma_o <= 1:
+        if len(self.zernike) != 37 or not np.isfinite(self.zernike).all():
+            raise ValueError("请填写 37 项有限的像差系数")
+        inner = self.sigma_i if self.source_type == "annular" else 0
+        if self.source_type != "txt" and not 0 <= inner <= self.sigma_o <= 1:
             raise ValueError("需要 0 ≤ σ 内 ≤ σ 外 ≤ 1")
         films = np.asarray(self.films, float)
         if (
@@ -213,30 +258,214 @@ def E_trans_coeff_eff(
     return tuple(x[m - 1] for x in fields)
 
 
+def read_matrix(text):
+    """Parse pasted/loaded TXT data without interpreting Python expressions."""
+    rows = []
+    for line in text.lstrip("\ufeff").splitlines():
+        line = re.split(r"[#%]", line, 1)[0].strip()
+        if not line:
+            continue
+        row = tuple(float(v) for v in re.split(r"[\s,;]+", line))
+        if (rows and len(row) != len(rows[0])) or not np.isfinite(row).all():
+            raise ValueError("TXT 每行须有相同列数且均为有限实数")
+        rows.append(row)
+    if not rows:
+        raise ValueError("TXT 中没有数据")
+    return tuple(rows)
+
+
+def fringe_modes():
+    """Fringe ordering, signed m specifies cosine (+) or sine (-)."""
+    modes = []
+    for band in range(6):
+        for m in range(band, 0, -1):
+            modes.extend(((2 * band - m, m), (2 * band - m, -m)))
+        modes.append((2 * band, 0))
+    return (*modes, (12, 0))
+
+
+def Zernike37(x, y, coeff):
+    """Unnormalized Fringe Z1–Z37, coordinates in pupil radii, result in waves."""
+    coeff = np.asarray(coeff, float)
+    if coeff.shape != (37,) or not np.isfinite(coeff).all():
+        raise ValueError("需要 37 个有限实数像差系数")
+    rho, phi = np.hypot(x, y), np.arctan2(y, x)
+    inside = rho <= 1 + 1e-12
+    rho = np.where(inside, rho, 0.0)
+    wave = np.zeros_like(rho)
+    for a, (n, signed_m) in zip(coeff, fringe_modes(), strict=True):
+        if a == 0:
+            continue
+        m = abs(signed_m)
+        radial = sum(
+            (-1) ** k
+            * factorial(n - k)
+            / (factorial(k) * factorial((n + m) // 2 - k) * factorial((n - m) // 2 - k))
+            * rho ** (n - 2 * k)
+            for k in range((n - m) // 2 + 1)
+        )
+        wave += a * radial * (np.sin(m * phi) if signed_m < 0 else np.cos(m * phi))
+    return np.where(inside, wave, 0.0)
+
+
+def _distance(pos, pitch, count):
+    if not pitch > 0 or type(count) is not int or count < 1:
+        raise ValueError("周期须为正，重复数须为正整数")
+    index = np.clip(np.floor(pos / pitch + count / 2), 0, count - 1)
+    return pos - (index - (count - 1) / 2) * pitch
+
+
 def make_mask(p):
-    # MATLAB's tm(rowMask,colMask) varies periodically along the row axis.
-    x = (np.arange(p.N) - p.N // 2 + 1) * p.dx / p.mag
-    lines = (np.floor(np.abs(x) * 2 / p.pitch + 0.5) % 2 == 0) & (
-        abs(x) < p.pitch * p.periods / 2
-    )
-    window = abs(x) <= p.length / 2
-    if not (lines.any() and window.any()):
-        raise ValueError("掩模为空")
-    return x, lines[:, None] * window
+    """Sample a mask at mask scale. Rows increase downwards, as in All.m."""
+    axis = (np.arange(p.N) - p.N // 2 + 1) * p.dx / p.mag
+    X, Y = np.meshgrid(axis - p.offset_x, axis - p.offset_y)
+    rad = np.deg2rad(p.rotation)
+    c, s = np.cos(rad), np.sin(rad)
+    if p.rotation % 90 == 0:
+        c, s = np.rint(c), np.rint(s)
+    x, y = c * X + s * Y, -s * X + c * Y
+    if p.mask_type in ("denseLines", "isolatedLine"):
+        width = p.cd or p.pitch / 2
+        if width <= 0:
+            raise ValueError("线宽须为正，填 0 表示半周期")
+        if p.mask_type == "isolatedLine":
+            lines = abs(y) < width / 2
+        elif width > p.pitch:
+            raise ValueError("线宽不能超过周期")
+        elif p.periods % 2 and width == p.pitch / 2:
+            # Match the original MATLAB tie-breaking on pixel boundaries.
+            lines = (np.floor(abs(y) * 2 / p.pitch + 0.5) % 2 == 0) & (
+                abs(y) < p.pitch * p.periods / 2
+            )
+        else:
+            local = _distance(y, p.pitch, p.periods)
+            lines = (local >= -width / 2) & (local < width / 2)
+        mask = lines & (abs(x) <= p.length / 2)
+    elif p.mask_type in ("isolatedHole", "denseHoles"):
+        if min(p.hole_x, p.hole_y) <= 0:
+            raise ValueError("孔径须为正")
+        if p.mask_type == "denseHoles":
+            if p.hole_x > p.pitch_x or p.hole_y > p.pitch:
+                raise ValueError("孔径不能大于周期")
+            x = _distance(x, p.pitch_x, p.count_x)
+            y = _distance(y, p.pitch, p.periods)
+        if p.ellipse:
+            mask = (2 * x / p.hole_x) ** 2 + (2 * y / p.hole_y) ** 2 <= 1
+        else:
+            mask = (abs(x) < p.hole_x / 2) & (abs(y) < p.hole_y / 2)
+    elif p.mask_type == "custom":
+        rects = np.asarray(p.rectangles, float)
+        if (
+            rects.ndim != 2
+            or rects.shape[1] != 5
+            or not len(rects)
+            or not np.isfinite(rects).all()
+            or (rects[:, 2:4] <= 0).any()
+            or (rects[:, 4] < 0).any()
+            or (rects[:, 4] > 1).any()
+        ):
+            raise ValueError("自定义矩形每行需为 中心X、中心Y、宽、高、振幅(0–1)")
+        mask = np.zeros_like(x)
+        for cx, cy, w, h, a in rects:
+            mask[(abs(x - cx) < w / 2) & (abs(y - cy) < h / 2)] = a
+    elif p.mask_type == "txt":
+        a = np.asarray(p.mask_data, float)
+        if (
+            a.ndim != 2
+            or not a.size
+            or not np.isfinite(a).all()
+            or a.min() < 0
+            or a.max() > 1
+        ):
+            raise ValueError("请导入 0 到 1 的掩膜振幅矩阵")
+        fy, fx = [((np.arange(p.N) + 0.5) * n / p.N).astype(int) for n in a.shape]
+        mask = a[np.ix_(fy, fx)]
+    else:
+        raise ValueError("未知掩膜类型")
+    return axis, 1.0 - mask if p.invert else mask.astype(float)
 
 
 def illumination(p):
-    s = np.linspace(-1, 1, p.Ns) if p.Ns > 1 else np.zeros(1)
-    sx, sy = np.meshgrid(s, s)
-    radius = np.hypot(sx, sy)
-    active = (radius >= p.sigma_i - 1e-12) & (radius <= p.sigma_o + 1e-12)
-    if not active.any():
-        raise ValueError("没有采到光源点，请增大 Ns 或放宽 σ 范围")
+    if p.source_type == "txt":
+        a = np.asarray(p.source_data, float)
+        if (
+            a.ndim != 2
+            or not a.size
+            or a.shape[0] != a.shape[1]
+            or not np.isfinite(a).all()
+            or a.min() < 0
+        ):
+            raise ValueError("请导入非负、有限的光源权重方阵")
+        ns = len(a)
+    else:
+        ns = p.Ns
+    s = np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1)
+    x, y = np.meshgrid(s, s)
+    rho = np.hypot(x, y)
+    if p.source_type == "txt":
+        weights = np.where(rho <= 1 + 1e-12, a, 0.0)
+    elif p.source_type in ("annular", "circular"):
+        inner = p.sigma_i if p.source_type == "annular" else 0
+        weights = ((rho >= inner - 1e-12) & (rho <= p.sigma_o + 1e-12)).astype(float)
+    else:
+        raise ValueError("未知光源类型")
+    if weights.max() <= 0:
+        raise ValueError("单位圆内没有光源点，请检查权重或采样")
+    weights /= weights.max()
+    weights /= weights.sum()
+    scale = p.mag * p.NA / p.wavelength
+    return weights, x[weights > 0] * scale, y[weights > 0] * scale
+
+
+def source_fields(p):
+    weights, sx, sy = illumination(p)
+    phi = np.arctan2(sy, sx)
+    angles = {
+        "x": 0,
+        "y": np.pi / 2,
+        "linear": np.deg2rad(p.pol_deg),
+        "s": phi + np.pi / 2,
+        "p": phi,
+    }
+    if p.polarization not in angles:
+        raise ValueError("未知偏振类型")
+    a = np.broadcast_to(angles[p.polarization], sx.shape)
+    c, s = np.cos(a), np.sin(a)
+    jones = np.stack([c, -s, s, c], axis=-1).reshape(-1, 2, 2)
+    transverse = np.column_stack([jones[:, :, 0], np.zeros_like(c)])
+    js = (Jones_Polar_ex(sx, sy, p.wavelength) @ transverse[..., None])[..., 0]
+    components = np.zeros((*weights.shape, 3))
+    components[weights > 0] = js
     return (
-        active,
-        sx[active] * p.mag * p.NA / p.wavelength,
-        sy[active] * p.mag * p.NA / p.wavelength,
+        {
+            "source": weights,
+            "jones": jones,
+            "jx": components[..., 0],
+            "jy": components[..., 1],
+            "jz": components[..., 2],
+        },
+        sx,
+        sy,
+        js,
     )
+
+
+def _spectra(mask, x, sx, sy, rows, cols):
+    """Cache 1D spectra for separable masks. Stream arbitrary 2D masks."""
+    py, px = np.unravel_index(mask.argmax(), mask.shape)
+    window = mask[py]
+    stripe = mask[:, px] / (mask[py, px] or 1.0)
+    ux, ix = np.unique(sx, return_inverse=True)
+    uy, iy = np.unique(sy, return_inverse=True)
+    ex = np.exp(2j * np.pi * ux[:, None] * x)
+    ey = np.exp(2j * np.pi * uy[:, None] * x)
+    if np.array_equal(stripe[:, None] * window, mask):
+        tx, ty = fft(window * ex), fft(stripe * ey)
+        for i, j in zip(ix, iy, strict=True):
+            yield tx[i, cols] * ty[j, rows]
+    else:
+        for i, j in zip(ix, iy, strict=True):
+            yield fft2(mask * ex[i] * ey[j, :, None])[rows, cols]
 
 
 def _film_transfer(s, p_stack, layer, z, d, phi):
@@ -277,7 +506,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     """Return diagnostics and 3D intensity. dense=True uses full inverse FFTs."""
     p.validate()
     x, mask = make_mask(p)
-    source, sx, sy = illumination(p)
+    source, sx, sy, js = source_fields(p)
+    weights = source["source"]
+    js = js * np.sqrt(weights[weights > 0, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
     z = np.linspace(0, d[m], int(np.ceil(d[m] / p.dz)) + 1)
@@ -290,8 +521,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     fx, fy = cols * df, rows * df
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
+    wave = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
     pupil = np.sqrt(obj[:, 2, 2] / img[:, 2, 2]) * np.exp(
-        2j * np.pi * n[0] * p.defocus * (1 - img[:, 2, 2]) / w
+        2j * np.pi * (n[0] * p.defocus * (1 - img[:, 2, 2]) / w + wave)
     )
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
@@ -301,18 +533,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
     bulk = np.zeros((len(z), size, size))
     air = np.zeros((size, size))
-    polarization = np.deg2rad(p.pol_deg)
-    js = Jones_Polar_ex(sx, sy, w) @ np.array(
-        [np.cos(polarization), np.sin(polarization), 0]
-    )
-    # The mask is an outer product: two 1D FFTs replace each 2D mask FFT.
-    mid = N // 2 - 1
-    tx = fft(mask[mid, :] * np.exp(2j * np.pi * sx[:, None] * x))
-    ty = fft(mask[:, mid] * np.exp(2j * np.pi * sy[:, None] * x))
+    spectra = _spectra(mask, x, sx, sy, rows, cols)
     sn, c = np.sin(phi), np.cos(phi)
     batch = max(1, 500000 // size**2)
     for i, incident in enumerate(js):
-        spectrum = tx[i, cols] * ty[i, rows]
+        spectrum = next(spectra)
         field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
         projected = np.einsum("fij,fj->if", img, field)
         air += _intensity(projected, rows, cols, size, N)
@@ -328,7 +553,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     def expand(a):
         if size != N:
             a = resample(resample(a, N, axis=-1), N, axis=-2)
-        return np.maximum(a, 0) / len(sx)
+        return np.maximum(a, 0)
 
     def grid(values):
         result = np.zeros((N, N), values.dtype)
@@ -336,7 +561,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         return result
 
     return {
-        "source": source,
+        **source,
+        "wavefront": grid(wave),
         "mask": mask,
         "pupil": grid(pupil),
         "jones_zx": grid(img[:, 2, 0]),
@@ -373,16 +599,63 @@ def development_rate(peb, p):
     )
 
 
-def fmm3d_develop(rate, spacing):
+def fmm3d_develop(rate, spacing, limit=None):
     """First-order isotropic Eikonal solve with an exposed z=0 seed plane."""
     if not np.isfinite(rate).all() or rate.min() <= 0:
         raise ValueError("显影速率须为正且有限")
+    if limit is not None and (not np.isfinite(limit) or limit < 0):
+        raise ValueError("显影时间须为有限非负数")
+    # scikit-fmm interprets narrow=0 as unlimited, so handle t=0 separately.
+    if limit == 0:
+        arrival = np.full(rate.shape, np.inf)
+        arrival[0] = 0.0
+        return arrival
     seed = np.ones_like(rate)
     seed[0] = 0
-    return skfmm.travel_time(seed, rate, dx=list(spacing), order=1)
+    times = skfmm.travel_time(
+        seed, rate, dx=list(spacing), order=1, narrow=limit or 0.0
+    )
+    return np.ma.filled(times, np.inf)
 
 
-def remaining_profile(arrival, z, seconds):
+def _front_estimates(arrival, rate, spacing, upper, found):
+    """One causal upwind update at first retained points for height interpolation.
+
+    Use only neighbors reached at the cutoff. Trial times never propagate.
+    """
+    y, x = np.nonzero(found)
+    z = upper[y, x]
+    pos = [z, y, x]
+    neighbors = []
+    for axis, n in enumerate(arrival.shape):
+        pair = []
+        for sign in (-1, 1):
+            idx = pos.copy()
+            j = pos[axis] + sign
+            idx[axis] = j.clip(0, n - 1)
+            pair.append(np.where((j >= 0) & (j < n), arrival[tuple(idx)], np.inf))
+        neighbors.append(np.minimum(*pair))
+    a = np.stack(neighbors, axis=1)
+    order = a.argsort(axis=1)
+    a = np.take_along_axis(a, order, axis=1)
+    w = (1 / np.square(spacing))[order]
+    mean = a[:, 0].copy()
+    weight = w[:, 0].copy()
+    residual = 1 / rate[z, y, x] ** 2
+    root = mean + np.sqrt(residual / weight)
+    for k in (1, 2):
+        use = root > a[:, k]
+        gap = a[use, k] - mean[use]
+        wk = w[use, k]
+        total = weight[use] + wk
+        residual[use] -= gap**2 * weight[use] * wk / total
+        mean[use] += gap * wk / total
+        weight[use] = total
+        root[use] = mean[use] + np.sqrt(np.maximum(0, residual[use] / total))
+    return root
+
+
+def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
     """First retained point in each column, with linear sub-voxel interpolation."""
     remaining = arrival > seconds
     upper = remaining.argmax(axis=0)
@@ -392,9 +665,12 @@ def remaining_profile(arrival, z, seconds):
         return np.take_along_axis(arrival, index[None], axis=0)[0]
 
     a, b = sample(lower), sample(upper)
+    found = remaining.any(axis=0)
+    if rate is not None and found.any():
+        b[found] = _front_estimates(arrival, rate, spacing, upper, found)
     fraction = np.divide(seconds - a, b - a, out=np.zeros_like(a), where=b > a)
     surface = z[lower] + fraction * (z[upper] - z[lower])
-    return remaining, np.where(remaining.any(axis=0), z[-1] - surface, 0)
+    return remaining, np.where(found, z[-1] - surface, 0)
 
 
 PROCESS_FIELDS = {
@@ -408,6 +684,7 @@ PROCESS_FIELDS = {
     "notch",
     "S",
     "seconds",
+    "full_development",
 }
 
 
@@ -426,20 +703,32 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         )
     else:
         data = results.copy()
-    if "arrival" not in data or changed - {"seconds"}:
-        progress("曝光与烘烤", 0, 1)
-        spacing = (data["z"][1], p.dx, p.dx)
+    spacing = (data["z"][1], p.dx, p.dx)
+    if "latent" not in data or changed & {"C", "dose"}:
+        progress("曝光潜像", 0, 1)
+        data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
+    if "peb" not in data or changed & {"C", "dose", "diffusion"}:
+        progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
-        latent = np.exp(-p.C * p.dose * data["bulk"])
-        peb = gaussian_filter(
-            latent, sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
+        data["peb"] = gaussian_filter(
+            data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
         )
-        rate = development_rate(peb, p)
-        progress("三维快速行进法显影", 0, 1)
-        arrival = fmm3d_develop(rate, spacing)
-        data.update(latent=latent, peb=peb, rate=rate, arrival=arrival)
+    if "rate" not in data or changed - {"seconds", "full_development"}:
+        data["rate"] = development_rate(data["peb"], p)
+    limit = None if p.full_development else p.seconds
+    if (
+        "arrival" not in data
+        or changed - {"seconds"}
+        or (not p.full_development and "seconds" in changed)
+    ):
+        progress("全量显影" if p.full_development else "限时显影", 0, 1)
+        data["arrival"] = fmm3d_develop(data["rate"], spacing, limit)
     data["remaining"], data["height"] = remaining_profile(
-        data["arrival"], data["z"], p.seconds
+        data["arrival"],
+        data["z"],
+        p.seconds,
+        None if p.full_development else data["rate"],
+        spacing,
     )
     return data
 
@@ -454,12 +743,13 @@ import tempfile
 import threading
 import time
 import webbrowser
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
+from scipy.io import savemat
 
 HTML = r'''<!doctype html>
 <html lang="zh-CN">
@@ -472,7 +762,7 @@ HTML = r'''<!doctype html>
 :root{--ink:#17233d;--sub:#65728a;--blue:#3054d6;--line:#dde3ee;--bg:#f4f6fb}
 body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
 button,input,select,textarea{font:inherit;color:inherit;accent-color:var(--blue)}
-button,a,select,summary,input[type=range]{cursor:pointer}
+button,a,select,input[type=range]{cursor:pointer}
 button,a,select{border:1px solid var(--line);background:white;border-radius:8px;padding:8px 14px;font-weight:550;text-decoration:none;color:inherit}
 button:hover,a:hover,select:hover{border-color:#94aafa;color:var(--blue)}
 button:disabled,[aria-disabled=true]{opacity:.55;pointer-events:none}
@@ -495,10 +785,6 @@ small,.muted,label{font-size:12px;color:var(--sub)}
 #presets{display:flex;gap:5px;margin:15px 0 20px;padding:4px;background:var(--bg);border-radius:9px}
 #presets button{background:transparent;border:0;font-size:13px;flex:1;padding:6px;color:var(--sub)}
 #presets button.active{background:white;box-shadow:0 1px 4px #2435521a;color:var(--blue)}
-details{border-top:1px solid var(--line)}
-summary{font-weight:600;padding:14px 0;list-style:none}
-summary:after{content:'+';float:right;color:var(--sub)}
-details[open] summary:after{content:'−'}
 .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px}
 input[type=number],textarea{font-size:14px;font-variant-numeric:tabular-nums;width:100%;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 8px;margin-top:4px;outline-color:var(--blue)}
 textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
@@ -517,15 +803,12 @@ article{align-items:stretch;display:grid;grid-template-columns:minmax(0,1.1fr) m
 #right .card{flex:1}
 .line{margin-bottom:14px;flex-wrap:wrap}
 .line select{font-size:12px;padding:5px 8px}
-#planWrap,#sideWrap{position:relative;background:#0c1630;overflow:hidden;border-radius:7px}
+#planWrap{position:relative;background:#0c1630;overflow:hidden;border-radius:7px}
 #planWrap{width:min(100%,54vh);margin:auto}
 canvas{width:100%;display:block}
-#plan,#side{image-rendering:pixelated;cursor:crosshair}
-#side{height:clamp(116px,16vh,230px)}
-#marker,#depthLine{position:absolute;pointer-events:none;opacity:.75}
+#plan{image-rendering:pixelated;cursor:crosshair}
+#marker{position:absolute;pointer-events:none;opacity:.75}
 #marker{height:100%;top:0;border-left:1px dashed white}
-#depthLine{width:100%;left:0;border-top:1px dashed white}
-#profile{height:clamp(150px,21vh,290px)}
 #scale{height:8px;border-radius:4px;margin-top:15px}
 .bottom{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums;margin-top:7px}
 .control{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:12px;font-size:13px}
@@ -537,6 +820,44 @@ output{min-width:64px;text-align:right;font-variant-numeric:tabular-nums;color:v
 @media(max-width:1100px){main{grid-template-columns:252px minmax(0,1fr)}aside,section,.card{padding:14px}article{gap:10px}#right{gap:10px}}
 @media(max-width:890px){article{grid-template-columns:1fr}header small{display:none}#planWrap{width:100%}}
 @media(max-width:680px){main{display:flex;flex-direction:column}aside{height:auto;max-height:36vh;position:static;border-bottom:1px solid var(--line)}header{padding:0 10px;gap:6px;height:56px}.brand{font-size:16px}header svg{width:25px}header a,#run{padding:6px;font-size:12px}#status{font-size:11px}#tabs button{font-size:12px;padding:5px 8px}#tabs span{display:none}}
+main{grid-template-columns:335px minmax(0,1fr)}
+#groups{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);margin-bottom:17px}
+#groups button{border:none;border-radius:0;padding:9px 7px;color:var(--sub);font-size:13px}
+#groups .active{color:var(--blue);box-shadow:inset 0 -2px var(--blue)}
+#presets{margin:12px 0 5px}
+.fields{grid-template-columns:repeat(2,minmax(0,1fr));gap:11px 14px}
+.fields select{width:100%;margin-top:4px;font-size:13px;font-weight:500;padding:7px 4px;color:var(--ink)}
+.check{display:flex;gap:7px;align-items:center;font-size:13px;color:var(--ink);min-height:29px}
+input[type=checkbox]{margin:0;width:16px;height:16px}
+.file input{display:block;width:100%;font-size:12px;margin:6px 0}
+input::file-selector-button{color:var(--blue);background:#edf1ff;border:none;padding:6px;border-radius:6px;cursor:pointer}
+#live,.dev{border-top:1px solid var(--line);padding:15px 0}
+.minis{display:grid;grid-template-columns:1fr 1fr;gap:15px}
+figure{margin:0;text-align:center;color:var(--sub);font-size:12px}
+figcaption{margin-top:5px}
+.minis canvas{aspect-ratio:1;background:#0b1630;border-radius:7px;image-rendering:pixelated}
+#previewError{color:#9d2828;font-size:12px;margin-top:5px}
+.time{display:flex;align-items:center;justify-content:space-between;margin:8px 0}
+.time input{width:45%;margin:0}
+#scope{background:#eef2ff;color:var(--blue);border-radius:5px;padding:3px 7px}
+#scopeHint{margin-top:6px}
+#zlist{max-height:292px;overflow-y:auto;border-top:1px solid var(--line)}
+#zlist label{display:flex;align-items:center;justify-content:space-between;font-variant-numeric:tabular-nums}
+#zlist input{width:43%}
+#markerY{position:absolute;left:0;width:100%;border-top:1px dashed white;opacity:.8;pointer-events:none}
+#first,#second{height:clamp(146px,21vh,265px);border-radius:6px}
+#right .card{display:flex;flex-direction:column;justify-content:space-between}
+#hint{margin-top:0;line-height:1.65}
+#viewMode{font-size:13px;font-weight:500}
+#tabs{gap:6px}
+#tabs button{padding:7px 9px}
+#tabs span{margin-right:3px}
+#planWrap{width:min(100%,49vh)}
+#readout{font-variant-numeric:tabular-nums;white-space:nowrap}
+#metric{max-width:150px}
+#stats{margin-right:auto}
+@media(max-width:1100px){main{grid-template-columns:285px minmax(0,1fr)}#tabs span{display:none}}
+@media(max-width:680px){header{gap:5px}header a,#run{padding:6px 4px}header .brand{font-size:14px}header svg{display:none}#groups{position:sticky;top:0;background:white;z-index:2}.minis{max-width:295px}aside{max-height:42vh}}
 </style>
 <header>
 <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true">
@@ -546,40 +867,55 @@ output{min-width:64px;text-align:right;font-variant-numeric:tabular-nums;color:v
 <div class="brand">Litho Lab</div><small>计算光刻工作台</small>
 <div id="status" role="status">正在加载</div>
 <a id="export" aria-disabled="true" href="/data.npz" download>导出 NPZ</a>
+<a id="mat" aria-disabled="true" href="/data.mat" download>导出 MAT</a>
 <button id="run" disabled>▷　运行模拟</button><div id="bar"></div>
 </header>
 <main>
 <aside>
 <div class="row"><h2>工艺参数</h2><button id="reset">恢复默认</button></div>
 <div id="presets"><button id="preview">快速预览</button><button id="full">原始采样</button></div>
-<form id="params"></form>
-<p class="muted">长度单位为 nm。采样预设仅切换 N、Ns、dx、dz。修改后点击「运行模拟」刷新结果。</p>
+<nav id="groups" aria-label="参数分类"></nav>
+<form id="params">
+<div id="pages"></div>
+<div id="live">
+<div class="minis">
+<figure><canvas id="miniSource"></canvas><figcaption id="sourceCount">光源</figcaption></figure>
+<figure><canvas id="miniMask"></canvas><figcaption>掩膜 · 振幅</figcaption></figure>
+</div>
+<div id="previewError" hidden></div>
+</div>
+<div class="dev">
+<div class="row"><h3>显影条件</h3><small id="scope"></small></div>
+<label class="time">显影时间 / s<input id="p_seconds" type="number" step="any" min="0"></label>
+<label class="check"><input type="checkbox" id="p_full_development">计算全胶到达时间场</label>
+<p id="scopeHint" class="muted"></p>
+</div>
+</form>
 </aside>
 <section>
-<div class="title"><h2>仿真结果</h2><div id="stats"></div></div>
+<div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
 <article id="plots" hidden>
 <div class="card">
 <div class="line"><h3 id="name"></h3><select id="metric" aria-label="选择显示量"></select><small id="readout"></small></div>
-<div id="planWrap"><canvas id="plan"></canvas><div id="marker"></div></div>
+<div id="planWrap"><canvas id="plan"></canvas><div id="marker"></div><div id="markerY"></div></div>
 <div class="bottom"><span id="xleft"></span><span id="axis"></span><span id="xright"></span></div>
 <div id="scale"></div><div class="bottom"><span id="lo"></span><span id="unit"></span><span id="hi"></span></div>
 <div class="control" id="zControl"><label for="z">深度 z</label><input id="z" type="range" min="0"><output id="zval"></output></div>
 <div class="control"><label for="x">截线 x</label><input id="x" type="range" min="0"><output id="xval"></output></div>
+<div class="control"><label for="y">截线 y</label><input id="y" type="range" min="0"><output id="yval"></output></div>
 </div>
 <div id="right">
-<div class="card" id="sideCard">
-<div class="line"><h3>纵向截面 · YZ</h3><small id="sideLabel"></small></div>
-<div id="sideWrap"><canvas id="side"></canvas><div id="depthLine"></div></div>
-<div class="bottom"><span id="yleft"></span><span>y / nm　·　深度向下</span><span id="yright"></span></div>
+<div class="card">
+<div class="line"><h3 id="firstLabel"></h3><small id="firstNote"></small></div>
+<canvas id="first"></canvas><div class="bottom" id="firstAxis"></div>
 </div>
 <div class="card">
-<div class="line"><h3>沿 Y 方向的剖面</h3><small id="peak"></small></div>
-<canvas id="profile"></canvas>
-<div class="bottom"><span id="profileLabel"></span></div>
-<p id="hint"></p>
+<div class="line"><h3 id="secondLabel"></h3><small id="secondNote"></small></div>
+<canvas id="second"></canvas><div class="bottom" id="secondAxis"></div>
 </div>
+<p id="hint"></p>
 </div>
 </article>
 </section>
@@ -587,17 +923,10 @@ output{min-width:64px;text-align:right;font-variant-numeric:tabular-nums;color:v
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
-const groups=[
- ['照明与投影',{wavelength:'波长 λ',NA:'数值孔径 NA',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',defocus:'离焦量',pol_deg:'线偏振角 / °',mag:'缩小倍率'}],
- ['曝光与显影',{dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度',seconds:'显影时间 / s'}],
- ['掩模与网格',{pitch:'掩模周期',length:'掩模长度',periods:'周期数',N:'网格边长 N',Ns:'光源边长 Ns',dx:'横向步长 dx',dz:'目标步长 dz'}],
- ['多层膜系',{m:'胶层序号 m',films:'每行填写 n, k, d（首尾厚度填 0）'}],
- ['显影速率模型',{r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
-];
 const stages=[
- ['光源',{source:'照明分布'},'归一化光源坐标。亮点为等权、互不相干的入射方向。'],
- ['掩模',{mask:'振幅透过率'},'掩模面坐标，周期沿行方向排列，亮区透光。'],
- ['光瞳',{pupil:'光瞳振幅',pupil_angle:'离焦相位',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
+ ['光源',{source:'光源权重',jx:'Jones · X',jy:'Jones · Y',jz:'Jones · Z'},'归一化光源坐标。颜色代表权重，箭头表示偏振在 XY 平面的投影。'],
+ ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
+ ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'Zernike 波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
  ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。复相位保留在 NPZ 中。'],
  ['空间像',{air:'空间像强度'},'三分量电场的模方相加，再对所有光源点做非相干平均。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
@@ -615,50 +944,141 @@ const lut=Array.from({length:256},(_,j)=>{
  const t=j/255*(palette.length-1),i=Math.min(Math.floor(t),palette.length-2);
  return [...palette[i].map((v,a)=>Math.round(v+(palette[i+1][a]-v)*(t-i))),255];
 });
-let presets, result, stage=5, requestId=0, line, viewAxis, busy=false, changed=false;
+let presets, result, stage=5, requestId=0, slice, busy=false, changed=false;
 const fmt=x=>Number(x.toPrecision(4)).toString();
-const fields=[];
-groups.forEach(([label,items],i)=>{
- const wrap=document.createElement('details');wrap.open=i<2;
- wrap.innerHTML='<summary>'+label+'</summary><div class="fields"></div>';
- Object.entries(items).forEach(([key,text])=>{
-  const element=document.createElement('label');
-  if(key==='films')element.className='wide';
-  element.textContent=text;
-  const input=document.createElement(key==='films'?'textarea':'input');
-  if(key==='films')input.rows=6;
-  else{input.type='number';input.step='any';}
-  input.id='p_'+key;input.required=true;fields.push(key);
-  element.append(input);wrap.lastElementChild.append(element);
+const pages=[
+ ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
+ ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 / nm',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X',pitch:'周期 Y / nm',periods:'重复数 Y',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'旋转角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
+ ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm'}],
+ ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+];
+const choices={
+ source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
+ polarization:{x:'X · 水平',y:'Y · 垂直',s:'S · 切向',p:'P · 径向',linear:'自定义角度'},
+ mask_type:{denseLines:'一维密集线',isolatedLine:'一维孤立线',isolatedHole:'二维孤立孔',denseHoles:'二维密集孔',custom:'自定义矩形组合',txt:'TXT 振幅矩阵'}
+};
+const entry=k=>$('p_'+k);
+const fields=['seconds','full_development'];
+let currentGroup=0,previewTimer,previewId=0;
+function group(i){
+ currentGroup=i;
+ [...$('groups').children].forEach((v,j)=>v.classList.toggle('active',i===j));
+ [...$('pages').children].forEach((v,j)=>v.hidden=i!==j);
+ $('live').hidden=i>1;
+}
+function buildControls(){
+ pages.forEach(([title,items],i)=>{
+  const b=document.createElement('button');b.textContent=title;b.onclick=()=>group(i);$('groups').append(b);
+  const page=document.createElement('div');page.className='fields';$('pages').append(page);
+  for(const [key,title] of Object.entries(items)){
+   fields.push(key);
+   const label=document.createElement('div'),caption=document.createElement('label');
+   caption.htmlFor='p_'+key;caption.textContent=title;label.id='wrap_'+key;label.append(caption);
+   const file=key.endsWith('_data'),matrix=file||['rectangles','films'].includes(key);
+   let input=document.createElement(choices[key]?'select':matrix?'textarea':'input');
+   input.id='p_'+key;
+   if(choices[key]){
+    for(const [id,name] of Object.entries(choices[key]))input.add(new Option(name,id));
+    if(key==='mask_type')label.className='wide';
+   }else if(matrix){
+    label.className='wide';input.rows=4;
+    if(file){
+     label.classList.add('file');
+     const upload=document.createElement('input');upload.type='file';upload.accept='.txt,.csv';upload.id='upload_'+key;
+     upload.onchange=async()=>{
+      if(!upload.files.length)return;
+      const f=upload.files[0];
+      if(f.size>12*1024*1024){alertError(Error('文件过大，请限制在 12 MiB 内'));return;}
+      input.value=await f.text();markChanged();
+     };
+     label.append(upload);input.placeholder='选择本机 TXT 或直接粘贴矩阵';
+    }
+   }else if(['invert','ellipse'].includes(key)){
+    input.type='checkbox';caption.className='check';caption.prepend(input);
+    label.className='wide';
+   }else{input.type='number';input.step='any';}
+   if(input.type!=='checkbox')label.append(input);
+   page.append(label);
+  }
+  if(i===2){
+   const block=document.createElement('div');block.className='wide';
+   block.innerHTML='<div class="row"><h3>Fringe 37 · 波长</h3><button id="clearZ" type="button">清零</button></div><p class="muted">编号与 (n, m)　·　未作 RMS 归一化</p><div id="zlist"></div>';
+   page.append(block);
+   presets.modes.forEach(([n,m],j)=>{
+    const l=document.createElement('label');l.textContent='Z'+String(j+1).padStart(2,'0')+'　 ('+n+', '+m+')';
+    const field=document.createElement('input');field.type='number';field.step='any';field.id='coeff'+j;l.append(field);$('zlist').append(l);
+   });
+   $('clearZ').onclick=()=>{for(const el of $('zlist').querySelectorAll('input'))el.value=0;markChanged()};
+  }
  });
- $('params').append(wrap);
-});
+ group(0);
+}
+function adapt(){
+ const m=entry('mask_type').value,s=entry('source_type').value;
+ const lines=m.endsWith('Line')||m==='denseLines',holes=m.includes('Hole'),repeat=m.startsWith('dense');
+ const show={cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
+  pitch:repeat,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
+  offset_x:m!=='txt',offset_y:m!=='txt',rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
+  source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:entry('polarization').value==='linear'};
+ for(const [k,visible] of Object.entries(show))$('wrap_'+k).hidden=!visible;
+ const full=entry('full_development').checked;
+ $('scope').textContent=full?'全量计算':'限时计算';
+ $('scopeHint').textContent=full?'改变显影时间时可复用完整到达时间场。':'达到指定时间即停止传播，未到达区域显示为灰色。胶厚为前沿插值估计。';
+}
 function setForm(p,sampling=false){
- fields.forEach(k=>{
-  if(!sampling||['N','Ns','dx','dz'].includes(k))$('p_'+k).value=k==='films'?p[k].map(a=>a.join(', ')).join('\n'):p[k];
- });
+ for(const k of fields){
+  if(sampling&&!['N','Ns','dx','dz'].includes(k))continue;
+  const el=entry(k);
+  if(el.type==='checkbox')el.checked=p[k];
+  else if(Array.isArray(p[k]))el.value=p[k].map(row=>row.join(', ')).join('\n');
+  else el.value=p[k];
+ }
+ if(!sampling){
+  p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
+  $('upload_source_data').value=$('upload_mask_data').value='';
+  if(p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
+  if(!p.cd)entry('cd').value=p.pitch/2;
+ }
  markChanged();
 }
-function markChanged(){
- changed=true;
- for(const key of ['preview','full']){
-  $(key).classList.toggle('active',['N','Ns','dx','dz'].every(k=>Number($('p_'+k).value)===presets[key][k]));
- }
- if(!busy)$('status').textContent='参数待计算';
+function num(el){
+ if(el.value.trim()===''||!Number.isFinite(+el.value))throw Error('请填写有效的数值参数');
+ return +el.value;
 }
 function parameters(){
  const p={};
- fields.forEach(k=>{
-  const v=$('p_'+k).value.trim();
-  if(!v)throw Error('请完整填写参数 · '+k);
-  if(k==='films'){
-   p.films=v.split(/\n/).map(l=>l.trim().split(/[,，\s]+/).map(Number));
-   if(p.films.some(row=>row.length!==3||!row.every(Number.isFinite)))throw Error('膜系每行需填写三个数值');
-  }else p[k]=Number(v);
- });
+ for(const k of fields){
+  const el=entry(k);
+  if($('wrap_'+k)?.hidden)continue;
+  p[k]=el.type==='checkbox'?el.checked:el.type==='number'?num(el):el.value;
+ }
+ p.zernike=Array.from($('zlist').querySelectorAll('input'),num);
  return p;
 }
-$('params').oninput=markChanged;
+const postBody=()=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(parameters())});
+function markChanged(){
+ changed=true;adapt();
+ for(const k of ['preview','full']){
+  $(k).classList.toggle('active',['N','Ns','dx','dz'].every(key=>+entry(key).value===presets[k][key]));
+ }
+ if(!busy)$('status').textContent='参数待计算';
+ clearTimeout(previewTimer);
+ const id=++previewId;
+ previewTimer=setTimeout(async()=>{
+  try{
+   const s=await json('/preview',postBody());if(id!==previewId)return;
+   $('previewError').hidden=true;
+   mini('miniSource',s.source,s);mini('miniMask',s.mask);
+   $('sourceCount').textContent='光源 · '+s.count+' 点';
+  }catch(e){
+   if(id!==previewId)return;
+   $('previewError').textContent=e.message;$('previewError').hidden=false;
+   for(const k of ['miniMask','miniSource'])$(k).width=1;
+   $('sourceCount').textContent='光源';
+  }
+ },170);
+}
+$('params').oninput=e=>{if(e.target.type!=='file')markChanged()};
 $('params').onsubmit=e=>{e.preventDefault();run()};
 $('preview').onclick=()=>setForm(presets.preview,true);
 $('full').onclick=()=>setForm(presets.full,true);
@@ -686,7 +1106,7 @@ function axis(){
  return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2-1,unit:'nm'};
 }
 function center(){
- const a=axis();$('x').max=a.n-1;$('x').value=a.mid;
+ const a=axis();for(const k of ['x','y']){$(k).max=a.n-1;$(k).value=Math.round(a.mid);}
 }
 function alertError(e){
  $('err').hidden=false;$('err').textContent=e.message;
@@ -700,9 +1120,9 @@ async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
- $('export').setAttribute('aria-disabled','true');
+ for(const link of ['export','mat'])$(link).setAttribute('aria-disabled','true');
  try{
-  await json('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(parameters())});
+  await json('/run',postBody());
   while(true){
    await new Promise(r=>setTimeout(r,200));
    const s=await json('/status');
@@ -710,7 +1130,7 @@ async function run(){
    if(s.state==='done'){
     result=s;
     const p=s.settings;
-    $('stats').textContent=p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　耗时 '+s.elapsed+' s';
+    $('stats').textContent=p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -720,85 +1140,161 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
-  $('export').setAttribute('aria-disabled',String(!result));
+  for(const link of ['export','mat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
 function limits(a){
  let min=Infinity,max=-Infinity;
- for(const x of a){min=Math.min(min,x);max=Math.max(max,x)}
- return [min,max];
+ for(const x of a)if(Number.isFinite(x)){min=Math.min(min,x);max=Math.max(max,x)}
+ if(!Number.isFinite(min))return [0,1];
+ return min===max?[Math.min(0,min),Math.max(1,max)]:[min,max];
 }
-function heat(id,values,w,h,lo,hi){
- const canvas=$(id);canvas.width=w;canvas.height=h;
- const ctx=canvas.getContext('2d'),image=ctx.createImageData(w,h);
- values.forEach((v,i)=>image.data.set(lut[Math.round(255*(v-lo)/(hi-lo||1))],4*i));
- ctx.putImageData(image,0,0);
+function color(value,lo,hi){
+ if(!Number.isFinite(value))return [198,206,220,255];
+ return lut[Math.max(0,Math.min(255,Math.round(255*(value-lo)/(hi-lo||1))))];
 }
-function plot(){
- if(!line)return;
- const canvas=$('profile'), w=canvas.clientWidth,h=canvas.clientHeight, dpr=window.devicePixelRatio||1;
+function heat(canvas,values,w,h,lo,hi,src){
+ const tmp=document.createElement('canvas');tmp.width=w;tmp.height=h;
+ const t=tmp.getContext('2d'),data=t.createImageData(w,h);
+ values.forEach((v,i)=>data.data.set(color(v,lo,hi),i*4));
+ t.putImageData(data,0,0);
+ canvas.width=Math.max(w,src?640:384);
+ canvas.height=src||w===h?canvas.width:Math.max(300,h);
+ const g=canvas.getContext('2d');
+ g.imageSmoothingEnabled=false;g.drawImage(tmp,0,0,canvas.width,canvas.height);
+ if(src){
+  const size=canvas.width/src.ns,len=Math.min(34,Math.max(5,size*.67));
+  g.strokeStyle='#9762fd';g.lineWidth=canvas.id==='miniSource'?5:3;g.lineCap='round';
+  for(const [x,y,u,v] of src.arrows){
+   const a=(x+.5)*size,b=(y+.5)*size;
+   g.beginPath();g.moveTo(a-len*u/2,b-len*v/2);g.lineTo(a+len*u/2,b+len*v/2);
+   g.lineTo(a+len*(.2*u-.18*v),b+len*(.2*v+.18*u));
+   g.moveTo(a+len*u/2,b+len*v/2);g.lineTo(a+len*(.2*u+.18*v),b+len*(.2*v-.18*u));g.stroke();
+  }
+ }
+}
+function mini(id,arr,src){
+ const v=arr.flat();heat($(id),v,arr.length,arr.length,0,src?limits(v)[1]:1,src);
+}
+function chartCanvas(canvas){
+ const w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
  canvas.width=w*dpr;canvas.height=h*dpr;
  const g=canvas.getContext('2d');g.scale(dpr,dpr);
- const left=58,right=w-12,top=14,bottom=h-24;
- let [lo,hi]=limits(line);
- if(lo===hi){lo=Math.min(lo,0);hi=Math.max(hi,1)}
+ return [g,w,h];
+}
+function lineChart(canvas,vals,index){
+ const [g,w,h]=chartCanvas(canvas),[lo,hi]=limits(vals);
+ const left=58,right=w-12,top=12,bottom=h-10;
  g.font='11px system-ui';g.fillStyle='#66738a';g.textAlign='right';
  for(let i=0;i<=4;i++){
   const y=top+(bottom-top)*i/4;
   g.fillText(fmt(hi-(hi-lo)*i/4),left-7,y+4);
   g.strokeStyle='#e7ecf3';g.beginPath();g.moveTo(left,y);g.lineTo(right,y);g.stroke();
  }
- g.textAlign='left';g.fillText(fmt(-viewAxis.mid*viewAxis.step),left,h-4);
- g.textAlign='right';g.fillText(fmt((viewAxis.n-1-viewAxis.mid)*viewAxis.step),right,h-4);
- g.textAlign='center';g.fillText('y / '+viewAxis.unit,(left+right)/2,h-4);
+ const position=i=>left+(right-left)*i/(vals.length-1||1);
  g.strokeStyle='#3054d6';g.lineWidth=2;g.beginPath();
- line.forEach((v,i)=>g.lineTo(left+(right-left)*i/(line.length-1||1),bottom-(bottom-top)*(v-lo)/(hi-lo)));
- if(line.length===1)g.lineTo(right,bottom-(bottom-top)*(line[0]-lo)/(hi-lo));
+ vals.forEach((v,i)=>g.lineTo(position(i),bottom-(bottom-top)*(v-lo)/(hi-lo)));
+ if(vals.length===1)g.lineTo(right,bottom-(bottom-top)*(vals[0]-lo)/(hi-lo));
  g.stroke();g.lineTo(right,bottom);g.lineTo(left,bottom);g.closePath();g.fillStyle='#3054d612';g.fill();
+ g.strokeStyle='#dd842c';g.setLineDash([4,4]);g.beginPath();g.moveTo(position(index),top);g.lineTo(position(index),bottom);g.stroke();
+}
+function surface(canvas,plane,n,lo,hi,angle){
+ const [g,w,h]=chartCanvas(canvas),theta=angle*Math.PI/180,c=Math.cos(theta),s=Math.sin(theta);
+ const M=Math.min(n-1,72),points=[],faces=[];
+ for(let j=0;j<=M;j++){
+  const row=[];
+  for(let i=0;i<=M;i++){
+   const x=i/M-.5,y=j/M-.5,v=plane[Math.round(j*(n-1)/M)*n+Math.round(i*(n-1)/M)];
+   const t=Number.isFinite(v)?(v-lo)/(hi-lo):0;
+   row.push([w*.5+(x*c-y*s)*w*.66,h*.715+(x*s+y*c)*h*.35-t*h*.43,x*s+y*c,v]);
+  }
+  points.push(row);
+ }
+ for(let j=0;j<M;j++)for(let i=0;i<M;i++)
+  faces.push([points[j][i],points[j][i+1],points[j+1][i+1],points[j+1][i]]);
+ faces.sort((a,b)=>a[0][2]-b[0][2]);
+ for(const face of faces){
+  const v=face.reduce((a,p)=>a+p[3]/4,0);
+  g.fillStyle='rgb('+color(v,lo,hi).slice(0,3).join(',')+')';g.strokeStyle=g.fillStyle;
+  g.beginPath();for(const [x,y] of face)g.lineTo(x,y);g.closePath();g.fill();g.stroke();
+ }
+}
+function setAxis(id,left,center,right){
+ $(id).replaceChildren(...[left,center,right].map(v=>{const span=document.createElement('span');span.textContent=v;return span}));
+}
+function drawCharts(){
+ if(!slice)return;
+ const {plane,parts,a,x,y,z,lo,hi,volume}=slice;
+ const n=a.n,asSurface=$('viewMode').value==='surface'&&n>1;
+ ['first','second'].forEach((id,k)=>{
+  const el=$(id),axisName=k?'Y':'X',ortho=k?'X':'Y',pos=k?x:y;
+  const vals=parts[k],left=fmt(-a.mid*a.step),right=fmt((n-1-a.mid)*a.step);
+  el.onclick=null;el.style.cursor='auto';el.style.imageRendering='auto';
+  if(asSurface){
+   const angle=k?48:-42;
+   $(id+'Label').textContent='XY 曲面 · '+angle+'°';
+   $(id+'Note').textContent=$('unit').textContent;
+   surface(el,plane,n,lo,hi,angle);
+   setAxis(id+'Axis',left,'X, Y / '+a.unit,right);
+   return;
+  }
+  $(id+'Note').textContent=ortho.toLowerCase()+' = '+fmt((pos-a.mid)*a.step)+' '+a.unit;
+  $(id+'Label').textContent=volume?axisName+'Z 纵向截面':axisName+' 方向剖面';
+  if(volume){
+   const nz=result.z.length;
+   heat(el,vals,n,nz,lo,hi);el.style.imageRendering='pixelated';el.style.cursor='crosshair';
+   const g=el.getContext('2d'),depth=(z+.5)*el.height/nz,coord=((k?y:x)+.5)*el.width/n;
+   g.fillStyle='#ffffff9e';g.fillRect(0,depth-.8,el.width,1.6);g.fillRect(coord,0,1,el.height);
+   el.onclick=e=>{
+    $('z').value=Math.floor(nz*e.offsetY/el.clientHeight);
+    $(k?'y':'x').value=Math.floor(n*e.offsetX/el.clientWidth);render();
+   };
+  }else lineChart(el,vals,k?y:x);
+  setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ 0 – '+fmt(result.z.at(-1))+' nm':''),right);
+ });
 }
 async function render(){
- const id=++requestId,key=$('metric').value,x=+$('x').value,z=+$('z').value,a=axis(),n=a.n;
+ const id=++requestId,key=$('metric').value,x=+$('x').value,y=+$('y').value,z=+$('z').value,a=axis(),n=a.n;
  const volume=stage>=5&&stage<=10;
  try{
-  const res=await fetch('/view?key='+key+'&z='+z+'&x='+x);
+  const res=await fetch('/view?key='+key+'&z='+z+'&x='+x+'&y='+y);
   if(!res.ok)throw Error('数据读取失败');
   const data=new Float32Array(await res.arrayBuffer());
   if(id!==requestId)return;
-  if(data.length!==n*n+n*(volume?result.z.length:1))throw Error('网格与结果不匹配，请重新计算');
-  const plane=data.subarray(0,n*n),section=data.subarray(n*n);
-  let [lo,hi]=['remaining','source','mask'].includes(key)?[0,1]:limits(data);
-  if(lo===hi){lo=Math.min(lo,0);hi=Math.max(hi,1)}
+  const count=n*(volume?result.z.length:1);
+  if(data.length!==n*n+2*count)throw Error('网格与结果不匹配，请重新计算');
+  const plane=data.subarray(0,n*n),parts=[data.subarray(n*n,n*n+count),data.subarray(n*n+count)];
+  const limited=!result.settings.full_development;
+  let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
+  if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
+  $('hint').textContent=stages[stage][2]+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
   $('name').textContent=stages[stage][1][key]+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
-  $('xleft').textContent=$('yleft').textContent=fmt(-a.mid*a.step);
-  $('xright').textContent=$('yright').textContent=fmt((n-1-a.mid)*a.step);
-  $('sideCard').hidden=$('zControl').hidden=!volume;
+  $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
+  $('zControl').hidden=!volume;
   $('lo').textContent=fmt(lo);$('hi').textContent=fmt(hi);
-  $('unit').textContent=({rate:'nm/s',height:'nm',arrival:'s',theta:'°',alpha:'nm⁻¹',pupil_angle:'rad',air:'相对强度',bulk:'相对强度',remaining:'0 清除　/　1 保留'})[key]||'无量纲';
+  $('unit').textContent=({rate:'nm/s',height:'nm',arrival:'s',theta:'°',alpha:'nm⁻¹',wavefront:'waves',pupil_angle:'rad',air:'相对强度',bulk:'相对强度',remaining:'0 清除　/　1 保留'})[key]||'无量纲';
   $('zval').textContent=fmt(result.z[z])+' nm';
   $('xval').textContent=fmt((x-a.mid)*a.step)+' '+a.unit;
-  $('sideLabel').textContent='z = 0 – '+fmt(result.z.at(-1))+' nm';
-  $('marker').style.left=100*(x+.5)/n+'%';
-  $('depthLine').style.top=100*(z+.5)/result.z.length+'%';
-  heat('plan',plane,n,n,lo,hi);
-  if(volume)heat('side',section,n,result.z.length,lo,hi);
-  line=volume?section.subarray(z*n,(z+1)*n):section;viewAxis=a;
-  $('peak').textContent='峰值 '+fmt(limits(line)[1]);
-  $('profileLabel').textContent='x = '+$('xval').textContent+(volume?'　z = '+$('zval').textContent:'');
+  $('yval').textContent=fmt((y-a.mid)*a.step)+' '+a.unit;
+  $('marker').style.left=100*(x+.5)/n+'%';$('markerY').style.top=100*(y+.5)/n+'%';
+  heat($('plan'),plane,n,n,lo,hi,key==='source'?{ns:n,arrows:result.arrows}:null);
   $('readout').textContent='';
   $('plan').onmousemove=e=>{
    const col=Math.min(n-1,Math.floor(n*e.offsetX/$('plan').clientWidth)),row=Math.min(n-1,Math.floor(n*e.offsetY/$('plan').clientHeight));
-   if(row>=0&&col>=0)$('readout').textContent='值 '+fmt(plane[row*n+col]);
+   const value=plane[row*n+col];$('readout').textContent=Number.isFinite(value)?'值 '+fmt(value):'未到达';
   };
-  plot();
+  slice={plane,parts,a,x,y,z,lo,hi,volume};drawCharts();
  }catch(e){alertError(e)}
 }
-$('plan').onclick=e=>{$('x').value=Math.floor(axis().n*e.offsetX/$('plan').clientWidth);render()};
-$('side').onclick=e=>{$('z').value=Math.floor(result.z.length*e.offsetY/$('side').clientHeight);render()};
-$('x').oninput=$('z').oninput=$('metric').onchange=render;
+$('plan').onclick=e=>{
+ $('x').value=Math.floor(axis().n*e.offsetX/$('plan').clientWidth);
+ $('y').value=Math.floor(axis().n*e.offsetY/$('plan').clientHeight);render();
+};
+$('x').oninput=$('y').oninput=$('z').oninput=$('metric').onchange=render;
 $('run').onclick=run;
-window.onresize=plot;
-json('/defaults').then(d=>{presets=d;setForm(d.initial);choose(5);run()}).catch(alertError);
+$('viewMode').onchange=window.onresize=drawCharts;
+json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5);run()}).catch(alertError);
 </script>
 </html>
 '''
@@ -806,6 +1302,56 @@ json('/defaults').then(d=>{presets=d;setForm(d.initial);choose(5);run()}).catch(
 
 def archive(file, p, result):
     np.savez(file, settings=json.dumps(asdict(p)), **result)
+
+
+def matlab_archive(file, p, data):
+    """MATLAB volume order (y,x,z) and Jones array order (2,2,ray)."""
+    result = {}
+    for key, value in data.items():
+        if key == "jones":
+            # The Python source order is row-major, MATLAB find is column-major.
+            row, col = np.nonzero(data["source"])
+            value = value[np.lexsort((row, col))]
+        result[key] = np.moveaxis(value, 0, -1) if value.ndim == 3 else value
+    result["settings_json"] = json.dumps(asdict(p))
+    savemat(file, {"data": result}, appendmat=False)
+
+
+def arrows(data):
+    y, x = np.nonzero(data["source"])
+    x, y = x[:: max(1, len(x) // 180)], y[:: max(1, len(y) // 180)]
+    return np.column_stack((x, y, data["jx"][y, x], data["jy"][y, x])).tolist()
+
+
+def preview(p):
+    data, *_ = source_fields(p)
+    _, mask = make_mask(p)
+
+    def small(a):
+        if len(a) <= 192:
+            return a.tolist()
+        # Keep isolated source points and thin lines visible at thumbnail size.
+        idx = np.arange(192) * len(a) // 192
+        return np.maximum.reduceat(
+            np.maximum.reduceat(a, idx, axis=0), idx, axis=1
+        ).tolist()
+
+    return {
+        "source": small(data["source"]),
+        "mask": small(mask),
+        "arrows": arrows(data),
+        "ns": len(data["source"]),
+        "count": int(np.count_nonzero(data["source"])),
+    }
+
+
+def parse_settings(obj):
+    for key in ("source_data", "mask_data", "films", "rectangles"):
+        if isinstance(obj.get(key), str):
+            obj[key] = read_matrix(obj[key]) if obj[key].strip() else ()
+    p = Settings(**obj)
+    p.validate()
+    return p
 
 
 class Experiment:
@@ -827,7 +1373,7 @@ class Experiment:
         start = time.perf_counter()
 
         def progress(stage, i, n):
-            f = 0.72 * i / n if i else (0.8 if stage == "曝光与烘烤" else 0.85)
+            f = 0.72 * i / n if i else (0.77 if stage.startswith("曝光") else 0.86)
             self.status = {"state": "running", "stage": stage, "fraction": f}
 
         try:
@@ -837,36 +1383,53 @@ class Experiment:
             self.status = {
                 "state": "done",
                 "elapsed": round(time.perf_counter() - start, 3),
-                "sources": int(data["source"].sum()),
+                "sources": int(np.count_nonzero(data["source"])),
+                "arrows": arrows(data),
+                "reached": int(
+                    data["arrival"].size - np.count_nonzero(data["remaining"])
+                ),
                 "z": data["z"].tolist(),
-                "settings": asdict(p),
+                "settings": {
+                    **{
+                        k: getattr(p, k)
+                        for k in (
+                            "N",
+                            "NA",
+                            "dx",
+                            "wavelength",
+                            "mag",
+                            "seconds",
+                            "full_development",
+                        )
+                    },
+                    "Ns": len(data["source"]),
+                },
                 "height": float(data["height"].max()),
             }
         except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI
             self.status = {"state": "error", "message": str(exc)}
 
 
-def view(p, data, key, depth, column):
-    """A plan view and either a y-z section or the selected column."""
+def view(p, data, key, depth, column, row):
+    """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
+    if key == "jones":
+        raise ValueError("请选择光源 X、Y 或 Z 分量")
     values = np.angle(data["pupil"]) if key == "pupil_angle" else data[key]
-    if values.ndim not in (2, 3):
-        raise ValueError("无效视图")
-    volume = values.ndim == 3
-    if volume:
-        plane = values[depth]
-        section = values[:, :, column]
-    else:
-        if key not in ("source", "mask", "air", "height"):
+    if values.ndim == 3:
+        planes = (values[depth], values[:, row, :], values[:, :, column])
+    elif values.ndim == 2:
+        if key not in ("source", "jx", "jy", "jz", "mask", "air", "height"):
             radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
             area = slice(p.N // 2 - radius, p.N // 2 + radius + 1)
             values = values[area, area]
-        plane = values
         if key == "theta":
-            plane = np.rad2deg(plane.real)
-        elif np.iscomplexobj(plane):
-            plane = np.abs(plane)
-        section = plane[:, min(column, len(plane) - 1)][None, :]
-    return np.concatenate((plane.ravel(), section.ravel())).astype("<f4")
+            values = np.rad2deg(values.real)
+        elif np.iscomplexobj(values):
+            values = np.abs(values)
+        planes = (values, values[row, :], values[:, column])
+    else:
+        raise ValueError("无效视图")
+    return np.concatenate([v.ravel() for v in planes]).astype("<f4")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -898,12 +1461,17 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path != "/run"
-                    or not 0 < size < 16384
+                    url.path not in ("/run", "/preview")
+                    or not 0 < size <= 16 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
-                    return self.send_error(400)
-                exp.start(Settings(**json.loads(self.rfile.read(size))))
+                    return self.reply(
+                        {"message": "请提交不超过 16 MiB 的参数及矩阵"}, 400
+                    )
+                p = parse_settings(json.loads(self.rfile.read(size)))
+                if url.path == "/preview":
+                    return self.reply(preview(p))
+                exp.start(p)
                 return self.reply({"ok": True})
             if url.path == "/":
                 return self.send_bytes(HTML.encode(), "text/html; charset=utf-8")
@@ -911,6 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(
                     {
                         "initial": asdict(exp.initial),
+                        "modes": fringe_modes(),
                         "preview": asdict(Settings()),
                         "full": asdict(FULL),
                     }
@@ -923,16 +1492,22 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/view":
                 query = parse_qs(url.query)
                 buf = view(
-                    p, data, query["key"][0], int(query["z"][0]), int(query["x"][0])
+                    p,
+                    data,
+                    query["key"][0],
+                    int(query["z"][0]),
+                    int(query["x"][0]),
+                    int(query["y"][0]),
                 )
                 return self.send_bytes(buf.tobytes(), "application/octet-stream")
-            if url.path == "/data.npz":
+            if url.path in ("/data.npz", "/data.mat"):
+                fmt = url.path.split(".")[-1]
                 with tempfile.TemporaryFile() as f:
-                    archive(f, p, data)
+                    (archive if fmt == "npz" else matlab_archive)(f, p, data)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header(
-                        "Content-Disposition", 'attachment; filename="litho.npz"'
+                        "Content-Disposition", f'attachment; filename="litho.{fmt}"'
                     )
                     self.send_header("Content-Length", str(f.tell()))
                     self.end_headers()
@@ -955,11 +1530,16 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="计算光刻 · 本地工作台")
     parser.add_argument("--full", action="store_true", help="使用 All.m 的采样参数")
-    parser.add_argument("--output", type=Path, help="直接计算并保存 NPZ，跳过界面")
+    parser.add_argument(
+        "--output", type=Path, help="直接计算并保存 NPZ 或 MAT，跳过界面"
+    )
+    parser.add_argument("--until", type=float, help="仅计算到指定显影时间（秒）")
     parser.add_argument("--no-browser", action="store_true", help="只启动本地服务器")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     p = FULL if args.full else Settings()
+    if args.until is not None:
+        p = replace(p, full_development=False, seconds=args.until)
     if args.output:
 
         def report(stage, i, n):
@@ -968,7 +1548,9 @@ def main():
 
         result = simulate(p, report)
         with args.output.open("wb") as f:
-            archive(f, p, result)
+            (matlab_archive if args.output.suffix.lower() == ".mat" else archive)(
+                f, p, result
+            )
         print("已保存", args.output)
         return
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:

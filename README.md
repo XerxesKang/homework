@@ -30,16 +30,35 @@ python litho.py
 ```bash
 uv run litho.py --output preview.npz
 uv run litho.py --full --output full.npz
+uv run litho.py --full --until 60 --output limited.mat
 ```
 
 ## 界面与结果
 
 ![计算光刻工作台的胶内光强与纵向截面](docs/preview.png)
 
-- 默认自动运行快速预览。左侧编辑照明、剂量、显影、掩模、网格、膜系和速率模型后点击「运行模拟」。切换采样预设只改变下面表格中的网格参数。「恢复默认」会恢复所有预览参数。
-- 顶部 12 个环节可切换。光瞳和膜系有显示量下拉框。点击 XY 图选择 x 截线，点击 YZ 图改变深度，也可拖动滑块。颜色范围由当前视图决定，请用色标和剖面数值比较。
-- xy 图的列是 x，行是 y，y 向下增大。截面横轴为 y，深度 z 向下增大。掩模使用掩模面坐标，其他实空间图使用晶圆面坐标。掩模与 All.m 的行列赋值一致，周期沿 y 方向。
-- 「导出 NPZ」保存最近一次成功计算的参数和数组。只有浏览器图像传输使用单精度，原始复数与双精度结果保留在 NPZ。原始采样导出约 0.8 GB，建议预留数 GB 空闲内存和磁盘空间。
+默认自动运行快速预览。切换左侧四组参数，调整后点击「运行模拟」。光源与掩膜缩略图会提前更新，主图保留上次成功运行的结果。「恢复默认」重置全部预览参数。
+
+| 参数页 | 功能 |
+|---|---|
+| 光源 | 圆形、环形、TXT 权重矩阵，X/Y/S/P Jones 偏振或任意线偏振角。图中箭头为偏振在 XY 面的投影 |
+| [掩膜](docs/python-mask.png) | 一维密集线与孤立线、二维孤立孔与密集孔、自定义矩形组合和 TXT 振幅矩阵。支持参数化图形旋转、偏移、椭圆孔和明暗反转 |
+| [物镜](docs/python-surface.png) | NA、倍率、离焦量、Fringe Z1–Z37 像差。系数为波长数，未作 RMS 归一化，瞳函数乘以 exp(2πiW) |
+| Wafer 侧 | 采样网格、目标胶层、多层膜系、剂量、扩散长度及显影速率模型 |
+
+- 共 12 个环节、24 个显示量。点击 XY 图选取 X、Y 截线，点击 XZ、YZ 图切换深度，或拖动滑块。二维数据展示双向剖面。右上角可切换双角度曲面，绘制当前 XY 平面在 −42° 和 48° 方位下的形状。曲面最多每轴采样 73 点，数值比较请使用原始导出。
+- 掩膜面尺寸以 nm 表示，其他实空间图使用晶圆面坐标。图的列是 X，行是 Y，Y 向下增大，深度 Z 也向下增大。
+- 全量模式可复用到达时间场。取消「计算全胶到达时间场」会按指定秒数限制快速行进法的传播范围。未到达位置显示为灰色，导出为正无穷。更改截止时间会重算显影。前沿插值使用已到达邻点估计，测量精确胶厚时建议使用全量模式。
+- 导出 NPZ 保留原始复数和双精度数组，体数据按 (z, y, x) 排列。导出 MAT 可在 MATLAB 中用 `load('litho.mat')` 打开，体数据在 `data` 中按 (y, x, z) 排列。参数保存在 `data.settings_json` 中，使用 `jsondecode` 读取。原始网格文件约 0.8 GB，建议预留数 GB 空闲内存及磁盘空间。
+
+### 导入矩阵
+
+选择 TXT 模式后可上传文件或直接粘贴。每行列数一致，支持空格、Tab、逗号、分号分隔及 #、% 注释。按矩阵行从上到下、列从左到右排列。GUI 单个文件限 12 MiB，整个参数请求限 16 MiB。
+
+- [光源样例](matlab/examples/source.txt) 使用非负方阵，横纵坐标分别覆盖 [−1, 1]。只取单位圆内的正权重，归一化后按光强非相干叠加。矩阵边长独立于 Ns。S 偏振为切向，P 为径向，中心点分别取 Y 与 X 方向。
+- [掩膜样例](matlab/examples/mask.txt) 使用 0 到 1 的振幅透过率，可为矩形矩阵。最近邻重采样后覆盖整个掩膜视场。自定义矩形模式每行输入中心 X、中心 Y、宽、高、振幅，后续图元覆盖先前图元。
+
+### 采样与输出
 
 | 预设 | N × N | 光源采样 Ns | dx | dz | 默认胶层切片数 |
 |---|---|---|---|---|---|
@@ -59,11 +78,11 @@ with np.load("preview.npz") as data:
     print(data["z"], data["height"].max())
 ```
 
-主要键包括 `source, mask, pupil, jones_zx, theta, ts, tp, rs, rp, phase, alpha, air, bulk, latent, peb, rate, arrival, remaining, height`。频率轴 `frequency` 以 nm⁻¹ 表示，GUI 上换算成 μm⁻¹。长度单位 nm，显影速率 nm/s，时间 s，剂量按 mJ/cm² 输入，C 使用匹配的倒数单位。光强沿用原稿的相对标度。
+主要键包括 `source, jones, jx, jy, jz, mask, wavefront, pupil, jones_zx, theta, ts, tp, rs, rp, phase, alpha, air, bulk, latent, peb, rate, arrival, remaining, height`。频率轴 `frequency` 以 nm⁻¹ 表示，GUI 上换算成 μm⁻¹。长度单位 nm，显影速率 nm/s，时间 s，剂量按 mJ/cm² 输入，C 使用匹配的倒数单位。光强沿用原稿的相对标度。
 
 ## 光学和工艺约定
 
-1. `Jones_Polar_ex(FX, FY, wavelength, n)` 返回形状为 `(..., 3, 3)` 的实旋转矩阵。逐项等于原稿的 Ill_ex。用 1/(1+cos θ) 消除轴上奇点。入瞳使用转置，出瞳使用正向旋转。物方介质为空气，像方入射介质取膜系第一行。保留原稿的 RC 变迹、离焦相位、三分量投影和等权非相干光源叠加。
+1. `Jones_Polar_ex(FX, FY, wavelength, n)` 返回形状为 `(..., 3, 3)` 的实旋转矩阵。逐项等于原稿的 Ill_ex。用 1/(1+cos θ) 消除轴上奇点。入瞳使用转置，出瞳使用正向旋转。物方介质为空气，像方入射介质取膜系第一行。保留原稿的 RC 变迹、离焦相位、三分量投影和非相干光源加权叠加。
 2. 膜系按光传播方向排列，每行是 n、消光系数 κ、厚度 d。首尾介质为半无限，厚度忽略。目标胶层 m 从 1 开始，默认为 2。模型采用各向同性、无增益的平面相干膜，入射介质无吸收。折射率 N = n + iκ，正向场为 exp(i k_z z)，取 Im(k_z) ≥ 0 的分支。吸收层的偏振投影也使用复折射角。若恰好落在中间层临界角，行波分解奇异，程序会提示调整采样。
 3. `E_trans_coeff_eff(pol, theta, n, k, d, m, wavelength)` 接受弧度入射角，返回目标层顶面的前向场 t、底面向下看的有效反射系数 r、单程传播因子 a 和复角 Θ。传入 `return_alpha=True` 额外返回轴向强度衰减系数 α_z = 2 Im(k_z)。a 包含相位，|a|² = exp(−α_z d)，与原稿中反射项的 a² 一致。材料本征吸收系数为 4πκ/λ，倏逝波的轴向衰减不一定代表能量吸收。调用 `film_stack` 可获取每一层的结果，数组第 0 维为膜层。
 4. s、p 分别由基底向上递推有效反射，再向下递推前向振幅，包含多次往返。rₚ 按同一切向电场方向定义，与常见反射 p 基矢的符号相反，已在反射场重建时处理。|t|² 本身通常不等于功率透射率。
@@ -92,6 +111,29 @@ result = simulate(p)
 later = simulate(replace(p, seconds=90), previous=(p, result))
 ```
 
-矩形掩模使用两个一维 FFT，光瞳仅计算有效频点。若单轴场频率最高阶次为 K，强度最高为 2K，故在至少 4K+1 点上分批逆变换并累加强度，再一次性傅里叶插值回原网格。可用 `aerial_bulk(p, dense=True)` 对比完整尺寸的逆 FFT。GUI 调整曝光或工艺参数会复用光学结果，只改显影时间时还会复用到达时间场。
+可分离掩膜按唯一的光源横纵坐标复用一维 FFT，其余掩膜逐点执行二维 FFT，光瞳仅计算有效频点。若单轴场频率最高阶次为 K，强度最高为 2K，故在至少 4K+1 点上分批逆变换并累加强度，再一次性傅里叶插值回原网格。可用 `aerial_bulk(p, dense=True)` 对比完整尺寸的逆 FFT。GUI 调整曝光或工艺参数会复用光学结果，全量模式下只改显影时间时还会复用到达时间场。
 
-测试覆盖 Ill_ex 矩阵、Fresnel 单界面、布儒斯特角、全反射、四分之一波膜、能量守恒、吸收、频谱分解、全尺寸逆 FFT 对照、曝光与显影解析解、缓存切换和单文件同步。
+用与 MATLAB 版相同的 TXT 样例进行批处理，Z7 和 Z9 分别设置为 0.08、0.05 波长。独立脚本可将下方两个模块导入改为 `from litho import Settings, read_matrix, simulate, Zernike37`。
+
+```python
+from pathlib import Path
+from litholab.optics import Settings, read_matrix, Zernike37
+from litholab.process import simulate
+
+samples = Path("matlab/examples")
+coeff = [0.0] * 37
+coeff[6], coeff[8] = 0.08, 0.05
+p = Settings(
+    source_type="txt", source_data=read_matrix((samples / "source.txt").read_text()),
+    mask_type="txt", mask_data=read_matrix((samples / "mask.txt").read_text()),
+    polarization="s", zernike=coeff, seconds=60, full_development=False,
+)
+result = simulate(p)
+print(result["height"].max(), Zernike37(0.2, 0.3, coeff))
+```
+
+`source_type` 可选 `annular, circular, txt`，`polarization` 可选 `x, y, s, p, linear`，`mask_type` 可选 `denseLines, isolatedLine, denseHoles, isolatedHole, custom, txt`。Python 参数使用下划线，如 `pitch_x, count_x, hole_x, hole_y, offset_x, offset_y`。线宽 `cd=0` 表示半周期。两种实现共用[物理约定和参数含义](matlab/README.md)。
+
+在原始 512 × 512 × 71 网格下，60 s 限时计算与全量计算的剩余胶区域逐体素一致，最大胶厚差约 0.179 nm。使用上述 TXT 示例及偏振、像差条件对照 GNU Octave 运行的 MATLAB 版，胶内光强最大绝对差约 1.8 × 10⁻¹⁵。
+
+测试覆盖 TXT 权重、六种掩膜、37 项像差、限时显影、MAT 导出、Ill_ex 矩阵、Fresnel 单界面、布儒斯特角、全反射、四分之一波膜、能量守恒、吸收、频谱分解、全尺寸逆 FFT 对照、曝光与显影解析解、缓存切换和单文件同步。
