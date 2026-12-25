@@ -259,6 +259,12 @@ def export_text(file, p, data, key, depth, column, row, part):
         with zipfile.ZipFile(
             file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
         ) as archive_file:
+            # scipy patches MAT element lengths by seeking, unlike a ZIP stream.
+            with tempfile.TemporaryFile() as mat:
+                matlab_archive(mat, p, data)
+                mat.seek(0)
+                with archive_file.open("data.mat", "w", force_zip64=True) as out:
+                    shutil.copyfileobj(mat, out)
             for metric in VIEW_KEYS:
                 same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
                     metric in PUPIL_KEYS

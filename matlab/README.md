@@ -41,7 +41,7 @@ disp(s.data.params)
 
 ## TXT 导出与显影模型
 
-结果区的「当前 TXT」可选择 XY、XZ、YZ 或二维图的 X、Y 剖面。「全部 TXT」在所选位置创建独立子目录，写入 24 个显示量的 72 份数值文件。也可调用 `LithoLab('exporttxt',r,'bulk',[ix iy iz],folder)`，目录需已存在，脚本写入会覆盖同名文件。坐标和单位在首行注释中。
+结果区的「当前 TXT」可选择 XY、XZ、YZ 或二维图的 X、Y 剖面。「TXT + MAT」将 72 份数值文件与完整结构体 `data.mat` 合并到指定 ZIP 中。脚本可用 `LithoLab('exportzip',r,'bulk',[ix iy iz],'result.zip')`，同名包会被替换。也可调用 `LithoLab('exporttxt',r,'bulk',[ix iy iz],folder)`，目录需已存在，脚本写入会覆盖同名文件。坐标和单位在首行注释中。
 
 在 Wafer 侧选择「显影速率模型」，或设置 `p.model='ENHANCED MACK'`。独立计算曲线可用 `rate=LithoLab('rate',linspace(1,0,101),p)`。默认 ENHANCED NORCH 保留原公式。参见[四种模型的公式和标定说明](../README.md#显影速率模型)。
 

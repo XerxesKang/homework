@@ -933,7 +933,7 @@ figcaption{margin-top:5px}
 <div class="title" id="txtTools" hidden>
 <button id="saveMat" type="button" hidden>MAT 另存为…</button><small id="matStatus" role="status"></small>
 <select id="txtPart" aria-label="导出截面"></select>
-<a id="txt" download>导出当前 TXT</a><a id="allTxt" download>全部 TXT · ZIP</a>
+<a id="txt" download>导出当前 TXT</a><a id="allTxt" download>全部 TXT + MAT · ZIP</a>
 <small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
@@ -1628,6 +1628,12 @@ def export_text(file, p, data, key, depth, column, row, part):
         with zipfile.ZipFile(
             file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
         ) as archive_file:
+            # scipy patches MAT element lengths by seeking, unlike a ZIP stream.
+            with tempfile.TemporaryFile() as mat:
+                matlab_archive(mat, p, data)
+                mat.seek(0)
+                with archive_file.open("data.mat", "w", force_zip64=True) as out:
+                    shutil.copyfileobj(mat, out)
             for metric in VIEW_KEYS:
                 same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
                     metric in PUPIL_KEYS

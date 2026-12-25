@@ -147,7 +147,12 @@ class Development(unittest.TestCase):
         buf = BytesIO()
         export_text(buf, p, data, "bulk", 4, 2, 3, "all")
         with zipfile.ZipFile(buf) as files:
-            self.assertEqual(len(files.namelist()), 72)
+            self.assertEqual(len(files.namelist()), 73)
+            self.assertEqual(sum(k.endswith(".txt") for k in files.namelist()), 72)
+            mat = loadmat(BytesIO(files.read("data.mat")), simplify_cells=True)["data"]
+            assert_array_equal(mat["bulk"], data["bulk"].transpose(1, 2, 0))
+            assert_array_equal(mat["pupil"], data["pupil"])
+            self.assertEqual(mat["params"]["model"], p.model)
             for name, plane in (
                 ("XY", data["bulk"][4]),
                 ("XZ", data["bulk"][:, 3]),

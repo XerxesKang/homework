@@ -21,6 +21,8 @@ switch lower(action)
         out = simulate(varargin{:});
     case 'exportmat'
         out = exportMat(varargin{:});
+    case 'exportzip'
+        out = exportZip(varargin{:});
     case 'exporttxt'
         out = exportViews(varargin{:});
     case 'rate'
@@ -750,6 +752,27 @@ catch err
 end
 end
 
+function path = exportZip(r,key,idx,path)
+[parent,name,ext]=fileparts(char(path));
+assert(~isempty(name) && (isempty(ext) || strcmpi(ext,'.zip')),'请指定 ZIP 文件');
+if isempty(parent), parent=pwd; end
+if isempty(ext), ext='.zip'; end
+if ~exist(parent,'dir')
+    [ok,msg]=mkdir(parent); assert(ok,'%s',msg);
+end
+path=fullfile(parent,[name ext]);
+assert(~exist(path,'dir'),'目标文件名与目录重名');
+work=tempname;
+[ok,msg]=mkdir(work); assert(ok,'%s',msg);
+cleanup=onCleanup(@() rmdir(work,'s')); %#ok<NASGU>
+exportViews(r,key,idx,work);
+exportMat(r,fullfile(work,'data.mat'));
+items=dir(fullfile(work,'*.txt'));
+tmp=fullfile(work,'bundle.zip');
+zip(tmp,[{items.name} {'data.mat'}],work);
+[ok,msg]=movefile(tmp,path,'f'); assert(ok,'%s',msg);
+end
+
 function count = exportViews(r,key,idx,folder)
 items=stages(); base=makeViews(r,key,idx); count=0;
 for j=1:size(items,1)
@@ -924,7 +947,7 @@ selector = control(fig,'popupmenu',[.458 .925 .285 .052],items(:,2), ...
 mode = control(fig,'popupmenu',[.76 .925 .226 .052],{'正交切片 / 双向剖面','俯视图 / 双角度曲面'}, ...
     'Tag','mode','Callback',@redraw);
 control(fig,'pushbutton',[.737 .871 .12 .047],'当前 TXT','Callback',@(~,~) saveText(false));
-control(fig,'pushbutton',[.864 .871 .122 .047],'全部 TXT','Callback',@(~,~) saveText(true));
+control(fig,'pushbutton',[.864 .871 .122 .047],'TXT + MAT','Callback',@(~,~) saveText(true));
 status = control(fig,'text',[.309 .868 .425 .047],'准备就绪','HorizontalAlignment','left', ...
     'BackgroundColor',bg,'ForegroundColor',blue,'Tag','status');
 card = uipanel('Parent',fig,'BorderType','none','BackgroundColor','white', ...
@@ -1206,12 +1229,10 @@ runModel();
         j=get(selector,'Value'); key=items{j,1};
         try
             if allViews
-                parent=uigetdir(pwd,'选择保存位置，将新建子目录');
-                if isequal(parent,0), return; end
-                [~,suffix]=fileparts(tempname(parent));
-                path=fullfile(parent,['litho_views_' suffix]);
-                [ok,msg]=mkdir(path); assert(ok,'%s',msg);
-                exportViews(result,key,cursor,path);
+                [file,folder]=uiputfile('*.zip','全部 TXT 和完整 MAT','litho_views.zip');
+                if isequal(file,0), return; end
+                set(status,'String','正在打包 TXT 和 MAT…'); drawnow;
+                path=exportZip(result,key,cursor,fullfile(folder,file));
             else
                 v=makeViews(result,key,cursor);
                 parts={'XY','X','Y'};
