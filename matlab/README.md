@@ -181,6 +181,53 @@ LithoLab
 
 [test_LithoLab.m](test_LithoLab.m) 可直接运行数值测试，传入 `true` 会额外测试 GUI 两种模式、各环节显示、滑块与参数重算。没有 MEX 时跳过编译版对照。TXT 测试需要同时下载 examples 目录。
 
-在 GNU Octave 9.4.0、单线程 FFTW、Linux 环境下，原始采样配合 MEX 的一次完整仿真约 130 秒。与同仓库 Python 版逐点比较，胶内光强最大绝对差约 2.1 × 10⁻¹⁵，剩余胶厚最大差约 4.1 × 10⁻¹² nm，保留区域完全一致。该结果用于核对两套实现，实际 MATLAB 性能及原始 OCR 脚本的数值一致性尚未验证。
+在 GNU Octave 9.4.0、单线程 FFTW、Linux 环境下，原始采样配合 MEX 的一次完整仿真约 130 秒。与同仓库 Python 版逐点比较，胶内光强最大绝对差约 2.1 × 10⁻¹⁵，剩余胶厚最大差约 4.1 × 10⁻¹² nm，保留区域完全一致。实际 MATLAB 性能尚未验证。
 
 在同一环境中，以默认光学参数和 512 × 512 × 71 网格，将显影时间限制为 60 s 后，MEX 路径的显影阶段实测约 3.38 s，之前的全量基准约 31.6 s。限时求解确定了 440,774 个体素的到达时间。与全量基准对照，保留区域逐体素一致，胶厚最大绝对差为 0.1791 nm。上述显影用时不含光学成像和烘烤。
+
+### 原稿 I_air 与单文件版 r.air 的对照
+
+在 GNU Octave 9.4.0 中，原稿 `All.m` 的空间像计算段与 [单文件版 3f6d6df](https://github.com/XerxesKang/homework/blob/3f6d6df/matlab/LithoLab.m#L422-L542) 的结果在双精度舍入误差范围内一致。原稿只有 `Jones_Polar_ex` 调用，缺少函数体。对照时按原稿 `Ill_ex` 的三角公式独立补齐，未调用新版 Jones 函数。结论限于这一假设和以下参数，未核验原稿的胶内成像和显影。
+
+两边使用 365 nm 波长、NA 0.9、1/4 倍率、X 偏振、零离焦及零像差。原始采样为 512 × 512，晶圆侧步长 20 nm，41 × 41 环形光源的内外 σ 为 0.5 和 0.8。两边的 492 个等权光源点、三条密集线掩膜的 2,929 个开口像素及 2,009 个光瞳采样点均逐点匹配。
+
+原稿逐光源在 512 × 512 网格上计算三个电场分量，将各分量模平方乘光源权重和介质折射率后累加。新版将权重的平方根乘入复振幅，在 108 × 108 网格上做逆 FFT，累加强度后按带宽补零插值并恢复原尺度。比较时直接相减，未对结果归一化、平移或转置。
+
+| 指标 | 实测值 |
+|---|---:|
+| 原稿峰值 | 0.7150101741501241 |
+| 单文件版峰值 | 0.7150101741501240 |
+| 最大绝对误差 | 3.22 × 10⁻¹⁵ |
+| 均方根误差 | 9.56 × 10⁻¹⁷ |
+| 相对 L2 误差 | 1.48 × 10⁻¹⁵ |
+| 绝对误差超过 10⁻¹² 的像素 | 0 / 262,144 |
+
+![原稿与单文件版空间像、绝对误差和 x 等于零处的强度截线](../docs/matlab-air-comparison.png)
+
+在 MATLAB 工作区已有原稿的 `I_air` 时，可用以下代码复核。请使用 `full`，GUI 的快速预览只有 96 × 96 个像素。
+
+```matlab
+p = LithoLab('full');
+r = LithoLab('simulate', p);
+assert(isequal(size(I_air), [512 512], size(r.air)));
+assert(all(isfinite(I_air(:))) && all(isfinite(r.air(:))));
+e = r.air(:) - I_air(:);
+maxAbs = max(abs(e))
+rmse = sqrt(mean(abs(e).^2))
+relativeL2 = norm(e) / norm(I_air(:))
+overTolerance = nnz(abs(e) > 1e-12)
+assert(overTolerance == 0);
+```
+
+若只有 OCR 文本，可单独运行原稿第 8–86、95、99–133 行，并在最后补一个 `end` 结束光源循环。这些行已包含计算 `I_air` 所需的输入和累加过程。以下为此次对照使用的独立 `Jones_Polar_ex.m`，频率和波长分别采用 m⁻¹ 和 m。
+
+```matlab
+function [a,b,c,d,e,f,g,h,k] = Jones_Polar_ex(FX,FY,w,n)
+t = asin(w*hypot(FX,FY)/n);
+p = atan2(FY,FX);
+ct = cos(t); st = sin(t); cp = cos(p); sp = sin(p);
+a = sp.^2 + ct.*cp.^2; b = -sp.*cp + ct.*cp.*sp; c = st.*cp;
+d = -sp.*cp + ct.*cp.*sp; e = cp.^2 + ct.*sp.^2; f = st.*sp;
+g = -st.*cp; h = -st.*sp; k = ct;
+end
+```
