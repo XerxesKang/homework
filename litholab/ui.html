@@ -141,6 +141,10 @@ figcaption{margin-top:5px}
 </aside>
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
+<div class="title" id="txtTools" hidden>
+<select id="txtPart" aria-label="导出截面"></select>
+<a id="txt" download>导出当前 TXT</a><a id="allTxt" download>全部 TXT · ZIP</a>
+<small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
 <article id="plots" hidden>
@@ -197,9 +201,10 @@ const pages=[
  ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 / nm',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X',pitch:'周期 Y / nm',periods:'重复数 Y',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'旋转角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
+ model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
  polarization:{x:'X · 水平',y:'Y · 垂直',s:'S · 切向',p:'P · 径向',linear:'自定义角度'},
  mask_type:{denseLines:'一维密集线',isolatedLine:'一维孤立线',isolatedHole:'二维孤立孔',denseHoles:'二维密集孔',custom:'自定义矩形组合',txt:'TXT 振幅矩阵'}
@@ -226,7 +231,7 @@ function buildControls(){
    input.id='p_'+key;
    if(choices[key]){
     for(const [id,name] of Object.entries(choices[key]))input.add(new Option(name,id));
-    if(key==='mask_type')label.className='wide';
+    if(key==='mask_type'||key==='model')label.className='wide';
    }else if(matrix){
     label.className='wide';input.rows=4;
     if(file){
@@ -290,7 +295,9 @@ function buildControls(){
 function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
  const lines=m.endsWith('Line')||m==='denseLines',holes=m.includes('Hole'),repeat=m.startsWith('dense');
- const show={cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
+ const model=entry('model').value,enh=model==='ENHANCED MACK';
+ const show={r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
+  threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
   offset_x:m!=='txt',offset_y:m!=='txt',rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
   source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:entry('polarization').value==='linear'};
@@ -394,7 +401,7 @@ async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
- for(const link of ['export','mat'])$(link).setAttribute('aria-disabled','true');
+ for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled','true');
  try{
   await json('/run',postBody());
   while(true){
@@ -414,7 +421,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
-  for(const link of ['export','mat'])$(link).setAttribute('aria-disabled',String(!result));
+  for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
 function limits(a){
@@ -558,6 +565,13 @@ async function render(){
    const col=Math.min(n-1,Math.floor(n*e.offsetX/$('plan').clientWidth)),row=Math.min(n-1,Math.floor(n*e.offsetY/$('plan').clientHeight));
    const value=plane[row*n+col];$('readout').textContent=Number.isFinite(value)?'值 '+fmt(value):'未到达';
   };
+  const choices=volume?['XY','XZ','YZ']:['XY','X','Y'];
+  const part=$('txtPart'),old=part.value;
+  part.replaceChildren(...choices.map(v=>new Option(v.length===1?v+' 剖面':v+' 平面',v)));
+  if(choices.includes(old))part.value=old;
+  const url='/views.txt?key='+key+'&z='+z+'&x='+x+'&y='+y+'&part=';
+  part.onchange=()=>{$('txt').href=url+part.value};part.onchange();
+  $('allTxt').href=url+'all';$('txtTools').hidden=false;
   slice={plane,parts,a,x,y,z,lo,hi,volume};drawCharts();
  }catch(e){alertError(e)}
 }

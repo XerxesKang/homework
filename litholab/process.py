@@ -9,13 +9,19 @@ if __package__:
 
 
 def development_rate(peb, p):
-    a = (p.notch + 1) / (p.notch - 1) * (1 - p.threshold) ** p.notch
-    reacted = 1 - np.clip(peb, 0, 1)
-    gate = reacted**p.notch
-    return (
-        p.r_max * reacted**p.exponent * (a + 1) * gate / (a + gate)
-        + p.r_min * p.S**reacted
-    )
+    m = np.clip(peb, 0, 1)
+    x = 1 - m
+    if p.model == "ENHANCED MACK":
+        return (
+            p.r_base * (1 + p.k_enh * x**p.exponent) / (1 + p.k_inh * m**p.inhibition)
+        )
+    n = p.exponent if p.model == "MACK" else p.notch
+    a = (n + 1) / (n - 1) * (1 - p.threshold) ** n
+    g = x**n
+    if p.model == "MACK":
+        return p.r_max * (a + 1) * g / (a + g) + p.r_min
+    baseline = p.r_min * p.S**x if p.model == "ENHANCED NORCH" else p.r_min
+    return p.r_max * x**p.exponent * (a + 1) * g / (a + g) + baseline
 
 
 def fmm3d_develop(rate, spacing, limit=None):
@@ -93,6 +99,11 @@ def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
 
 
 PROCESS_FIELDS = {
+    "model",
+    "r_base",
+    "k_enh",
+    "k_inh",
+    "inhibition",
     "dose",
     "C",
     "diffusion",

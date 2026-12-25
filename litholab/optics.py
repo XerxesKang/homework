@@ -6,8 +6,8 @@ from math import factorial
 
 import numpy as np
 from scipy.fft import fft, fft2, ifft2, next_fast_len
-from scipy.signal import resample
 from scipy.ndimage import map_coordinates
+from scipy.signal import resample
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,11 @@ class Settings:
     C: float = 0.008
     dose: float = 220
     diffusion: float = 36.2
+    model: str = "ENHANCED NORCH"
+    r_base: float = 1.0
+    k_enh: float = 114.6
+    k_inh: float = 1 / 0.036 - 1
+    inhibition: float = 2.0
     r_max: float = 115.6
     r_min: float = 0.036
     threshold: float = 0.65
@@ -79,6 +84,7 @@ class Settings:
                 "films",
                 "source_data",
                 "source_type",
+                "model",
                 "mask_data",
                 "wave_data",
                 "mask_type",
@@ -118,6 +124,12 @@ class Settings:
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
+        if self.model not in ("MACK", "ENHANCED MACK", "NORCH", "ENHANCED NORCH"):
+            raise ValueError("未知显影速率模型")
+        if self.model == "MACK" and self.exponent <= 1:
+            raise ValueError("MACK 反应指数须大于 1")
+        if min(self.r_base, self.inhibition) <= 0 or min(self.k_enh, self.k_inh) < 0:
+            raise ValueError("检查 ENHANCED MACK 的基准速率与增强、抑制参数")
         if self.wave_data:
             a = np.asarray(self.wave_data)
             if a.shape != (len(a), len(a)) or not np.isfinite(a).all():

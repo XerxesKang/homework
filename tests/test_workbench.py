@@ -2,6 +2,7 @@
 
 import json
 import unittest
+import zipfile
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -10,7 +11,7 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.io import loadmat
 
-from litholab.__main__ import matlab_archive, parse_settings, preview, view
+from litholab.__main__ import export_text, matlab_archive, parse_settings, preview, view
 from litholab.optics import (
     FULL,
     Settings,
@@ -21,7 +22,7 @@ from litholab.optics import (
     read_matrix,
     source_fields,
 )
-from litholab.process import simulate
+from litholab.process import development_rate, simulate
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "matlab/examples"
 
@@ -51,7 +52,6 @@ class Inputs(unittest.TestCase):
         for bad in ("1 2", "NaN", "1 2\n3"):
             with self.assertRaises(ValueError):
                 parse_settings({"wave_data": bad})
-
 
     def test_matrix_validation(self):
         self.assertEqual(read_matrix("\ufeff1, 0\n 0\t1 # example"), ((1, 0), (0, 1)))
@@ -133,6 +133,43 @@ class Inputs(unittest.TestCase):
 
 
 class Development(unittest.TestCase):
+    def test_txt_views(self):
+        p = example()
+        data = simulate(p)
+        buf = BytesIO()
+        export_text(buf, p, data, "bulk", 4, 2, 3, "all")
+        with zipfile.ZipFile(buf) as files:
+            self.assertEqual(len(files.namelist()), 72)
+            for name, plane in (
+                ("XY", data["bulk"][4]),
+                ("XZ", data["bulk"][:, 3]),
+                ("YZ", data["bulk"][:, :, 2]),
+            ):
+                single = BytesIO()
+                filename = export_text(single, p, data, "bulk", 4, 2, 3, name)
+                self.assertEqual(files.read(filename), single.getvalue())
+                assert_array_equal(np.loadtxt(files.open(filename)), plane)
+            assert_array_equal(np.loadtxt(files.open("mask_X.txt")), data["mask"][3])
+
+    def test_models(self):
+        p = example()
+        baseline = simulate(p)
+        for model, top in (
+            ("MACK", p.r_max + p.r_min),
+            ("NORCH", p.r_max + p.r_min),
+            ("ENHANCED MACK", p.r_base * (1 + p.k_enh)),
+            ("ENHANCED NORCH", p.r_max + p.r_min * p.S),
+        ):
+            q = replace(p, model=model)
+            curve = development_rate(np.linspace(1, 0, 101), q)
+            assert_allclose(curve[[0, -1]], [p.r_min, top])
+            self.assertTrue(np.all(np.diff(curve) >= 0))
+            r = simulate(q, previous=(p, baseline))
+            self.assertIs(r["peb"], baseline["peb"])
+            assert_allclose(r["rate"], development_rate(r["peb"], q))
+            if model != p.model:
+                self.assertIsNot(r["arrival"], baseline["arrival"])
+
     def test_cutoff_and_cache(self):
         p = Settings()
         full = simulate(p)

@@ -19,6 +19,10 @@ switch lower(action)
         out = defaults(strcmpi(action,'full'));
     case 'simulate'
         out = simulate(varargin{:});
+    case 'exporttxt'
+        out = exportViews(varargin{:});
+    case 'rate'
+        out = rateModel(varargin{:});
     case 'views'
         out = makeViews(varargin{:});
     case 'zernike'
@@ -51,6 +55,8 @@ p.pitch = 1600; p.length = 8000; p.periods = 3;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
 p.m = 2; p.C = 0.008; p.dose = 220; p.diffusion = 36.2;
+p.model = 'ENHANCED NORCH';
+p.r_base = 1; p.k_enh = 114.6; p.k_inh = 1/0.036-1; p.inhibition = 2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
 p.fullDevelopment = true;
@@ -66,10 +72,12 @@ p.useMex = true;  % optional compiled FMM, automatic MATLAB fallback
 end
 
 function validate(p)
+assert(p.r_base>0 && p.k_enh>=0 && p.k_inh>=0 && p.inhibition>0 && ...
+    (~strcmp(p.model,'MACK') || p.exponent>1),'检查显影参数，MACK 指数须大于 1');
 names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
-    if any(strcmp(key,{'films','zernike','waveData','sourceType','sourceData','polarization', ...
+    if any(strcmp(key,{'model','films','zernike','waveData','sourceType','sourceData','polarization', ...
             'maskType','rectangles','maskData'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
@@ -109,7 +117,7 @@ optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
     'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
 exposure = [optical {'dose','C'}];
 bake = [exposure {'diffusion'}];
-kinetics = [bake {'r_max','r_min','threshold','exponent','notch','S','useMex'}];
+kinetics = [bake {'model','r_base','k_enh','k_inh','inhibition','r_max','r_min','threshold','exponent','notch','S','useMex'}];
 old = [];
 if ~isempty(previous), old = previous.params; end
 reuse = @(keys) ~isempty(old) && all(cellfun(@(k) isequal(old.(k),p.(k)),keys));
@@ -129,11 +137,7 @@ if ~reuse(bake)
 end
 beforeDevelop = toc(start);
 if ~reuse(kinetics)
-    x = 1 - min(max(r.peb,0),1);
-    a = (p.notch+1)/(p.notch-1)*(1-p.threshold)^p.notch;
-    g = x.^p.notch;
-    r.rate = p.r_max*x.^p.exponent.*(a+1).*g./(a+g) + p.r_min*p.S.^x;
-    clear x g
+    r.rate = rateModel(r.peb,p);
     assert(all(isfinite(r.rate(:))) && min(r.rate(:))>0,'显影速率必须为正且有限');
 end
 limit = Inf;
@@ -697,6 +701,59 @@ elseif v.range(1)==v.range(2)
 end
 end
 
+function rate = rateModel(peb,p)
+m=min(max(peb,0),1); x=1-m;
+if strcmp(p.model,'ENHANCED MACK')
+    rate=p.r_base*(1+p.k_enh*x.^p.exponent)./(1+p.k_inh*m.^p.inhibition);
+    return
+end
+n=p.notch;
+if strcmp(p.model,'MACK'), n=p.exponent; end
+a=(n+1)/(n-1)*(1-p.threshold)^n;
+g=x.^n;
+switch p.model
+    case 'MACK'
+        rate=p.r_max*(a+1).*g./(a+g)+p.r_min;
+    case 'NORCH'
+        rate=p.r_max*x.^p.exponent.*(a+1).*g./(a+g)+p.r_min;
+    case 'ENHANCED NORCH'
+        rate=p.r_max*x.^p.exponent.*(a+1).*g./(a+g)+p.r_min*p.S.^x;
+    otherwise
+        error('未知显影速率模型');
+end
+end
+
+function count = exportViews(r,key,idx,folder)
+items=stages(); base=makeViews(r,key,idx); count=0;
+for j=1:size(items,1)
+    k=items{j,1}; v=makeViews(r,k);
+    pos=v.idx; pos(3)=idx(3);
+    if strcmp(base.unit,v.unit), pos=idx; end
+    v=makeViews(r,k,pos);
+    parts={'XY','X','Y'};
+    if v.volume, parts={'XY','XZ','YZ'}; end
+    for part=1:3
+        writePlane(fullfile(folder,[k '_' parts{part} '.txt']),v,k,items{j,3},part,parts{part});
+        count=count+1;
+    end
+end
+end
+
+function writePlane(file,v,key,unit,part,name)
+fid=fopen(file,'wt'); assert(fid>=0,'无法创建 TXT');
+closer=onCleanup(@() fclose(fid)); %#ok<NASGU>
+planes={v.xy,v.xz,v.yz}; a=planes{part};
+step=0; if numel(v.coord)>1, step=v.coord(2)-v.coord(1); end
+fprintf(fid,'# %s %s value_unit=%s xy_unit=%s xy_start=%.17g xy_step=%.17g x=%.17g y=%.17g', ...
+    key,name,unit,v.unit,v.coord(1),step,v.coord(v.idx(1)),v.coord(v.idx(2)));
+if v.volume
+    fprintf(fid,' z_nm=%.17g z_start_nm=%.17g dz_nm=%.17g',v.z(v.idx(3)),v.z(1),v.z(2)-v.z(1));
+end
+fprintf(fid,'\n');
+fprintf(fid,[repmat('%.17g ',1,size(a,2)-1) '%.17g\n'],a.');
+assert(isempty(ferror(fid)),'写入 TXT 失败');
+end
+
 function fig = workbench()
 bg = [0.946 0.96 0.986]; ink = [0.082 0.145 0.26]; blue = [0.12 0.31 0.74];
 muted = [.32 .39 .52]; pale = [.89 .93 1];
@@ -818,6 +875,12 @@ fieldBox(page,'threshold','缺口阈值',0,.636);
 fieldBox(page,'exponent','反应指数',1,.636);
 fieldBox(page,'notch','缺口指数',0,.499);
 fieldBox(page,'S','选择比  S',1,.499);
+models={'ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'};
+modelBox=control(page,'popupmenu',[0 .367 1 .09],models,'Tag','model','Callback',@changeModel);
+fieldBox(page,'r_base','R base / nm·s⁻¹',0,.773);
+fieldBox(page,'inhibition','抑制指数',1,.773);
+fieldBox(page,'k_enh','增强系数',0,.636);
+fieldBox(page,'k_inh','抑制系数',0,.499);
 fieldBox(page,'seconds','显影时间  / s',0,.037);
 useMex = control(page,'checkbox',[.52 .037 .48 .079],'优先使用 MEX','Value',1,'Callback',@dirty);
 fullDev=control(panel,'checkbox',[.047 .102 .91 .05],'计算全胶到达时间场','Value',1, ...
@@ -833,7 +896,9 @@ selector = control(fig,'popupmenu',[.458 .925 .285 .052],items(:,2), ...
     'Value',find(strcmp(items(:,1),'bulk')),'Tag','stage','Callback',@switchStage);
 mode = control(fig,'popupmenu',[.76 .925 .226 .052],{'正交切片 / 双向剖面','俯视图 / 双角度曲面'}, ...
     'Tag','mode','Callback',@redraw);
-status = control(fig,'text',[.309 .868 .677 .047],'准备就绪','HorizontalAlignment','left', ...
+control(fig,'pushbutton',[.737 .871 .12 .047],'当前 TXT','Callback',@(~,~) saveText(false));
+control(fig,'pushbutton',[.864 .871 .122 .047],'全部 TXT','Callback',@(~,~) saveText(true));
+status = control(fig,'text',[.309 .868 .425 .047],'准备就绪','HorizontalAlignment','left', ...
     'BackgroundColor',bg,'ForegroundColor',blue,'Tag','status');
 card = uipanel('Parent',fig,'BorderType','none','BackgroundColor','white', ...
     'Position',[.303 .173 .685 .694],'Units','normalized');
@@ -880,6 +945,7 @@ runModel();
         for ii=1:numel(keys)
             config.(keys{ii})=str2double(get(edits.(keys{ii}),'String'));
         end
+        config.model=models{get(modelBox,'Value')};
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
@@ -925,7 +991,17 @@ runModel();
         toggleFields({'N','m','dx','dz'},num==1);
         show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
         toggleFields({'dose','C','diffusion'},num==2);
-        toggleFields({'r_max','r_min','threshold','exponent','notch','S'},num==3);
+        show(modelBox,num==3);
+        model=get(modelBox,'Value');
+        toggleFields({'exponent'},num==3);
+        toggleFields({'r_max','r_min','threshold'},num==3 && model~=4);
+        toggleFields({'notch'},num==3 && model<=2);
+        toggleFields({'S'},num==3 && model==1);
+        toggleFields({'r_base','inhibition','k_enh','k_inh'},num==3 && model==4);
+    end
+
+    function changeModel(varargin)
+        waferPage(); dirty();
     end
 
     function refreshForm()
@@ -1096,6 +1172,34 @@ runModel();
         set(films,'ColumnEditable',true(1,3));
         busy = false;
         if isempty(result), set(saveButton,'Enable','off'); end
+    end
+
+    function saveText(allViews)
+        if isempty(result) || busy, return; end
+        j=get(selector,'Value'); key=items{j,1};
+        try
+            if allViews
+                parent=uigetdir(pwd,'选择保存位置，将新建子目录');
+                if isequal(parent,0), return; end
+                [~,suffix]=fileparts(tempname(parent));
+                path=fullfile(parent,['litho_views_' suffix]);
+                [ok,msg]=mkdir(path); assert(ok,'%s',msg);
+                exportViews(result,key,cursor,path);
+            else
+                v=makeViews(result,key,cursor);
+                parts={'XY','X','Y'};
+                if v.volume, parts={'XY','XZ','YZ'}; end
+                part=listdlg('ListString',parts,'SelectionMode','single','PromptString','选择导出平面或剖面');
+                if isempty(part), return; end
+                [file,folder]=uiputfile('*.txt','导出当前 TXT',[key '_' parts{part} '.txt']);
+                if isequal(file,0), return; end
+                path=fullfile(folder,file);
+                writePlane(path,v,key,items{j,3},part,parts{part});
+            end
+            set(status,'String',['已导出 ' path]);
+        catch err
+            set(status,'String',['导出失败 ' err.message]);
+        end
     end
 
     function saveResult(varargin)

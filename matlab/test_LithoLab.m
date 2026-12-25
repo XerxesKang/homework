@@ -27,6 +27,18 @@ disp('PASS   Jones, Snell, Fresnel, absorption and energy balance');
 p.useMex = false;
 r = LithoLab('simulate',p);
 assert(nnz(r.source)==28 && isequal(size(r.bulk),[96 96 36]));
+folder=tempname; mkdir(folder);
+assert(LithoLab('exporttxt',r,'bulk',[3 4 5],folder)==72);
+v=LithoLab('views',r,'bulk',[3 4 5]);
+near(LithoLab('readtxt',fullfile(folder,'bulk_XZ.txt')),v.xz,1e-13);
+near(LithoLab('readtxt',fullfile(folder,'bulk_YZ.txt')),v.yz,1e-13);
+delete(fullfile(folder,'*.txt')); rmdir(folder);
+for model={'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'}
+    q=p; q.model=model{1};
+    curve=LithoLab('rate',[1 .5 0],q);
+    near(curve(1),p.r_min,1e-12);
+    assert(all(diff(curve)>0));
+end
 % Baseline from Python litholab.process.simulate(Settings()).
 near(max(r.air(:)),0.7661529931681831,1e-12);
 near(max(r.bulk(:)),0.5943338350007195,1e-12);
@@ -124,6 +136,7 @@ assert(isequal(getappdata(fig,'cursor'),[3 4 5]));
 for tab=1:4
     choose(control(sprintf('tab%d',tab)),1);
 end
+choose(control('waferMode'),3); choose(control('model'),4);
 choose(control('sourceType'),1);
 choose(control('polarization'),3);
 choose(control('maskType'),4);
@@ -131,6 +144,7 @@ choose(control('fullDevelopment'),0);
 set(control('seconds'),'String','0');
 feval(get(control('run'),'Callback'),[],[]);
 r = getappdata(fig,'result');
+assert(strcmp(r.params.model,'ENHANCED MACK'));
 assert(r.params.seconds==0 && all(r.height(:)==700) && ~r.params.fullDevelopment);
 assert(strcmp(r.params.maskType,'denseHoles') && strcmp(r.params.polarization,'s'));
 choose(control('stage'),find(strcmp(items(:,1),'arrival')));

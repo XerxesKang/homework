@@ -51,6 +51,25 @@ uv run litho.py --full --until 60 --output limited.mat
 - 全量模式可复用到达时间场。取消「计算全胶到达时间场」会按指定秒数限制快速行进法的传播范围。未到达位置显示为灰色，导出为正无穷。更改截止时间会重算显影。前沿插值使用已到达邻点估计，测量精确胶厚时建议使用全量模式。
 - 导出 NPZ 保留原始复数和双精度数组，体数据按 (z, y, x) 排列。导出 MAT 可在 MATLAB 中用 `load('litho.mat')` 打开，体数据在 `data` 中按 (y, x, z) 排列。参数保存在 `data.settings_json` 中，使用 `jsondecode` 读取。原始网格文件约 0.8 GB，建议预留数 GB 空闲内存及磁盘空间。
 
+### 导出 TXT
+
+在结果窗口选择显示量和截线，点击「导出当前 TXT」。二维显示量可选 XY 矩阵、X 或 Y 剖面，三维显示量可选 XY、XZ、YZ。双角度曲面共用原始 XY 网格。点击「全部 TXT · ZIP」一次下载 24 个显示量共 72 份 TXT。MATLAB 版写入新目录。光源、光瞳和实空间各使用自己的网格，同类沿用当前截线，其余取中心，所有体数据使用同一深度。
+
+每份文件第一行以 `#` 开头，记录数值单位、坐标起点、步长与截面位置。文件名中第一个轴对应列，第二个轴对应行，单条剖面写成一行。用 `numpy.loadtxt` 可直接读取。导出的是最近成功计算的显示量，复数按图中振幅、相位或实部保存。限时未到达点在 Python 为 Inf，MATLAB 视图为 NaN。完整复数及全部深度请用 MAT 或 NPZ。
+
+### 显影速率模型
+
+在 Wafer 侧选择模型，脚本使用 `Settings(model="MACK")`。记 m 为限制在 [0,1] 的烘烤后剩余浓度，x = 1 − m，n 为反应指数，h 为缺口指数，c 为阈值。定义 A(q) = (q+1)/(q−1) · (1−c)^q，G(q) = (1+A(q)) x^q / (A(q)+x^q)。
+
+| 模型 | 速率（nm/s） |
+|---|---|
+| MACK | Rmax G(n) + Rmin，要求 n > 1 |
+| ENHANCED MACK | Rbase (1 + k_enh x^n) / (1 + k_inh m^inhibition) |
+| NORCH | Rmax x^n G(h) + Rmin |
+| ENHANCED NORCH | Rmax x^n G(h) + Rmin S^x，原公式，默认 |
+
+沿用指定的 NORCH 拼写表示缺口模型，普通版采用常量基线。Rmax 是公式里的幅值，充分曝光后的总速率还包括基线。ENHANCED MACK 的示例参数 Rbase=1、k_enh=114.6、k_inh=1/0.036−1、抑制指数=2，使两个端点分别为 0.036 和 115.6 nm/s。新模型参数未针对实际材料拟合，定量使用前应以显影速率曲线标定。
+
 ### 导入矩阵
 
 在「物镜」导入[像差 TXT 方阵](matlab/examples/wave.txt)，数值单位为 waves。边长由文件自动识别，列沿 X 向右，行沿 Y 向下，两轴端点对应归一化瞳坐标 −1 和 1。程序在单位圆内双线性插值，1 × 1 表示常量。总波前为方阵插值与 Fringe Z1–Z37 之和。仅使用文件时请清零 Z 系数，移除方阵会保留 Z 系数。 Python 脚本中可用 `Settings(wave_data=read_matrix(text))`。

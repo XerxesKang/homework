@@ -15,8 +15,8 @@ from math import factorial
 
 import numpy as np
 from scipy.fft import fft, fft2, ifft2, next_fast_len
-from scipy.signal import resample
 from scipy.ndimage import map_coordinates
+from scipy.signal import resample
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,11 @@ class Settings:
     C: float = 0.008
     dose: float = 220
     diffusion: float = 36.2
+    model: str = "ENHANCED NORCH"
+    r_base: float = 1.0
+    k_enh: float = 114.6
+    k_inh: float = 1 / 0.036 - 1
+    inhibition: float = 2.0
     r_max: float = 115.6
     r_min: float = 0.036
     threshold: float = 0.65
@@ -88,6 +93,7 @@ class Settings:
                 "films",
                 "source_data",
                 "source_type",
+                "model",
                 "mask_data",
                 "wave_data",
                 "mask_type",
@@ -127,6 +133,12 @@ class Settings:
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
+        if self.model not in ("MACK", "ENHANCED MACK", "NORCH", "ENHANCED NORCH"):
+            raise ValueError("未知显影速率模型")
+        if self.model == "MACK" and self.exponent <= 1:
+            raise ValueError("MACK 反应指数须大于 1")
+        if min(self.r_base, self.inhibition) <= 0 or min(self.k_enh, self.k_inh) < 0:
+            raise ValueError("检查 ENHANCED MACK 的基准速率与增强、抑制参数")
         if self.wave_data:
             a = np.asarray(self.wave_data)
             if a.shape != (len(a), len(a)) or not np.isfinite(a).all():
@@ -602,13 +614,19 @@ from scipy.ndimage import gaussian_filter
 
 
 def development_rate(peb, p):
-    a = (p.notch + 1) / (p.notch - 1) * (1 - p.threshold) ** p.notch
-    reacted = 1 - np.clip(peb, 0, 1)
-    gate = reacted**p.notch
-    return (
-        p.r_max * reacted**p.exponent * (a + 1) * gate / (a + gate)
-        + p.r_min * p.S**reacted
-    )
+    m = np.clip(peb, 0, 1)
+    x = 1 - m
+    if p.model == "ENHANCED MACK":
+        return (
+            p.r_base * (1 + p.k_enh * x**p.exponent) / (1 + p.k_inh * m**p.inhibition)
+        )
+    n = p.exponent if p.model == "MACK" else p.notch
+    a = (n + 1) / (n - 1) * (1 - p.threshold) ** n
+    g = x**n
+    if p.model == "MACK":
+        return p.r_max * (a + 1) * g / (a + g) + p.r_min
+    baseline = p.r_min * p.S**x if p.model == "ENHANCED NORCH" else p.r_min
+    return p.r_max * x**p.exponent * (a + 1) * g / (a + g) + baseline
 
 
 def fmm3d_develop(rate, spacing, limit=None):
@@ -686,6 +704,11 @@ def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
 
 
 PROCESS_FIELDS = {
+    "model",
+    "r_base",
+    "k_enh",
+    "k_inh",
+    "inhibition",
     "dose",
     "C",
     "diffusion",
@@ -755,6 +778,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+import zipfile
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -906,6 +930,10 @@ figcaption{margin-top:5px}
 </aside>
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
+<div class="title" id="txtTools" hidden>
+<select id="txtPart" aria-label="导出截面"></select>
+<a id="txt" download>导出当前 TXT</a><a id="allTxt" download>全部 TXT · ZIP</a>
+<small class="muted">全部 24 项 · 同类网格沿用当前截线，其余取中心</small></div>
 <div id="err" role="alert" hidden></div>
 <nav id="tabs" aria-label="计算环节"></nav>
 <article id="plots" hidden>
@@ -962,9 +990,10 @@ const pages=[
  ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 / nm',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X',pitch:'周期 Y / nm',periods:'重复数 Y',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'旋转角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
+ model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
  polarization:{x:'X · 水平',y:'Y · 垂直',s:'S · 切向',p:'P · 径向',linear:'自定义角度'},
  mask_type:{denseLines:'一维密集线',isolatedLine:'一维孤立线',isolatedHole:'二维孤立孔',denseHoles:'二维密集孔',custom:'自定义矩形组合',txt:'TXT 振幅矩阵'}
@@ -991,7 +1020,7 @@ function buildControls(){
    input.id='p_'+key;
    if(choices[key]){
     for(const [id,name] of Object.entries(choices[key]))input.add(new Option(name,id));
-    if(key==='mask_type')label.className='wide';
+    if(key==='mask_type'||key==='model')label.className='wide';
    }else if(matrix){
     label.className='wide';input.rows=4;
     if(file){
@@ -1055,7 +1084,9 @@ function buildControls(){
 function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
  const lines=m.endsWith('Line')||m==='denseLines',holes=m.includes('Hole'),repeat=m.startsWith('dense');
- const show={cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
+ const model=entry('model').value,enh=model==='ENHANCED MACK';
+ const show={r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
+  threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
   offset_x:m!=='txt',offset_y:m!=='txt',rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
   source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:entry('polarization').value==='linear'};
@@ -1159,7 +1190,7 @@ async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
- for(const link of ['export','mat'])$(link).setAttribute('aria-disabled','true');
+ for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled','true');
  try{
   await json('/run',postBody());
   while(true){
@@ -1179,7 +1210,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
-  for(const link of ['export','mat'])$(link).setAttribute('aria-disabled',String(!result));
+  for(const link of ['export','mat','txt','allTxt'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
 function limits(a){
@@ -1323,6 +1354,13 @@ async function render(){
    const col=Math.min(n-1,Math.floor(n*e.offsetX/$('plan').clientWidth)),row=Math.min(n-1,Math.floor(n*e.offsetY/$('plan').clientHeight));
    const value=plane[row*n+col];$('readout').textContent=Number.isFinite(value)?'值 '+fmt(value):'未到达';
   };
+  const choices=volume?['XY','XZ','YZ']:['XY','X','Y'];
+  const part=$('txtPart'),old=part.value;
+  part.replaceChildren(...choices.map(v=>new Option(v.length===1?v+' 剖面':v+' 平面',v)));
+  if(choices.includes(old))part.value=old;
+  const url='/views.txt?key='+key+'&z='+z+'&x='+x+'&y='+y+'&part=';
+  part.onchange=()=>{$('txt').href=url+part.value};part.onchange();
+  $('allTxt').href=url+'all';$('txtTools').hidden=false;
   slice={plane,parts,a,x,y,z,lo,hi,volume};drawCharts();
  }catch(e){alertError(e)}
 }
@@ -1449,7 +1487,7 @@ class Experiment:
             self.status = {"state": "error", "message": str(exc)}
 
 
-def view(p, data, key, depth, column, row):
+def planes_for(p, data, key, depth, column, row):
     """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
     if key == "jones":
         raise ValueError("请选择光源 X、Y 或 Z 分量")
@@ -1468,7 +1506,101 @@ def view(p, data, key, depth, column, row):
         planes = (values, values[row, :], values[:, column])
     else:
         raise ValueError("无效视图")
+    return planes
+
+
+def view(p, data, key, depth, column, row):
+    planes = planes_for(p, data, key, depth, column, row)
     return np.concatenate([v.ravel() for v in planes]).astype("<f4")
+
+
+SOURCE_KEYS = ("source", "jx", "jy", "jz")
+PUPIL_KEYS = (
+    "pupil",
+    "pupil_angle",
+    "wavefront",
+    "jones_zx",
+    "ts",
+    "tp",
+    "rs",
+    "rp",
+    "theta",
+    "alpha",
+    "phase",
+)
+VIEW_KEYS = (
+    SOURCE_KEYS
+    + PUPIL_KEYS
+    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+)
+UNITS = {
+    "pupil_angle": "rad",
+    "wavefront": "waves",
+    "theta": "deg",
+    "alpha": "1/nm",
+    "air": "relative",
+    "bulk": "relative",
+    "rate": "nm/s",
+    "arrival": "s",
+    "height": "nm",
+}
+
+
+def text_views(p, data, key, depth, column, row):
+    if key not in VIEW_KEYS or not 0 <= depth < len(data["z"]):
+        raise ValueError("无效视图或深度")
+    coord, unit = data["x"], "nm"
+    if key in SOURCE_KEYS:
+        n = len(data["source"])
+        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
+    elif key in PUPIL_KEYS:
+        radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
+        coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
+    elif key == "mask":
+        coord = coord / p.mag
+    if column is None:
+        column = row = int(np.argmin(abs(coord)))
+    if not (0 <= column < len(coord) and 0 <= row < len(coord)):
+        raise ValueError("截面超出网格")
+    planes = planes_for(p, data, key, depth, column, row)
+    names = ("XY", "XZ", "YZ") if planes[1].ndim == 2 else ("XY", "X", "Y")
+    step = coord[1] - coord[0] if len(coord) > 1 else 0
+    z = data["z"]
+    for name, values in zip(names, planes):
+        header = (
+            f"{key} {name} value_unit={UNITS.get(key, '1')} "
+            f"xy_unit={unit} xy_start={coord[0]:.17g} xy_step={step:.17g} "
+            f"x={coord[column]:.17g} y={coord[row]:.17g}"
+        )
+        if names[1] == "XZ":
+            header += (
+                f" z_nm={z[depth]:.17g} z_start_nm={z[0]:.17g} dz_nm={z[1] - z[0]:.17g}"
+            )
+        yield name, header, np.atleast_2d(values)
+
+
+def export_text(file, p, data, key, depth, column, row, part):
+    if key not in VIEW_KEYS:
+        raise ValueError("无效显示量")
+    if part == "all":
+        with zipfile.ZipFile(
+            file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as archive_file:
+            for metric in VIEW_KEYS:
+                same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
+                    metric in PUPIL_KEYS
+                ) == (key in PUPIL_KEYS)
+                for name, header, values in text_views(
+                    p, data, metric, depth, column if same else None, row
+                ):
+                    with archive_file.open(f"{metric}_{name}.txt", "w") as out:
+                        np.savetxt(out, values, fmt="%.17g", header=header)
+        return "litho_views.zip"
+    for name, header, values in text_views(p, data, key, depth, column, row):
+        if name == part:
+            np.savetxt(file, values, fmt="%.17g", header=header)
+            return f"{key}_{name}.txt"
+    raise ValueError("无效截面")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1539,14 +1671,28 @@ class Handler(BaseHTTPRequestHandler):
                     int(query["y"][0]),
                 )
                 return self.send_bytes(buf.tobytes(), "application/octet-stream")
-            if url.path in ("/data.npz", "/data.mat"):
+            if url.path in ("/data.npz", "/data.mat", "/views.txt"):
                 fmt = url.path.split(".")[-1]
                 with tempfile.TemporaryFile() as f:
-                    (archive if fmt == "npz" else matlab_archive)(f, p, data)
+                    if fmt == "txt":
+                        q = parse_qs(url.query)
+                        filename = export_text(
+                            f,
+                            p,
+                            data,
+                            q["key"][0],
+                            int(q["z"][0]),
+                            int(q["x"][0]),
+                            int(q["y"][0]),
+                            q["part"][0],
+                        )
+                    else:
+                        (archive if fmt == "npz" else matlab_archive)(f, p, data)
+                        filename = f"litho.{fmt}"
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header(
-                        "Content-Disposition", f'attachment; filename="litho.{fmt}"'
+                        "Content-Disposition", f'attachment; filename="{filename}"'
                     )
                     self.send_header("Content-Length", str(f.tell()))
                     self.end_headers()

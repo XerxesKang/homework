@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+import zipfile
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -139,7 +140,7 @@ class Experiment:
             self.status = {"state": "error", "message": str(exc)}
 
 
-def view(p, data, key, depth, column, row):
+def planes_for(p, data, key, depth, column, row):
     """XY followed by XZ and YZ, or the X and Y profiles of a 2D stage."""
     if key == "jones":
         raise ValueError("请选择光源 X、Y 或 Z 分量")
@@ -158,7 +159,101 @@ def view(p, data, key, depth, column, row):
         planes = (values, values[row, :], values[:, column])
     else:
         raise ValueError("无效视图")
+    return planes
+
+
+def view(p, data, key, depth, column, row):
+    planes = planes_for(p, data, key, depth, column, row)
     return np.concatenate([v.ravel() for v in planes]).astype("<f4")
+
+
+SOURCE_KEYS = ("source", "jx", "jy", "jz")
+PUPIL_KEYS = (
+    "pupil",
+    "pupil_angle",
+    "wavefront",
+    "jones_zx",
+    "ts",
+    "tp",
+    "rs",
+    "rp",
+    "theta",
+    "alpha",
+    "phase",
+)
+VIEW_KEYS = (
+    SOURCE_KEYS
+    + PUPIL_KEYS
+    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+)
+UNITS = {
+    "pupil_angle": "rad",
+    "wavefront": "waves",
+    "theta": "deg",
+    "alpha": "1/nm",
+    "air": "relative",
+    "bulk": "relative",
+    "rate": "nm/s",
+    "arrival": "s",
+    "height": "nm",
+}
+
+
+def text_views(p, data, key, depth, column, row):
+    if key not in VIEW_KEYS or not 0 <= depth < len(data["z"]):
+        raise ValueError("无效视图或深度")
+    coord, unit = data["x"], "nm"
+    if key in SOURCE_KEYS:
+        n = len(data["source"])
+        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
+    elif key in PUPIL_KEYS:
+        radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
+        coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
+    elif key == "mask":
+        coord = coord / p.mag
+    if column is None:
+        column = row = int(np.argmin(abs(coord)))
+    if not (0 <= column < len(coord) and 0 <= row < len(coord)):
+        raise ValueError("截面超出网格")
+    planes = planes_for(p, data, key, depth, column, row)
+    names = ("XY", "XZ", "YZ") if planes[1].ndim == 2 else ("XY", "X", "Y")
+    step = coord[1] - coord[0] if len(coord) > 1 else 0
+    z = data["z"]
+    for name, values in zip(names, planes):
+        header = (
+            f"{key} {name} value_unit={UNITS.get(key, '1')} "
+            f"xy_unit={unit} xy_start={coord[0]:.17g} xy_step={step:.17g} "
+            f"x={coord[column]:.17g} y={coord[row]:.17g}"
+        )
+        if names[1] == "XZ":
+            header += (
+                f" z_nm={z[depth]:.17g} z_start_nm={z[0]:.17g} dz_nm={z[1] - z[0]:.17g}"
+            )
+        yield name, header, np.atleast_2d(values)
+
+
+def export_text(file, p, data, key, depth, column, row, part):
+    if key not in VIEW_KEYS:
+        raise ValueError("无效显示量")
+    if part == "all":
+        with zipfile.ZipFile(
+            file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as archive_file:
+            for metric in VIEW_KEYS:
+                same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
+                    metric in PUPIL_KEYS
+                ) == (key in PUPIL_KEYS)
+                for name, header, values in text_views(
+                    p, data, metric, depth, column if same else None, row
+                ):
+                    with archive_file.open(f"{metric}_{name}.txt", "w") as out:
+                        np.savetxt(out, values, fmt="%.17g", header=header)
+        return "litho_views.zip"
+    for name, header, values in text_views(p, data, key, depth, column, row):
+        if name == part:
+            np.savetxt(file, values, fmt="%.17g", header=header)
+            return f"{key}_{name}.txt"
+    raise ValueError("无效截面")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -229,14 +324,28 @@ class Handler(BaseHTTPRequestHandler):
                     int(query["y"][0]),
                 )
                 return self.send_bytes(buf.tobytes(), "application/octet-stream")
-            if url.path in ("/data.npz", "/data.mat"):
+            if url.path in ("/data.npz", "/data.mat", "/views.txt"):
                 fmt = url.path.split(".")[-1]
                 with tempfile.TemporaryFile() as f:
-                    (archive if fmt == "npz" else matlab_archive)(f, p, data)
+                    if fmt == "txt":
+                        q = parse_qs(url.query)
+                        filename = export_text(
+                            f,
+                            p,
+                            data,
+                            q["key"][0],
+                            int(q["z"][0]),
+                            int(q["x"][0]),
+                            int(q["y"][0]),
+                            q["part"][0],
+                        )
+                    else:
+                        (archive if fmt == "npz" else matlab_archive)(f, p, data)
+                        filename = f"litho.{fmt}"
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header(
-                        "Content-Disposition", f'attachment; filename="litho.{fmt}"'
+                        "Content-Disposition", f'attachment; filename="{filename}"'
                     )
                     self.send_header("Content-Length", str(f.tell()))
                     self.end_headers()
