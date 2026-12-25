@@ -57,7 +57,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.pol_deg = 0;
+p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -71,7 +71,7 @@ p.waveData = [];
 p.zernike = zeros(37,1);
 p.sourceType = 'annular'; p.sourceData = []; p.polarization = 'linear';
 p.maskType = 'denseLines'; p.cd = 0; p.holeX = 800; p.holeY = 800;
-p.pitchX = 1600; p.countX = 3; p.offsetX = 0; p.offsetY = 0; p.rotation = 0;
+p.pitchX = 1600; p.countX = 0; p.offsetX = 0; p.offsetY = 0; p.rotation = 0;
 p.ellipse = false; p.invert = false; p.maskData = [];
 p.rectangles = [0 0 3200 800 1; 0 0 800 3200 1];
 p.dense = false;  % full-size inverse FFT reference mode
@@ -119,7 +119,7 @@ start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
-    'defocus','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
+    'defocus','waveRotation','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
     'sourceType','sourceData','polarization','maskType','cd','holeX','holeY','pitchX', ...
     'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
 exposure = [optical {'dose','C'}];
@@ -366,14 +366,9 @@ switch p.maskType
         if strcmp(p.maskType,'denseHoles')
             assert(p.holeX<=p.pitchX && p.holeY<=p.pitch,'孔径不能大于周期');
             x=latticeDistance(x,p.pitchX,p.countX);
-            countY=p.periods; if countY==0, countY=3; end
-            y=latticeDistance(y,p.pitch,countY);
+            y=latticeDistance(y,p.pitch,p.periods);
         end
-        if p.ellipse
-            mask = double((2*x/p.holeX).^2+(2*y/p.holeY).^2<=1);
-        else
-            mask = double(abs(x)<p.holeX/2 & abs(y)<p.holeY/2);
-        end
+        mask=holeProfile(p,x,y);
     case 'custom'
         a = p.rectangles;
         assert(isnumeric(a) && isreal(a) && ~isempty(a) && size(a,2)==5 && ...
@@ -399,7 +394,8 @@ if p.invert, mask=1-mask; end
 end
 
 function local = latticeDistance(pos,pitch,count)
-assert(pitch>0 && count>=1 && fix(count)==count,'周期须为正，重复数须为正整数');
+assert(pitch>0 && count>=0 && fix(count)==count,'周期须为正，重复数须为非负整数');
+if count==0, local=mod(pos+pitch/2,pitch)-pitch/2; return; end
 index = round(pos/pitch+(count-1)/2);
 index = min(count-1,max(0,index));
 local = pos-(index-(count-1)/2)*pitch;
@@ -432,7 +428,10 @@ obj = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1);
 img = Jones_Polar_ex(fx,fy,w,n0);
 co = reshape(obj(3,3,:),[],1);
 ci = reshape(img(3,3,:),[],1);
-zernike = Zernike37(fx*w/p.NA,fy*w/p.NA,p.zernike);
+% Rotate the combined wavefront by inverse-mapping pupil coordinates.
+ca=cosd(p.waveRotation); sa=sind(p.waveRotation);
+u=(ca*fx+sa*fy)*w/p.NA; v=(-sa*fx+ca*fy)*w/p.NA;
+zernike = Zernike37(u,v,p.zernike);
 imported=zeros(size(zernike));
 if ~isempty(p.waveData)
     a=p.waveData;
@@ -442,7 +441,7 @@ if ~isempty(p.waveData)
         imported(:)=a;
     else
         axisP=linspace(-1,1,size(a,1));
-        u=max(-1,min(1,fx*w/p.NA)); v=max(-1,min(1,fy*w/p.NA));
+        u=max(-1,min(1,u)); v=max(-1,min(1,v));
         imported=reshape(interp2(axisP,axisP,a,u,v,'linear'),[],1);
     end
 end
@@ -455,30 +454,59 @@ fs = E_trans_coeff_eff('s',angle,p.films,w);
 fp = E_trans_coeff_eff('p',angle,p.films,w);
 end
 
-function r = lineImage(p,r,progress)
+function mask=holeProfile(p,x,y)
+if p.ellipse
+    mask = double((2*x/p.holeX).^2+(2*y/p.holeY).^2<=1);
+else
+    mask = double(abs(x)<p.holeX/2 & abs(y)<p.holeY/2);
+end
+end
+
+function r = orderImage(p,r,progress)
 % The source shifts every order in both pupil coordinates.
 normal=[-sind(p.rotation),cosd(p.rotation)];
 dx=p.dx/p.mag;
-span=p.N*dx;
-if strcmp(p.maskType,'denseLines') && p.periods==0 && p.pitch<=span
-    span=p.pitch;
-elseif all(normal)
-    span=2*span;
+holes=strcmp(p.maskType,'denseHoles');
+if holes
+    tangent=[normal(2),-normal(1)];
+    ny=max(4,2*ceil(p.pitch/(2*dx)-1e-12));
+    nx=max(4,2*ceil(p.pitchX/(2*dx)-1e-12));
+    [kx,ky]=meshgrid(-nx/2:nx/2-1,-ny/2:ny/2-1);
+    offset=[p.offsetX;p.offsetY];
+    x=latticeDistance(kx*p.pitchX/nx-tangent*offset,p.pitchX,0);
+    y=latticeDistance(ky*p.pitch/ny-normal*offset,p.pitch,0);
+    profile=holeProfile(p,x,y);
+    delta=kx(:)*tangent/p.pitchX+ky(:)*normal/p.pitch;
+    orders=(ky(:)+ny/2)*nx+kx(:)+nx/2;
+    bins=1+mod(ky(:),ny)+ny*mod(kx(:),nx);
+    r.cell_shape=[ny nx];
+    L=nx*ny;
+else
+    span=p.N*dx;
+    if strcmp(p.maskType,'denseLines') && p.periods==0 && p.pitch<=span
+        span=p.pitch;
+    elseif all(normal)
+        span=2*span;
+    end
+    L=max(4,2*ceil(span/(2*dx)-1e-12));
+    orders=(-L/2:L/2-1).';
+    profile=double(lineProfile(p,orders*span/L-normal*[p.offsetX;p.offsetY]));
+    ny=L; nx=1;
+    delta=orders*normal/span;
+    bins=1+mod(orders,L);
 end
-L=max(4,2*ceil(span/(2*dx)-1e-12));
-orders=(-L/2:L/2-1).';
-profile=double(lineProfile(p,orders*span/L-normal*[p.offsetX;p.offsetY]));
 if p.invert, profile=1-profile; end
-coeff=fft(ifftshift(profile))/L;
+if holes, coeff=fft2(ifftshift(profile))/L; else, coeff=fft(ifftshift(profile))/L; end
+coeff=coeff(:);
 m=p.m; nz=numel(r.z);
 total=zeros(L,nz+1);
 nr=size(r.source_rays,1);
 records=cell(nr,1);
 for i=1:nr
     ray=r.source_rays(i,:);
-    f=(ray(1:2)+orders*normal/span)/p.mag;
+    f=(ray(1:2)+delta)/p.mag;
     keep=hypot(f(:,1),f(:,2))<=p.NA/p.wavelength*(1+1e-13);
-    k=orders(keep); idx=1+mod(k,L);
+    k=orders(keep); idx=bins(keep);
     fx=f(keep,1); fy=f(keep,2);
     [obj,img,pupil,fs,fp]=opticalBasis(p,fx,fy);
     field=rotateRays(obj,ray(4:6),true).*(pupil.*coeff(idx)*sqrt(ray(3)));
@@ -487,34 +515,48 @@ for i=1:nr
     sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
     film=[fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m),fs.r(:,m),fp.r(:,m)];
     bulk=lineBulk(phi,sp,film,r.z,r.z(end));
-    freq=complex(zeros(L,3*(nz+1)));
-    freq(idx,:)=[air bulk];
-    power=abs(ifft(freq,[],1)*L).^2;
-    total(:,1)=total(:,1)+sum(power(:,1:3),2);
-    total(:,2:end)=total(:,2:end)+sum(reshape(power(:,4:end),L,nz,3),3);
+    % Bound the FFT workspace for a large hole unit cell.
+    fields=[reshape(air,[],1,3) reshape(bulk,[],nz,3)];
+    batch=max(1,floor(500000/L));
+    for start=1:batch:nz+1
+        b=start:min(nz+1,start+batch-1);
+        freq=complex(zeros(L,3*numel(b)));
+        freq(idx,:)=reshape(fields(:,b,:),numel(idx),[]);
+        if holes
+            freq=reshape(ifft2(reshape(freq,ny,nx,[])),L,[]);
+        else
+            freq=ifft(freq,[],1);
+        end
+        total(:,b)=total(:,b)+sum(reshape(abs(freq*L).^2,L,numel(b),3),3);
+    end
     records{i}=[i*ones(size(k)),k,fx,fy,coeff(idx),air,sp,film];
     if mod(i,10)==0 || i==nr
-        progress(sprintf('一维成像 %d / %d',i,nr),.68*i/nr);
+        progress(sprintf('衍射级次 %d / %d',i,nr),.68*i/nr);
     end
 end
-% Evaluate the summed 1D Fourier series on the rotated wafer grid.
-modes=fftshift(fft(total,[],1),1)/L;
-active=abs(orders)<=2*p.NA*span*p.mag/p.wavelength+1e-10;
-orders=orders(active); modes=modes(active,:);
-phase=2i*pi*r.mask_axis(:)*orders.'/span;
-if ~all(normal)
-    values=real(exp(sum(normal)*phase)*modes);
+% Evaluate the Fourier series at wafer coordinates, including rotated cells.
+if holes
+    modes=reshape(fft2(reshape(total,ny,nx,[])),L,[])/L;
+    r.hole_orders=vertcat(records{:});
+else
+    modes=fft(total,[],1)/L;
+    r.line_orders=vertcat(records{:});
+end
+active=hypot(delta(:,1),delta(:,2))<=2*p.NA*p.mag/p.wavelength+1e-12;
+modes=modes(bins(active),:);
+phase=2i*pi*r.mask_axis(:);
+if ~holes && ~all(normal)
+    values=real(exp(phase*sum(delta(active,:),2).')*modes);
     out=repmat(reshape(values,p.N,1,[]),1,p.N,1);
     if normal(1), out=permute(out,[2 1 3]); end
 else
-    ex=exp(normal(1)*phase); ey=exp(normal(2)*phase);
+    ex=exp(phase*delta(active,1).'); ey=exp(phase*delta(active,2).');
     out=zeros(p.N,p.N,nz+1);
     for h=1:nz+1
         out(:,:,h)=real((ey.*modes(:,h).')*ex.');
     end
 end
-r.line_orders=vertcat(records{:});
-r.fft_size=L; r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
+r.fft_size=max(nx,ny); r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
 r.air=r.air_scale*max(out(:,:,1),0);
 r.bulk=r.bulk_scale*max(out(:,:,2:end),0);
 end
@@ -525,8 +567,9 @@ s=es.*sp(:,1); radial=er.*sp(:,2);
 bulk=[-sin(phi).*s+cos(phi).*radial cos(phi).*s+sin(phi).*radial ez.*sp(:,2)];
 end
 
-function fields=lineFields(r,fields)
-rows=r.line_orders(real(r.line_orders(:,1))==fields.source_index,:);
+function fields=orderFields(r,fields)
+if isfield(r,'hole_orders'), orders=r.hole_orders; else, orders=r.line_orders; end
+rows=orders(real(orders(:,1))==fields.source_index,:);
 f=real(rows(:,3:4));
 fields.frequencies=f;
 fields.spectrum=rows(:,5); fields.sp=rows(:,9:10);
@@ -593,8 +636,10 @@ r.interface_ts=fs.interface_t; r.interface_tp=fp.interface_t;
 r.layer_theta=fs.theta; r.layer_kz=fs.kz; r.layer_alpha=fs.alpha; r.layer_phase=fs.a;
 r.layer_ts=fs.t; r.layer_tp=fp.t; r.layer_rs=fs.r; r.layer_rp=fp.r;
 r.kz=toGrid(ap,fs.kz(:,m));
-if isLine
-    r=lineImage(p,r,progress);
+isLattice=strcmp(p.maskType,'denseHoles') && p.countX==0 && p.periods==0 && ...
+    max(p.pitch,p.pitchX)<=N*p.dx/p.mag;
+if isLine || isLattice
+    r=orderImage(p,r,progress);
     return
 end
 % Reuse 1D FFTs whenever the sampled mask actually has rank one.
@@ -663,8 +708,8 @@ assert(isscalar(sourceIndex) && sourceIndex==fix(sourceIndex) && sourceIndex>=1 
 ray=rays(sourceIndex,:);
 fields.source_index=sourceIndex; fields.z_index=zIndex;
 fields.z_nm=r.z(zIndex); fields.weight=ray(3);
-if isfield(r,'line_orders')
-    fields=lineFields(r,fields);
+if isfield(r,'line_orders') || isfield(r,'hole_orders')
+    fields=orderFields(r,fields);
     return
 end
 x=r.mask_axis(:).';
@@ -1127,12 +1172,14 @@ fieldBox(page,'length','线长 nm (0 无限)',1,.783);
 fieldBox(page,'holeX','孔宽 X  / nm',0,.783);
 fieldBox(page,'holeY','孔高 Y  / nm',1,.783);
 fieldBox(page,'pitch','周期 Y  / nm',0,.65);
-fieldBox(page,'periods','重复数 Y (0 铺线)',1,.65);
+fieldBox(page,'periods','重复数 Y (0 无限)',1,.65);
 fieldBox(page,'pitchX','周期 X  / nm',0,.517);
-fieldBox(page,'countX','重复数 X',1,.517);
+fieldBox(page,'countX','重复数 X (0 无限)',1,.517);
 fieldBox(page,'offsetX','中心 X  / nm',0,.384);
 fieldBox(page,'offsetY','中心 Y  / nm',1,.384);
-fieldBox(page,'rotation','旋转  / °',0,.251);
+fieldBox(page,'rotation','方向角 / °',0,.251);
+direction = control(page,'popupmenu',[.52 .25 .48 .073], ...
+    {'X 水平','Y 垂直','自定义角度'},'Tag','lineDirection','Callback',@setDirection);
 ellipse = control(page,'checkbox',[.52 .25 .48 .073],'椭圆孔','Callback',@dirty,'Tag','ellipse');
 set(edits.cd,'String','800');
 rectTable = uitable('Parent',page,'Units','normalized','Position',[0 .605 1 .263], ...
@@ -1156,8 +1203,9 @@ page=pages{3};
 fieldBox(page,'NA','数值孔径  NA',0,.856);
 fieldBox(page,'mag','缩小倍率',1,.856);
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
-control(page,'pushbutton',[.52 .704 .48 .08],'清零 Z1–Z37','Callback',@clearWave);
-label(page,[0 .603 1 .063],'Zernike   /   Fringe 37 项 · 单位为波长',10,ink);
+fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
+control(page,'pushbutton',[.62 .608 .38 .065],'清零 Z1–Z37','Callback',@clearWave);
+label(page,[0 .603 .6 .063],'Fringe 37 项 / waves',10,ink);
 [~,modes] = Zernike37(0,0,initial.zernike);
 znames=cell(37,1);
 for k=1:37
@@ -1335,6 +1383,11 @@ runModel();
         toggleFields({'pitch'},kind<=2 || kind==4);
         toggleFields({'pitchX','countX'},kind==4);
         toggleFields({'offsetX','offsetY','rotation'},kind~=6);
+        show(direction,kind<=2);
+        angle=str2double(get(edits.rotation,'String'));
+        choice=3;
+        if angle==0, choice=1; elseif angle==90, choice=2; end
+        set(direction,'Value',choice);
         show(ellipse,kind==3 || kind==4);
         show(rectTable,kind==5); show(addRect,kind==5); show(delRect,kind==5);
         show(maskImport,kind==6); show(maskInfo,kind==6);
@@ -1372,6 +1425,16 @@ runModel();
             title(ma,'掩膜 · 振幅','FontSize',9);
         catch
             cla(ma); axis(ma,'off'); title(ma,'请检查掩膜','FontSize',9);
+        end
+    end
+
+    function setDirection(varargin)
+        choice=get(direction,'Value');
+        if choice<3
+            set(edits.rotation,'String',num2str((choice-1)*90));
+            dirty();
+        else
+            uicontrol(edits.rotation);
         end
     end
 

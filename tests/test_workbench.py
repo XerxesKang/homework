@@ -121,12 +121,40 @@ class Inputs(unittest.TestCase):
             "line_orders", aerial_bulk(replace(base, mask_type="isolatedHole"))
         )
 
+    def test_periodic_holes_and_rotation(self):
+        p = Settings(
+            N=64,
+            dx=40,
+            dz=140,
+            Ns=1,
+            sigma_i=0,
+            mask_type="denseHoles",
+            pitch=2560,
+            pitch_x=1280,
+            wave_data=[[-0.03, 0.03], [-0.03, 0.03]],
+            zernike=np.eye(37)[1] * 0.04,
+            wave_rotation=90,
+        )
+        r = aerial_bulk(p)
+        y = r["frequency"][:, None] * p.wavelength / p.NA
+        assert_allclose(r["wavefront"], 0.07 * y * r["aperture"], atol=1e-14)
+        ref = aerial_bulk(replace(p, mask_type="txt", mask_data=r["mask"]), dense=True)
+        for key in ["air", "bulk"]:
+            assert_allclose(r[key], ref[key], atol=1e-12)
+        q = replace(p, rotation=31, wave_rotation=37, Ns=5, pitch=2048)
+        r = aerial_bulk(q)
+        self.assertIn("hole_orders", r)
+        fields = [ray_fields(r, j + 1, 2) for j in range(len(r["source_rays"]))]
+        for key, expected in (("air", r["air"]), ("bulk", r["bulk"][1])):
+            total = sum(np.sum(abs(f[key]) ** 2, axis=-1) for f in fields)
+            assert_allclose(total * r[key + "_scale"], expected, atol=1e-12)
+
     def test_mask_geometry(self):
         x, m = make_mask(replace(FULL, length=8000, periods=3))
         self.assertEqual(m.sum(), 29 * 101)
         self.assertEqual((x[0], x[256], x[-1]), (-20480, 0, 20400))
         self.assertTrue(m[abs(x) == 1200, 256].all())
-        p = Settings(periods=3)
+        p = Settings(periods=3, count_x=3)
 
         def count(kind):
             return make_mask(replace(p, mask_type=kind))[1].sum()

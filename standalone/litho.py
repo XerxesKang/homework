@@ -32,6 +32,7 @@ class Settings:
     sigma_i: float = 0.5
     sigma_o: float = 0.8
     defocus: float = 0
+    wave_rotation: float = 0
     pol_deg: float = 0
     pitch: float = 1600
     length: float = 0
@@ -65,7 +66,7 @@ class Settings:
     hole_x: float = 800
     hole_y: float = 800
     pitch_x: float = 1600
-    count_x: int = 3
+    count_x: int = 0
     offset_x: float = 0
     offset_y: float = 0
     rotation: float = 0
@@ -330,8 +331,10 @@ def Zernike37(x, y, coeff):
 
 
 def _distance(pos, pitch, count):
-    if not pitch > 0 or type(count) is not int or count < 1:
-        raise ValueError("周期须为正，重复数须为正整数")
+    if not pitch > 0 or type(count) is not int or count < 0:
+        raise ValueError("周期须为正，重复数须为非负整数")
+    if count == 0:
+        return (pos + pitch / 2) % pitch - pitch / 2
     index = np.clip(np.floor(pos / pitch + count / 2), 0, count - 1)
     return pos - (index - (count - 1) / 2) * pitch
 
@@ -358,6 +361,12 @@ def _line_profile(p, y):
     return lines
 
 
+def _hole_profile(p, x, y):
+    if p.ellipse:
+        return (2 * x / p.hole_x) ** 2 + (2 * y / p.hole_y) ** 2 <= 1
+    return (abs(x) < p.hole_x / 2) & (abs(y) < p.hole_y / 2)
+
+
 def make_mask(p):
     """Sample a mask at mask scale. Rows increase downwards, as in All.m."""
     axis = (np.arange(p.N) - p.N // 2) * p.dx / p.mag
@@ -376,11 +385,8 @@ def make_mask(p):
             if p.hole_x > p.pitch_x or p.hole_y > p.pitch:
                 raise ValueError("孔径不能大于周期")
             x = _distance(x, p.pitch_x, p.count_x)
-            y = _distance(y, p.pitch, p.periods or 3)
-        if p.ellipse:
-            mask = (2 * x / p.hole_x) ** 2 + (2 * y / p.hole_y) ** 2 <= 1
-        else:
-            mask = (abs(x) < p.hole_x / 2) & (abs(y) < p.hole_y / 2)
+            y = _distance(y, p.pitch, p.periods)
+        mask = _hole_profile(p, x, y)
     elif p.mask_type == "custom":
         rects = np.asarray(p.rectangles, float)
         if (
@@ -533,11 +539,17 @@ def _basis(p, fx, fy):
     w = p.wavelength
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
     img = Jones_Polar_ex(fx, fy, w, n[0])
-    zernike = Zernike37(fx * w / p.NA, fy * w / p.NA, p.zernike)
+    # Inverse-map the pupil into the unrotated aberration coordinates.
+    a = np.deg2rad(p.wave_rotation % 360)
+    c, sn = np.cos(a), np.sin(a)
+    if p.wave_rotation % 90 == 0:
+        c, sn = np.rint(c), np.rint(sn)
+    u, v = (c * fx + sn * fy) * w / p.NA, (-sn * fx + c * fy) * w / p.NA
+    zernike = Zernike37(u, v, p.zernike)
     imported = np.zeros_like(zernike)
     if p.wave_data:
         # Endpoints span the normalized pupil. Array axes are Y, X.
-        uv = np.stack([fy, fx]) * w / p.NA
+        uv = np.stack([v, u])
         coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
         imported = map_coordinates(
             np.asarray(p.wave_data), coords, order=1, mode="nearest"
@@ -552,32 +564,56 @@ def _basis(p, fx, fy):
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
-def _line_image(p, rays, z, progress):
-    # Diffraction orders lie on a line through the continuous source frequency.
+def _order_image(p, rays, z, progress):
+    # Reciprocal lattice expressed in lab coordinates at mask scale.
     a = np.deg2rad(p.rotation)
     normal = np.array([-np.sin(a), np.cos(a)])
     if p.rotation % 90 == 0:
         normal = np.rint(normal)
     dx = p.dx / p.mag
-    span = p.N * dx
-    if p.mask_type == "denseLines" and not p.periods and p.pitch <= span:
-        span = p.pitch
-    elif normal.all():
-        span *= 2
-    size = max(4, 2 * int(np.ceil(span / (2 * dx) - 1e-12)))
-    axis = np.arange(size) - size // 2
-    offset = normal @ [p.offset_x, p.offset_y]
-    profile = _line_profile(p, axis * span / size - offset).astype(float)
+    holes = p.mask_type == "denseHoles"
+    if holes:
+        tangent = np.array([normal[1], -normal[0]])
+        ny, nx = [
+            max(4, 2 * int(np.ceil(d / (2 * dx) - 1e-12))) for d in (p.pitch, p.pitch_x)
+        ]
+        shape = (ny, nx)
+        kx, ky = np.meshgrid(np.arange(nx) - nx // 2, np.arange(ny) - ny // 2)
+        offset = [p.offset_x, p.offset_y]
+        x = _distance(kx * p.pitch_x / nx - tangent @ offset, p.pitch_x, 0)
+        y = _distance(ky * p.pitch / ny - normal @ offset, p.pitch, 0)
+        profile = _hole_profile(p, x, y)
+        delta = (
+            tangent[:, None] * kx.ravel() / p.pitch_x
+            + normal[:, None] * ky.ravel() / p.pitch
+        )
+        axis = np.arange(nx * ny)
+        idx = np.ravel_multi_index((ky.ravel() % ny, kx.ravel() % nx), shape)
+    else:
+        span = p.N * dx
+        if p.mask_type == "denseLines" and not p.periods and p.pitch <= span:
+            span = p.pitch
+        elif normal.all():
+            span *= 2
+        size = max(4, 2 * int(np.ceil(span / (2 * dx) - 1e-12)))
+        axis = np.arange(size) - size // 2
+        offset = normal @ [p.offset_x, p.offset_y]
+        profile = _line_profile(p, axis * span / size - offset).astype(float)
+        shape = (size,)
+        delta = normal[:, None] * axis / span
+        idx = axis % size
     if p.invert:
         profile = 1 - profile
-    coeff = fft(np.fft.ifftshift(profile)) / size
+    size = profile.size
+    coeff = np.fft.fftn(np.fft.ifftshift(profile), norm="forward").ravel()
+    dims = tuple(range(-len(shape), 0))
     m = p.m - 1
     total = np.zeros((len(z) + 1, size))
     records = []
     for i, (sx, sy, weight, *incident) in enumerate(rays):
-        fx, fy = (np.array([[sx], [sy]]) + normal[:, None] * axis / span) / p.mag
+        fx, fy = (np.array([[sx], [sy]]) + delta) / p.mag
         keep = np.hypot(fx, fy) <= p.NA / p.wavelength * (1 + 1e-13)
-        k = axis[keep]
+        k = idx[keep]
         fx, fy = fx[keep], fy[keep]
         obj, img, pupil, phi, s, t, *_ = _basis(p, fx, fy)
         field = (
@@ -590,34 +626,57 @@ def _line_image(p, rays, z, progress):
         sp = np.array([-sn * px + c * py, -c * px - sn * py])
         film = [s.theta[m], s.kz[m], s.t[m], t.t[m], s.r[m], t.r[m]]
         bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
-        spectrum = np.zeros((len(z) + 1, 3, size), complex)
-        spectrum[0][:, k] = air
-        spectrum[1:, :, k] = bulk
-        total += np.sum(abs(np.fft.ifft(spectrum, norm="forward")) ** 2, axis=1)
+        # Bound the FFT workspace for a large hole unit cell.
+        fields = np.concatenate((air[None], bulk))
+        batch = max(1, 500000 // size)
+        for start in range(0, len(fields), batch):
+            block = fields[start : start + batch]
+            spectrum = np.zeros((len(block), 3, size), complex)
+            spectrum[:, :, k] = block
+            values = np.fft.ifftn(
+                spectrum.reshape(len(block), 3, *shape), axes=dims, norm="forward"
+            )
+            total[start : start + len(block)] += np.sum(
+                abs(values) ** 2, axis=1
+            ).reshape(len(block), size)
         records.append(
             np.column_stack(
-                (np.full(len(k), i + 1), k, fx, fy, coeff[k], air.T, sp.T, *film)
+                (
+                    np.full(len(k), i + 1),
+                    axis[keep],
+                    fx,
+                    fy,
+                    coeff[k],
+                    air.T,
+                    sp.T,
+                    *film,
+                )
             )
         )
         progress(i + 1, len(rays))
     # Synthesize the periodic intensity at the actual wafer coordinates.
     x = (np.arange(p.N) - p.N // 2) * dx
     # Intensity differences never exceed twice the pupil radius.
-    axis = axis[abs(axis) <= 2 * p.NA * span * p.mag / p.wavelength + 1e-10]
-    modes = fft(total) / size
-    ex, ey = [np.exp(2j * np.pi * v * np.outer(x, axis) / span) for v in normal]
-    if not normal.all():
-        values = (modes[:, axis] @ (ex if normal[0] else ey).T).real
+    use = np.hypot(*delta) <= 2 * p.NA * p.mag / p.wavelength + 1e-12
+    modes = np.fft.fftn(
+        total.reshape(len(total), *shape), axes=dims, norm="forward"
+    ).reshape(total.shape)[:, idx[use]]
+    ex, ey = [np.exp(2j * np.pi * np.outer(x, v)) for v in delta[:, use]]
+    if not holes and not normal.all():
+        values = (modes @ (ex if normal[0] else ey).T).real
         out = values[:, None, :] if normal[0] else values[:, :, None]
         out = np.broadcast_to(out, (len(total), p.N, p.N))
     else:
-        out = np.array([((ey * row[axis]) @ ex.T).real for row in modes])
+        out = np.array([((ey * row) @ ex.T).real for row in modes])
     out = np.maximum(out, 0)
-    return out[0], out[1:], size, {"line_orders": np.vstack(records)}
+    extra = {"hole_orders" if holes else "line_orders": np.vstack(records)}
+    if holes:
+        extra["cell_shape"] = shape
+    return out[0], out[1:], max(shape), extra
 
 
-def _line_fields(data, j, h, weight, z):
-    orders = np.reshape(data["line_orders"], (-1, 16))
+def _order_fields(data, j, h, weight, z):
+    orders = np.reshape(data.get("line_orders", data.get("hole_orders")), (-1, 16))
     r = orders[orders[:, 0].real == j]
     fx, fy = r[:, 2:4].real.T
     x = np.ravel(data["x"])
@@ -667,8 +726,13 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     )
     line = p.length == 0 and p.mask_type in ("denseLines", "isolatedLine")
     extra = {}
-    if line:
-        air, bulk, size, extra = _line_image(p, source_rays, z, progress)
+    lattice = (
+        p.mask_type == "denseHoles"
+        and p.count_x == p.periods == 0
+        and max(p.pitch, p.pitch_x) <= N * p.dx / p.mag
+    )
+    if line or lattice:
+        air, bulk, size, extra = _order_image(p, source_rays, z, progress)
     else:
         transfer = _film_transfer(
             s.theta[m], s.kz[m], s.t[m], pp.t[m], s.r[m], pp.r[m], z, d[m], phi
@@ -790,8 +854,8 @@ def ray_fields(data, source_index=None, z_index=None):
     sx, sy, weight, *incident = rays[source_index - 1]
     coord = np.ravel(data["mask_axis"])
     mask = data["mask"]
-    if "line_orders" in data:
-        return _line_fields(data, source_index, z_index, weight, z)
+    if "line_orders" in data or "hole_orders" in data:
+        return _order_fields(data, source_index, z_index, weight, z)
     illumination_phase = sx * coord[None, :] + sy * coord[:, None]
     spectrum = np.fft.fftshift(fft2(mask * np.exp(2j * np.pi * illumination_phase)))
     # Work in the saved, column-major pupil order (including single-ray pupils).
@@ -1531,8 +1595,8 @@ let presets, result, stage=5, requestId=0, slice, busy=false, changed=false;
 const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
- ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X',pitch:'周期 Y / nm',periods:'重复数 Y (0 铺线)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'旋转角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
+ ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
+ ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
@@ -1610,6 +1674,12 @@ function buildControls(){
    }else{input.type='number';input.step='any';}
    if(input.type!=='checkbox')label.append(input);
    page.append(label);
+   if(key==='rotation'){
+    const box=document.createElement('div');box.id='wrap_lineDirection';
+    box.innerHTML='<label>线条延伸方向</label><div class="row"><button type="button">X 水平</button><button type="button">Y 垂直</button></div>';
+    box.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{input.value=i*90;markChanged()});
+    page.append(box);
+   }
   }
   if(i===2){
    const block=document.createElement('div');block.className='wide';
@@ -1631,7 +1701,7 @@ function adapt(){
  const show={r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
   threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat||lines,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
-  offset_x:m!=='txt',offset_y:m!=='txt',rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
+  offset_x:m!=='txt',offset_y:m!=='txt',lineDirection:lines,rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
   source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:entry('polarization').value==='linear'};
  for(const [k,visible] of Object.entries(show))$('wrap_'+k).hidden=!visible;
  const full=entry('full_development').checked;

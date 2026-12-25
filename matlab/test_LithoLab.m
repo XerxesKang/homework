@@ -135,6 +135,7 @@ disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testFeatures();
 testLines();
+testLattice();
 if testGUI, checkGUI(items); end
 end
 
@@ -167,6 +168,9 @@ end
 choose(control('waferMode'),3); choose(control('model'),4);
 choose(control('sourceType'),1);
 choose(control('polarization'),3);
+choose(control('lineDirection'),2);
+assert(str2double(get(control('rotation'),'String'))==90);
+set(control('waveRotation'),'String','37');
 choose(control('maskType'),4);
 choose(control('fullDevelopment'),0);
 set(control('seconds'),'String','0');
@@ -175,6 +179,7 @@ r = getappdata(fig,'result');
 assert(strcmp(r.params.model,'ENHANCED MACK'));
 assert(r.params.seconds==0 && all(r.height(:)==700) && ~r.params.fullDevelopment);
 assert(strcmp(r.params.maskType,'denseHoles') && strcmp(r.params.polarization,'s'));
+assert(r.params.waveRotation==37 && isfield(r,'hole_orders'));
 choose(control('stage'),find(strcmp(items(:,1),'arrival')));
 disp('PASS   GUI stages, surface angles, sliders and parameter recomputation');
 end
@@ -182,6 +187,31 @@ end
 function choose(h,value)
 set(h,'Value',value);
 feval(get(h,'Callback'),h,[]);
+end
+
+function testLattice()
+p=LithoLab('defaults'); p.N=64; p.Ns=1; p.sigma_i=0; p.dz=140;
+p.maskType='denseHoles'; p.pitch=2560; p.pitchX=1280;
+p.waveData=[-.03 .03;-.03 .03]; p.zernike(2)=.04;
+r=LithoLab('simulate',p);
+p.waveRotation=90;
+r=LithoLab('simulate',p,r);
+near(r.wavefront,.07*r.frequency(:)*p.wavelength/p.NA.*r.aperture,1e-14);
+q=p; q.maskType='txt'; q.maskData=r.mask; q.dense=true;
+ref=LithoLab('simulate',q);
+near(r.air,ref.air,1e-12); near(r.bulk,ref.bulk,1e-12);
+p.rotation=31; p.waveRotation=37; p.Ns=5; p.pitch=2048;
+r=LithoLab('simulate',p);
+assert(isfield(r,'hole_orders'));
+air=zeros(p.N); bulk=air;
+for i=1:size(r.source_rays,1)
+    f=LithoLab('fields',r,i,2);
+    air=air+sum(abs(f.air).^2,3);
+    bulk=bulk+sum(abs(f.bulk).^2,3);
+end
+near(air*r.air_scale,r.air,1e-12);
+near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
+disp('PASS   periodic holes and independent wavefront rotation');
 end
 
 function testLines()
@@ -246,7 +276,7 @@ one=LithoLab('mask',p);
 assert(nnz(lines)==3*nnz(one));
 p.maskType='isolatedHole'; p.holeX=900; p.holeY=900;
 hole=LithoLab('mask',p);
-p.maskType='denseHoles';
+p.maskType='denseHoles'; p.countX=3;
 array=LithoLab('mask',p);
 assert(nnz(array)==9*nnz(hole));
 p.maskType='custom'; p.rotation=30;

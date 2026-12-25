@@ -91,3 +91,7 @@ Python 的 NPZ 保持原有光源 `jones` 的行优先顺序和 (点,2,2) 形状
 ### 一维线条的电场和频谱
 
 无限线结果另存 `data.line_orders`，每行对应一个通过光瞳的衍射级次。16 列依次为光源编号、级次、晶圆侧 fx 和 fy（1/nm）、归一化掩膜傅里叶系数、加权像方 Ex/Ey/Ez、加权 S/P、目标层 θ、kz、ts、tp、rs、rp。前四列取实部。单光源 `fields.spectrum` 为未加权的系数向量，`fields.frequencies` 给出对应的二维频率。`fields.air` 和 `fields.bulk` 保持原有形状。光瞳图及 `mask_spectrum` 仍按显示网格导出，斜线的栅格预览频谱不参与一维成像。
+
+### 无限密集孔
+
+使用双向周期单元时，`data.cell_shape` 保存 [Ny, Nx]，`data.hole_orders` 与 `line_orders` 共用 16 列格式。第二列改为中心化单元频谱的零基行优先索引 q。X、Y 级次分别为 `mod(q,Nx)-Nx/2` 和 `floor(q/Nx)-Ny/2`。单光源复场可按同一接口重建。掩膜方向及物镜像差旋转角随参数保存在 `data.params` 中。
