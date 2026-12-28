@@ -549,7 +549,7 @@ async function downloadBundle(choosePath){
    link.download='litho_views.zip';link.href=URL.createObjectURL(file);
    document.body.append(link);link.click();link.remove();
    setTimeout(()=>URL.revokeObjectURL(link.href),60000);
-   status.textContent='归档已交给浏览器下载 · '+(size/1048576).toFixed(1)+' MiB';
+   status.textContent='已发起归档下载 · '+(size/1048576).toFixed(1)+' MiB';
   }
  }catch(e){if(e.name!=='AbortError')alertError(Error('导出失败 · '+e.message))}
  finally{bundleButton.disabled=saveZip.disabled=false;bundleButton.textContent=label}

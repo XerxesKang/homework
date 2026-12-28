@@ -22,7 +22,19 @@ MATLAB 工作台默认保留在普通 `close all` 之后。使用 `app = LithoLa
 
 [MATLAB 使用说明与测试](matlab/README.md) · [三视图截图](docs/matlab-preview.png)
 
-## Python 版 · 只复制一个文件
+## Python 版 · 独立桌面窗口
+
+Windows 用户安装 [uv](https://docs.astral.sh/uv/) 后，将 [LithoLab.cmd](standalone/LithoLab.cmd) 和 [litho.py](standalone/litho.py) 放在同一目录，双击 `LithoLab.cmd`。首次启动需联网下载 Python 和 Qt 等依赖。启动器需要 uv，尚未打包成独立 EXE。
+
+Windows、macOS 和 Linux 也可只下载 `litho.py`，在文件所在目录运行
+
+```bash
+uv run --with "PySide6>=6.7,<7" litho.py --desktop
+```
+
+如果当前 Python 环境已安装计算依赖和 PySide6，可运行 `python litho.py --desktop` 或在仓库根目录运行 `python -m litholab --desktop`。Qt WebEngine 在独立窗口中加载本机界面，沿用网页版本的仿真、三视图和导出功能。下载文件时会弹出保存对话框。关闭窗口会停止本地服务，未保存的结果将丢失。桌面模式和浏览器模式的仿真数据互相独立。
+
+## Python 版 · 浏览器和命令行
 
 下载 [standalone/litho.py](standalone/litho.py)，在文件所在目录运行
 

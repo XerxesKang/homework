@@ -1956,7 +1956,7 @@ async function downloadBundle(choosePath){
    link.download='litho_views.zip';link.href=URL.createObjectURL(file);
    document.body.append(link);link.click();link.remove();
    setTimeout(()=>URL.revokeObjectURL(link.href),60000);
-   status.textContent='归档已交给浏览器下载 · '+(size/1048576).toFixed(1)+' MiB';
+   status.textContent='已发起归档下载 · '+(size/1048576).toFixed(1)+' MiB';
   }
  }catch(e){if(e.name!=='AbortError')alertError(Error('导出失败 · '+e.message))}
  finally{bundleButton.disabled=saveZip.disabled=false;bundleButton.textContent=label}
@@ -2435,6 +2435,54 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch(True)
 
 
+def run_desktop(server, url):
+    """Run Qt on the main thread and scope the loopback server to the window."""
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+        from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+    except ImportError as exc:
+        raise SystemExit(
+            f"无法加载桌面组件 ({exc})，请安装 PySide6 或运行 "
+            'uv run --with "PySide6>=6.7,<7" litho.py --desktop'
+        ) from exc
+
+    app = QApplication(["LithoLab"])
+    app.setApplicationName("Litho Lab")
+    window = QWebEngineView()
+    window.setWindowTitle("Litho Lab · 计算光刻")
+    window.resize(1360, 890)
+
+    def save_download(request):
+        name = Path(request.suggestedFileName()).name
+        path, _ = QFileDialog.getSaveFileName(window, "保存仿真结果", name)
+        if not path:
+            request.cancel()
+            return
+        target = Path(path)
+        request.setDownloadDirectory(str(target.parent))
+        request.setDownloadFileName(target.name)
+
+        def report_error(state):
+            if state == request.DownloadState.DownloadInterrupted:
+                QMessageBox.warning(window, "导出失败", request.interruptReasonString())
+
+        request.stateChanged.connect(report_error)
+        request.accept()
+
+    window.page().profile().downloadRequested.connect(save_download)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        window.load(QUrl(url))
+        window.show()
+        app.exec()
+    finally:
+        server.experiment.stop()
+        server.shutdown()
+        worker.join()
+
+
 def main():
     parser = argparse.ArgumentParser(description="计算光刻 · 本地工作台")
     parser.add_argument("--full", action="store_true", help="使用 All.m 的采样参数")
@@ -2442,7 +2490,9 @@ def main():
         "--output", type=Path, help="直接计算并保存 ZIP、NPZ 或 MAT，跳过界面"
     )
     parser.add_argument("--until", type=float, help="仅计算到指定显影时间（秒）")
-    parser.add_argument("--no-browser", action="store_true", help="只启动本地服务器")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--desktop", action="store_true", help="使用独立桌面窗口")
+    mode.add_argument("--no-browser", action="store_true", help="只启动本地服务器")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     p = FULL if args.full else Settings()
@@ -2467,6 +2517,8 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.experiment = Experiment(p)
         url = f"http://127.0.0.1:{server.server_port}/"
+        if args.desktop:
+            return run_desktop(server, url)
         print("本地工作台", url, "· Ctrl+C 退出", flush=True)
         if not args.no_browser:
             webbrowser.open(url)
