@@ -467,19 +467,28 @@ def source_fields(p):
         "s": phi + np.pi / 2,
         "p": phi,
     }
-    if p.polarization not in angles:
+    mixed = p.polarization == "unpolarized"
+    if mixed:
+        # Separate incoherent modes, adjacent X then Y at each source point.
+        a = np.tile([0.0, np.pi / 2], len(sx))
+        sx, sy = np.repeat(sx, 2), np.repeat(sy, 2)
+    elif p.polarization in angles:
+        a = np.broadcast_to(angles[p.polarization], sx.shape)
+    else:
         raise ValueError("未知偏振类型")
-    a = np.broadcast_to(angles[p.polarization], sx.shape)
     c, s = np.cos(a), np.sin(a)
     jones = np.stack([c, -s, s, c], axis=-1).reshape(-1, 2, 2)
     transverse = np.column_stack([jones[:, :, 0], np.zeros_like(c)])
     ill = Jones_Polar_ex(sx, sy, p.wavelength, mode=p.ez_mode)
     js = (ill @ transverse[..., None])[..., 0]
     components = np.zeros((*weights.shape, 3))
-    components[weights > 0] = js
+    components[weights > 0] = (
+        np.sqrt(np.mean(abs(js.reshape(-1, 2, 3)) ** 2, axis=1)) if mixed else js
+    )
     return (
         {
             "source": weights,
+            "polarization": p.polarization,
             "jones": jones,
             "jones_ill": ill,
             "jx": components[..., 0],
@@ -787,8 +796,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     weights = source["source"]
     # Column-major active coordinates match MATLAB find() in both archives.
     source_order = np.lexsort(np.nonzero(weights))
-    source_rays = np.column_stack((sx, sy, weights[weights > 0], js))[source_order]
-    js = js * np.sqrt(weights[weights > 0, None])
+    modes = len(js) // len(source_order)
+    source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
+    ray_weight = np.repeat(weights[weights > 0] / modes, modes)
+    source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
+    js = js * np.sqrt(ray_weight[:, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
     z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
@@ -831,11 +843,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         bulk = np.zeros((len(z), size, size))
         air = np.zeros_like(bulk)
         focus = _focus_sweep(p, fx, fy, z)
-        spectra = _spectra(mask, x, sx, sy, rows, cols)
+        spectra = _spectra(mask, x, sx[::modes], sy[::modes], rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
         for i, incident in enumerate(js):
-            spectrum = next(spectra)
+            if i % modes == 0:
+                spectrum = next(spectra)
             if p.imaging == "scalar":
                 amplitude = pupil * spectrum * incident[0]
                 for start in range(0, len(z), batch):

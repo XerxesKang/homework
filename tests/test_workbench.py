@@ -54,6 +54,41 @@ def example():
 
 
 class Inputs(unittest.TestCase):
+    def test_unpolarized(self):
+        for kind, mode in (
+            ("denseLines", "A"),
+            ("isolatedHole", "B"),
+            ("denseHoles", "A"),
+        ):
+            p = Settings(
+                N=32,
+                Ns=5,
+                dz=200,
+                mask_type=kind,
+                ez_mode=mode,
+                polarization="unpolarized",
+                full_development=False,
+            )
+            r = simulate(p)
+            x, y = [aerial_bulk(replace(p, polarization=pol)) for pol in ("x", "y")]
+            for key in ("air", "air3d", "bulk", "bulk_edges"):
+                assert_allclose(r[key], (x[key] + y[key]) / 2, atol=1e-12)
+            assert_allclose(
+                r["latent"],
+                np.exp(-p.C * p.dose * (x["bulk"] + y["bulk"]) / 2),
+                atol=1e-12,
+            )
+            rays = r["source_rays"]
+            assert_allclose(rays[::2, :3], rays[1::2, :3])
+            assert_allclose(rays[:, 2].sum(), 1)
+            assert_allclose(rays[::2, 3:], x["source_rays"][:, 3:])
+            assert_allclose(rays[1::2, 3:], y["source_rays"][:, 3:])
+            reconstructed = sum(
+                np.sum(abs(ray_fields(r, j + 1, 1)["bulk"]) ** 2, axis=-1)
+                for j in range(len(rays))
+            )
+            assert_allclose(reconstructed * r["bulk_scale"], r["bulk"][0], atol=1e-12)
+
     @patch("threading.Thread.start", lambda worker: worker.run())
     def test_cancel_preserves_last_result(self):
         exp = Experiment(Settings(N=9, Ns=1, sigma_i=0, seconds=0))

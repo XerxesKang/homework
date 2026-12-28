@@ -390,18 +390,26 @@ switch lower(p.polarization)
     case 'y', angle = (pi/2)*ones(size(phi));
     case 's', angle = phi+pi/2;
     case 'p', angle = phi;
+    case 'unpolarized'
+        % Adjacent incoherent X/Y modes at each physical source point.
+        angle=repmat([0;pi/2],numel(phi),1);
+        out.sx=repelem(out.sx,2); out.sy=repelem(out.sy,2);
     case 'linear', angle = (p.pol_deg*pi/180)*ones(size(phi));
     otherwise, error('请选择 X、Y、S、P 或自定义线偏振');
 end
 % Apply a per-ray 2x2 Jones rotation to [1;0], then Ill_ex to tilt into 3D.
 ca=cos(angle); sa=sin(angle);
 out.jones = permute(reshape([ca sa -sa ca],[],2,2),[2 3 1]);
-jones = [reshape(out.jones(:,1,:),2,[]).' zeros(size(phi))];
+jones = [reshape(out.jones(:,1,:),2,[]).' zeros(size(angle))];
 out.jones_ill=Jones_Polar_ex(out.sx,out.sy,p.wavelength,1,p.ez_mode);
 out.js = rotateRays(out.jones_ill,jones,false);
 out.weights = weights; out.axis = s;
-out.jx = toGrid(active,out.js(:,1)); out.jy = toGrid(active,out.js(:,2));
-out.jz = toGrid(active,out.js(:,3));
+components=out.js;
+if strcmpi(p.polarization,'unpolarized')
+    components=sqrt((abs(out.js(1:2:end,:)).^2+abs(out.js(2:2:end,:)).^2)/2);
+end
+out.jx = toGrid(active,components(:,1)); out.jy = toGrid(active,components(:,2));
+out.jz = toGrid(active,components(:,3));
 end
 
 function k = centeredBins(n)
@@ -696,6 +704,8 @@ r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
 sx=illum.sx; sy=illum.sy; js=illum.js;
 weight = r.source(r.source>0);
 r.y=r.x; r.mask_axis=xm; r.source_axis=illum.axis;
+modes=numel(sx)/numel(weight);
+weight=repelem(weight,modes)/modes;
 r.source_rays=[sx sy weight js];
 isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
 % Diagnostic of the displayed raster, independent of the diffraction orders.
@@ -772,12 +782,15 @@ batch = max(1,floor(500000/L^2));
 focus=focusSweep(p,fx,fy,r.z);
 air = zeros(L,L,nz); bulk = zeros(L,L,nz);
 for i = 1:numel(sx)
-    if separable
+    if modes==2 && mod(i,2)==0
+        spec=previousSpec;
+    elseif separable
         spec = (tx(sourceCol(i),cols).*ty(sourceRow(i),rows)).';
     else
         freq = fft2(r.mask.*exp(2i*pi*(sx(i)*xm+sy(i)*xm.')));
         spec = freq(rows+N*(cols-1));
     end
+    if modes==2, previousSpec=spec; end
     spec = spec*sqrt(weight(i));
     if strcmp(p.imaging,'scalar')
         amplitude=pupil.*spec;
@@ -1166,7 +1179,7 @@ info=struct('schema','LithoLab/2','producer',producer,'solver',r.solver, ...
     'elapsed_s',r.elapsed,'model',p.model,'full_development',logical(p.fullDevelopment), ...
     'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.bulk), ...
     'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
-    'fft_size',r.fft_size,'source_points',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
+    'fft_size',r.fft_size,'source_points',nnz(r.source),'source_modes',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
     'index_base',1,'view',key,'cursor_xyz',idx,'source_index',fields.source_index, ...
     'z_nm',fields.z_nm,'volume_axes','y,x,z','field_axes','y,x,component', ...
     'layer_axes','pupil_ray,medium','ray_order','column-major', ...
@@ -1292,7 +1305,7 @@ result = []; cursor = []; busy = false; cancelled = false; activePage=1;
 edits = struct(); captions = struct();
 sourceTypes = {'circular','annular','txt'};
 maskTypes = {'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'};
-polarizations = {'x','y','s','p','linear'};
+polarizations = {'x','y','s','p','linear','unpolarized'};
 waveData=[]; sourceData=[]; maskData=[]; sourceFile='未导入光源'; maskFile='未导入掩膜';
 panel = uipanel('Parent',fig,'Units','normalized','Position',[.012 .021 .275 .958], ...
     'BackgroundColor','white','BorderType','none');
@@ -1311,11 +1324,11 @@ end
 % Source: weights and Jones state are previewed before optical simulation.
 page=pages{1};
 label(page,[0 .925 .48 .058],'照明分布',10,ink);
-label(page,[.52 .925 .48 .058],'Jones 偏振',10,ink);
+label(page,[.52 .925 .48 .058],'偏振状态',10,ink);
 sourceKind = control(page,'popupmenu',[0 .844 .48 .08],{'圆形','环形','TXT 权重矩阵'}, ...
     'Value',2,'Tag','sourceType','Callback',@dirty);
 pol = control(page,'popupmenu',[.52 .844 .48 .08], ...
-    {'X  水平','Y  垂直','S  切向','P  径向','自定义线偏振'},'Tag','polarization','Callback',@dirty);
+    {'X  水平','Y  垂直','S  切向','P  径向','自定义线偏振','无偏振'},'Tag','polarization','Callback',@dirty);
 fieldBox(page,'wavelength','波长  / nm',0,.704);
 fieldBox(page,'Ns','光源网格  Ns',1,.704);
 fieldBox(page,'sigma_i','内环  σ in',0,.563);
@@ -1601,7 +1614,7 @@ restorePlotTarget(fig,priorFigure);
             len=max(1,numel(src.axis)/12);
             hold(sa,'on');
             dx=len*src.js(ii,1); dy=len*src.js(ii,2);
-            if vector, quiver(sa,vx(ii)-dx/2,vy(ii)-dy/2,dx,dy,0,'Color',[.17 .31 .61],'LineWidth',1); end
+            if vector && ~strcmp(config.polarization,'unpolarized'), quiver(sa,vx(ii)-dx/2,vy(ii)-dy/2,dx,dy,0,'Color',[.17 .31 .61],'LineWidth',1); end
             hold(sa,'off');
             title(sa,sprintf('光源 · %d 点',numel(vx)),'FontSize',9);
         catch
@@ -1862,6 +1875,8 @@ restorePlotTarget(fig,priorFigure);
             items(ismember(items(:,1),{'jx','jy','jz','jones_zx','tp','rp'}),:)=[];
             items{strcmp(items(:,1),'ts'),2}='04   标量透射振幅';
             items{strcmp(items(:,1),'rs'),2}='04   标量反射振幅';
+        elseif strcmp(config.polarization,'unpolarized')
+            items(2:4,2)={'01   Ex 均方根';'01   Ey 均方根';'01   Ez 均方根'};
         end
         selected=find(strcmp(items(:,1),previousKey),1);
         if isempty(selected), selected=1; end
@@ -1995,7 +2010,7 @@ restorePlotTarget(fig,priorFigure);
         px = xy(cursor(1)); py = xy(cursor(2)); pz = v.z(cursor(3));
         showImage(mainAx,xy,xy,v.xy,v.range,@(~,~) locate(mainAx,v,1));
         axis(mainAx,'image');
-        if strcmp(key,'source') && strcmp(result.params.imaging,'vector')
+        if strcmp(key,'source') && strcmp(result.params.imaging,'vector') && ~strcmp(result.params.polarization,'unpolarized')
             [yy,xx]=find(result.source>0);
             take=1:max(1,ceil(numel(xx)/240)):numel(xx);
             ind=sub2ind(size(result.source),yy(take),xx(take));

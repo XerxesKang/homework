@@ -63,6 +63,8 @@ Ez = first.bulk(:,:,3);
 disp(max(abs(Ez(:))))
 ```
 
+无偏振矢量照明时，`manifest.json` 中 `source_points` 是物理点数，`source_modes` 是其两倍。`sources.csv`、`source_rays` 和 MAT 的 Jones 矩阵按每点 X、Y 顺序成对排列，每行权重为该点的一半。`source_index` 选择其中一行。`fields.mat` 只保存一个态的示例。`jx, jy, jz` 是两个态在照明出瞳的分量均方根。
+
 光源点之间非相干。每个点的 `fields.air` 和 `fields.bulk` 均按 (y, x, Ex/Ey/Ez) 排列，已经乘过权重的平方根。分别对各点与三个分量的模平方求和，再乘 `data.air_scale` 或 `data.bulk_scale`，可恢复空间像或该深度的胶内相对光强。不要重复乘权重，也不要把不同光源点的复振幅直接相加。`fields.sp` 为有效瞳点上的加权 S/P 分量，`fields.spectrum` 是该点斜入射下未加权的中心化掩膜频谱。计算使用完整网格逆变换，与加速算法可能有浮点舍入差。
 
 ## 数组索引和物理量

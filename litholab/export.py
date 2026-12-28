@@ -27,7 +27,9 @@ def matlab_archive(file, p, data):
         if key == "jones":
             # The Python source order is row-major, MATLAB find is column-major.
             row, col = np.nonzero(data["source"])
-            value = value[np.lexsort((row, col))]
+            modes = len(value) // len(row)
+            order = np.lexsort((row, col))
+            value = value[(order[:, None] * modes + np.arange(modes)).ravel()]
         if value.ndim == 3 and key not in ("jones_ill", "jones_obj", "jones_img"):
             value = np.moveaxis(value, 0, -1)
         result[key] = value
@@ -255,7 +257,8 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "wavelength_nm": p.wavelength,
         "target_layer": p.m,
         "fft_size": data["fft_size"],
-        "source_points": len(rays),
+        "source_points": int(np.count_nonzero(data["source"])),
+        "source_modes": len(rays),
         "pupil_points": len(data["pupil_rays"]),
         "index_base": 1,
         "view": key,

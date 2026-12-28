@@ -39,7 +39,7 @@ HTML = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
 
 
 def arrows(data):
-    if data.get("imaging") == "scalar":
+    if data.get("imaging") == "scalar" or data.get("polarization") == "unpolarized":
         return []
     y, x = np.nonzero(data["source"])
     x, y = x[:: max(1, len(x) // 180)], y[:: max(1, len(y) // 180)]
@@ -153,6 +153,7 @@ class Experiment:
                             "wavelength",
                             "mag",
                             "imaging",
+                            "polarization",
                             "ez_mode",
                             "defocus",
                             "seconds",

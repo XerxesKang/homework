@@ -476,19 +476,28 @@ def source_fields(p):
         "s": phi + np.pi / 2,
         "p": phi,
     }
-    if p.polarization not in angles:
+    mixed = p.polarization == "unpolarized"
+    if mixed:
+        # Separate incoherent modes, adjacent X then Y at each source point.
+        a = np.tile([0.0, np.pi / 2], len(sx))
+        sx, sy = np.repeat(sx, 2), np.repeat(sy, 2)
+    elif p.polarization in angles:
+        a = np.broadcast_to(angles[p.polarization], sx.shape)
+    else:
         raise ValueError("未知偏振类型")
-    a = np.broadcast_to(angles[p.polarization], sx.shape)
     c, s = np.cos(a), np.sin(a)
     jones = np.stack([c, -s, s, c], axis=-1).reshape(-1, 2, 2)
     transverse = np.column_stack([jones[:, :, 0], np.zeros_like(c)])
     ill = Jones_Polar_ex(sx, sy, p.wavelength, mode=p.ez_mode)
     js = (ill @ transverse[..., None])[..., 0]
     components = np.zeros((*weights.shape, 3))
-    components[weights > 0] = js
+    components[weights > 0] = (
+        np.sqrt(np.mean(abs(js.reshape(-1, 2, 3)) ** 2, axis=1)) if mixed else js
+    )
     return (
         {
             "source": weights,
+            "polarization": p.polarization,
             "jones": jones,
             "jones_ill": ill,
             "jx": components[..., 0],
@@ -796,8 +805,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     weights = source["source"]
     # Column-major active coordinates match MATLAB find() in both archives.
     source_order = np.lexsort(np.nonzero(weights))
-    source_rays = np.column_stack((sx, sy, weights[weights > 0], js))[source_order]
-    js = js * np.sqrt(weights[weights > 0, None])
+    modes = len(js) // len(source_order)
+    source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
+    ray_weight = np.repeat(weights[weights > 0] / modes, modes)
+    source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
+    js = js * np.sqrt(ray_weight[:, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
     z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
@@ -840,11 +852,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         bulk = np.zeros((len(z), size, size))
         air = np.zeros_like(bulk)
         focus = _focus_sweep(p, fx, fy, z)
-        spectra = _spectra(mask, x, sx, sy, rows, cols)
+        spectra = _spectra(mask, x, sx[::modes], sy[::modes], rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
         for i, incident in enumerate(js):
-            spectrum = next(spectra)
+            if i % modes == 0:
+                spectrum = next(spectra)
             if p.imaging == "scalar":
                 amplitude = pupil * spectrum * incident[0]
                 for start in range(0, len(z), batch):
@@ -1249,7 +1262,9 @@ def matlab_archive(file, p, data):
         if key == "jones":
             # The Python source order is row-major, MATLAB find is column-major.
             row, col = np.nonzero(data["source"])
-            value = value[np.lexsort((row, col))]
+            modes = len(value) // len(row)
+            order = np.lexsort((row, col))
+            value = value[(order[:, None] * modes + np.arange(modes)).ravel()]
         if value.ndim == 3 and key not in ("jones_ill", "jones_obj", "jones_img"):
             value = np.moveaxis(value, 0, -1)
         result[key] = value
@@ -1477,7 +1492,8 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "wavelength_nm": p.wavelength,
         "target_layer": p.m,
         "fft_size": data["fft_size"],
-        "source_points": len(rays),
+        "source_points": int(np.count_nonzero(data["source"])),
+        "source_modes": len(rays),
         "pupil_points": len(data["pupil_rays"]),
         "index_base": 1,
         "view": key,
@@ -1765,7 +1781,7 @@ const lut=Array.from({length:256},(_,j)=>{
 let presets, result, stage=5, requestId=0, slice, busy=false, changed=false;
 const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
- ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
+ ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
@@ -1775,7 +1791,7 @@ const choices={
  ez_mode:{A:'A · SPK',B:'B · SP'},
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
- polarization:{x:'X · 水平',y:'Y · 垂直',s:'S · 切向',p:'P · 径向',linear:'自定义角度'},
+ polarization:{x:'X · 水平',y:'Y · 垂直',s:'S · 切向',p:'P · 径向',linear:'自定义角度',unpolarized:'无偏振'},
  mask_type:{denseLines:'一维密集线',isolatedLine:'一维孤立线',isolatedHole:'二维孤立孔',denseHoles:'二维密集孔',custom:'自定义矩形组合',txt:'TXT 振幅矩阵'}
 };
 const entry=k=>$('p_'+k);
@@ -2021,6 +2037,8 @@ const scalarMetrics=[
  {ts:'标量透射振幅',rs:'标量反射振幅',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'}
 ];
 function metrics(i){
+ if(i===0&&result?.settings.imaging==='vector'&&result.settings.polarization==='unpolarized')
+  return {source:'光源权重',jx:'Ex 均方根',jy:'Ey 均方根',jz:'Ez 均方根'};
  return (result?.settings.imaging==='scalar'&&scalarMetrics[i])||stages[i][1];
 }
 function updateMetrics(i){
@@ -2290,7 +2308,7 @@ async function render(){
   const limited=!result.settings.full_development;
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
-  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
   $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
@@ -2331,7 +2349,7 @@ json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5
 
 
 def arrows(data):
-    if data.get("imaging") == "scalar":
+    if data.get("imaging") == "scalar" or data.get("polarization") == "unpolarized":
         return []
     y, x = np.nonzero(data["source"])
     x, y = x[:: max(1, len(x) // 180)], y[:: max(1, len(y) // 180)]
@@ -2445,6 +2463,7 @@ class Experiment:
                             "wavelength",
                             "mag",
                             "imaging",
+                            "polarization",
                             "ez_mode",
                             "defocus",
                             "seconds",

@@ -141,6 +141,7 @@ disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testRepeatedSections();
 testClearField();
+testUnpolarized();
 testEzModes();
 testAbbe();
 testFeatures();
@@ -311,6 +312,30 @@ for kind={'isolatedHole','denseLines','denseHoles'}
     end
 end
 disp('PASS   three SPK/SP matrices and global longitudinal fields');
+end
+
+function testUnpolarized()
+p=LithoLab('defaults'); p.N=32; p.Ns=5; p.dz=200; p.fullDevelopment=false;
+for kind={'denseLines','isolatedHole','denseHoles'}
+    p.maskType=kind{1};
+    if strcmp(p.maskType,'isolatedHole'), p.ez_mode='B'; else, p.ez_mode='A'; end
+    p.polarization='x'; x=LithoLab('simulate',p);
+    p.polarization='y'; y=LithoLab('simulate',p,x);
+    p.polarization='unpolarized'; r=LithoLab('simulate',p,y);
+    for name={'air','air3d','bulk','bulk_edges'}
+        k=name{1}; near(r.(k),(x.(k)+y.(k))/2,1e-12);
+    end
+    near(sum(r.source_rays(:,3)),1,1e-12);
+    near(r.source_rays(1:2:end,4:6),x.source_rays(:,4:6),1e-12);
+    near(r.source_rays(2:2:end,4:6),y.source_rays(:,4:6),1e-12);
+    total=zeros(p.N);
+    for j=1:size(r.source_rays,1)
+        f=LithoLab('fields',r,j,1);
+        total=total+sum(abs(f.bulk).^2,3);
+    end
+    near(total*r.bulk_scale,r.bulk(:,:,1),1e-12);
+end
+disp('PASS   unpolarized X/Y mixture and field reconstruction');
 end
 
 function testClearField()
