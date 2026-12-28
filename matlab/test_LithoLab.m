@@ -157,6 +157,8 @@ cleanup = onCleanup(@() set(0,'DefaultFigureVisible',prev)); %#ok<NASGU>
 set(0,'DefaultFigureVisible','off');
 fig = LithoLab();
 finish = onCleanup(@() close(fig)); %#ok<NASGU>
+assert(strcmp(get(fig,'HandleVisibility'),'off') && strcmp(get(fig,'WindowStyle'),'normal'));
+waitForRun(fig);
 assert(~isempty(getappdata(fig,'cursor')),'GUI preview failed');
 control = @(key) findobj(fig,'Tag',key);
 for mode=1:2
@@ -198,6 +200,7 @@ choose(control('maskType'),4);
 choose(control('fullDevelopment'),0);
 set(control('seconds'),'String','0');
 feval(get(control('run'),'Callback'),[],[]);
+waitForRun(fig);
 r = getappdata(fig,'result');
 assert(strcmp(r.params.model,'ENHANCED MACK'));
 assert(r.params.seconds==0 && all(r.height(:)==700) && ~r.params.fullDevelopment);
@@ -205,6 +208,15 @@ assert(strcmp(r.params.maskType,'denseHoles') && strcmp(r.params.polarization,'s
 assert(r.params.waveRotation==37 && isfield(r,'hole_orders'));
 choose(control('stage'),find(strcmp(items(:,1),'arrival')));
 disp('PASS   GUI stages, surface angles, sliders and parameter recomputation');
+end
+
+function waitForRun(fig)
+started=tic;
+button=findall(fig,'Tag','run');
+while strcmp(get(button,'Enable'),'off')
+    assert(toc(started)<180,'GUI simulation timed out');
+    pause(.05);
+end
 end
 
 function choose(h,value)

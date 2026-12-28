@@ -16,6 +16,8 @@ Python 与 MATLAB 默认使用无限长密集线。线长 `length=0` 启用一�
 
 ## MATLAB 版
 
+MATLAB 工作台默认保留在普通 `close all` 之后。使用 `app = LithoLab();` 启动后可用 `close(app)` 单独关闭。在支持 `backgroundPool` 的 MATLAB 中，预览和仿真在后台执行，命令行可继续使用。
+
 下载 [LithoLab.m](matlab/LithoLab.m)，将 MATLAB 当前目录切换到文件所在目录，输入 `LithoLab` 即可打开中文 GUI。支持圆形与环形照明、TXT 光源及掩膜导入、X/Y/S/P 偏振、六类掩膜、37 项 Zernike 像差、限时显影、三视图和 MAT 导出。另有可选的 C++ MEX 显影加速。
 
 [MATLAB 使用说明与测试](matlab/README.md) · [三视图截图](docs/matlab-preview.png)

@@ -1139,12 +1139,36 @@ fprintf(fid,[repmat('%.17g ',1,size(a,2)-1) '%.17g\n'],a.');
 assert(isempty(ferror(fid)),'写入 TXT 失败');
 end
 
+function r = backgroundSimulation(config,previous,queue)
+% Keep graphics handles and the nested GUI workspace on the client.
+if isempty(queue)
+    r=simulate(config,previous);
+else
+    r=simulate(config,previous,@(msg,fraction) send(queue,{msg,fraction}));
+end
+end
+
+function restorePlotTarget(fig,previous)
+% Octave may select the workbench even with HandleVisibility off.
+if isequal(get(0,'CurrentFigure'),fig)
+    if isempty(previous) || ~isgraphics(previous) || isequal(previous,fig)
+        previous=[];
+    end
+    set(0,'CurrentFigure',previous);
+end
+end
+
 function fig = workbench()
 bg = [0.946 0.96 0.986]; ink = [0.082 0.145 0.26]; blue = [0.12 0.31 0.74];
 muted = [.32 .39 .52]; pale = [.89 .93 1];
+priorFigure=get(0,'CurrentFigure');
 fig = figure('Name','Litho Lab  ·  计算光刻','NumberTitle','off', ...
     'Units','normalized','Position',[0.03 0.06 0.94 0.87], ...
-    'MenuBar','none','ToolBar','none','Color',bg,'Tag','LithoLab');
+    'MenuBar','none','ToolBar','none','Color',bg,'Tag','LithoLab', ...
+    'WindowStyle','normal','HandleVisibility','off', ...
+    'CloseRequestFcn',@(src,~) delete(src));
+job=[]; queue=[]; controls=[];
+set(fig,'DeleteFcn',@discardJob);
 items = stages(); initial = defaults(false);
 result = []; cursor = []; busy = false; cancelled = false; activePage=1;
 edits = struct(); captions = struct();
@@ -1314,6 +1338,7 @@ resources=control(fig,'text',[.31 .007 .675 .043],'','Tag','resources', ...
 if isprop(fig,'WindowKeyReleaseFcn'), set(fig,'WindowKeyReleaseFcn',@dirty); end
 selectPage(1);
 runModel();
+restorePlotTarget(fig,priorFigure);
 
     function h = control(parent,style,rect,label,varargin)
         h = uicontrol('Parent',parent,'Style',style,'Units','normalized', ...
@@ -1399,6 +1424,7 @@ runModel();
     end
 
     function refreshForm()
+        previousPlot=get(0,'CurrentFigure');
         config=readForm();
         ns=get(sourceKind,'Value'); kind=get(maskKind,'Value');
         toggleFields({'Ns','sigma_o'},ns~=3);
@@ -1460,6 +1486,7 @@ runModel();
         catch
             cla(ma); axis(ma,'off'); title(ma,'请检查掩膜','FontSize',9);
         end
+        restorePlotTarget(fig,previousPlot);
     end
 
     function updateSize(config)
@@ -1613,16 +1640,36 @@ runModel();
         dirty();
     end
 
+    function discardJob(varargin)
+        if ~isempty(queue), delete(queue); queue=[]; end
+        if ~isempty(job)
+            pending=job; job=[];
+            cancel(pending);
+        end
+    end
+
+    function receiveProgress(update)
+        if isgraphics(fig) && busy && ~cancelled
+            set(status,'String',sprintf('%3.0f%%    %s',100*update{2},update{1}));
+        end
+    end
+
     function stopModel(varargin)
         cancelled=true;
         set(stopButton,'Enable','off');
         set(status,'String','正在中止…');
+        if ~isempty(job)
+            discardJob();
+            set(status,'String','仿真已中止');
+            unlockForm();
+        end
     end
 
     function showProgress(msg,fraction)
         if ~ishandle(fig), error('LithoLab:closed','窗口已关闭'); end
         set(status,'String',sprintf('%3.0f%%    %s',100*fraction,msg));
         drawnow;
+        if ~isgraphics(fig), error('LithoLab:closed','窗口已关闭'); end
         if cancelled, error('LithoLab:cancelled','仿真已中止'); end
     end
 
@@ -1638,23 +1685,69 @@ runModel();
         try
             config = readForm();
             showProgress('准备计算',0);
-            result = simulate(config,result,@showProgress);
-            if ~ishandle(fig), return; end
-            setappdata(fig,'result',result);
-            cursor = [];
-            redraw();
-            if config.fullDevelopment, scope='全量'; else, scope=sprintf('限时 %.5g s',config.seconds); end
-            set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %s    ·    %.3f s', ...
-                config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
-        catch err
-            if ~ishandle(fig), return; end
-            if strcmp(err.identifier,'LithoLab:cancelled')
-                set(status,'String','仿真已中止');
-            else
-                set(status,'String',['运行失败 · ' err.message]);
-                warning('LithoLab:run','%s',err.message);
+            if exist('backgroundPool','file') || exist('backgroundPool','builtin')
+                try
+                    if exist('parallel.pool.DataQueue','class')
+                        try
+                            queue=parallel.pool.DataQueue;
+                            afterEach(queue,@receiveProgress);
+                        catch
+                            % Background execution also works without progress messages.
+                            queue=[];
+                        end
+                    end
+                    job=parfeval(backgroundPool,@backgroundSimulation,1,config,result,queue);
+                    afterEach(job,@finishJob,0,'PassFuture',true);
+                    return
+                catch setupError
+                    discardJob();
+                    warning('LithoLab:background','后台不可用，改用前台计算。%s',setupError.message);
+                end
             end
+            next=simulate(config,result,@showProgress);
+            publish(next);
+        catch err
+            reportFailure(err);
         end
+        unlockForm();
+    end
+
+    function finishJob(done)
+        if ~isgraphics(fig) || isempty(job) || ~isequal(done,job), return; end
+        job=[];
+        if ~isempty(queue), delete(queue); queue=[]; end
+        try
+            publish(fetchOutputs(done));
+        catch err
+            reportFailure(err);
+        end
+        unlockForm();
+    end
+
+    function publish(next)
+        if ~isgraphics(fig), return; end
+        result=next;
+        config=result.params;
+        setappdata(fig,'result',result);
+        cursor = [];
+        redraw();
+        if config.fullDevelopment, scope='全量'; else, scope=sprintf('限时 %.5g s',config.seconds); end
+        set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %s    ·    %.3f s', ...
+            config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
+    end
+
+    function reportFailure(err)
+        if ~isgraphics(fig), return; end
+        if strcmp(err.identifier,'LithoLab:cancelled')
+            set(status,'String','仿真已中止');
+        else
+            set(status,'String',['运行失败 · ' err.message]);
+            warning('LithoLab:run','%s',err.message);
+        end
+    end
+
+    function unlockForm()
+        if ~isgraphics(fig), return; end
         set(controls,'Enable','on'); set(stopButton,'Enable','off');
         set(zTable,'ColumnEditable',true);
         set(rectTable,'ColumnEditable',true(1,5));
@@ -1736,6 +1829,7 @@ runModel();
     end
 
     function redraw(varargin)
+        previousPlot=get(0,'CurrentFigure');
         if isempty(result), return; end
         j = get(selector,'Value'); key = items{j,1}; unit = items{j,3};
         if isempty(cursor)
@@ -1801,6 +1895,7 @@ runModel();
             profile(bottomAx,xy,v.yz,py,'Y',v.unit,unit,px,'X');
         end
         setappdata(fig,'cursor',cursor);
+        restorePlotTarget(fig,previousPlot);
     end
 end
 

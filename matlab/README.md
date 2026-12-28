@@ -6,7 +6,21 @@
 LithoLab
 ```
 
-建议使用 MATLAB R2020b 或更新版本，保留 UTF-8 编码。基础计算使用 MATLAB 自带函数，无需 Python、附加工具箱或编译器。界面初始化时会先计算一次快速预览。需要调试单个步骤时，可在文件中的局部函数内设断点。
+建议使用 MATLAB R2020b 或更新版本，保留 UTF-8 编码。基础计算使用 MATLAB 自带函数，无需 Python、附加工具箱或编译器。界面初始化时会自动运行快速预览。需要调试单个步骤时，可在文件中的局部函数内设断点。
+
+MATLAB R2021b 及以上版本在可用时通过 `backgroundPool` 执行启动预览和后续仿真，命令行可继续运行其他脚本。较旧版本、GNU Octave 或后台任务提交失败时使用同步计算。直接调用 `LithoLab('simulate',p)` 仍同步返回结果。
+
+窗口使用普通非模态模式并隐藏图形句柄。默认设置下，`close all` 保留工作台，`plot` 也不会覆盖其图像。关闭窗口时会取消该窗口尚未完成的后台任务。
+
+```matlab
+app = LithoLab();
+figure; plot(1:10);
+close all             % 关闭普通图窗，保留工作台
+assert(isgraphics(app))
+close(app)            % 或直接点击工作台右上角关闭按钮
+```
+
+`close all hidden` 或显式删除窗口仍可关闭工作台。
 
 ![GNU Octave Qt 下的 MATLAB 版三视图](../docs/matlab-preview.png)
 
