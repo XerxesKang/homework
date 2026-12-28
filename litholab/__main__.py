@@ -149,6 +149,7 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
+                            "ez_mode",
                             "defocus",
                             "seconds",
                             "full_development",

@@ -140,6 +140,7 @@ disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testRepeatedSections();
 testClearField();
+testEzModes();
 testFeatures();
 testLargeSettings();
 testSourceGrid();
@@ -249,6 +250,27 @@ end
 near(air*r.air_scale,r.air,1e-12);
 near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
+end
+
+function testEzModes()
+p=LithoLab('defaults'); p.N=48; p.dz=350; p.fullDevelopment=false;
+p.films=[1 0 0;1 0 700;1 0 0];
+for kind={'isolatedHole','denseLines','denseHoles'}
+    p.maskType=kind{1}; p.ez_mode='A';
+    a=LithoLab('simulate',p);
+    p.ez_mode='B'; b=LithoLab('simulate',p,a);
+    near(b.air,b.bulk(:,:,1),1e-12);
+    assert(isequal(a.bulk,b.bulk) && max(abs(a.air(:)-b.air(:)))>1e-6);
+    total=zeros(p.N); longitudinal=0;
+    for i=1:size(b.source_rays,1)
+        f=LithoLab('fields',b,i,1);
+        total=total+sum(abs(f.air).^2,3);
+        longitudinal=longitudinal+sum(sum(abs(f.air(:,:,3)).^2));
+    end
+    near(total,b.air,1e-12);
+    assert(longitudinal>0);
+end
+disp('PASS   local pupil Ez A/B and global longitudinal fields');
 end
 
 function testClearField()

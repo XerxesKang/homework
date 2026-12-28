@@ -77,6 +77,26 @@ class Inputs(unittest.TestCase):
         exp.start(exp.initial)
         self.assertEqual(exp.status["state"], "done")
 
+    def test_local_ez_ab(self):
+        for kind in ("isolatedHole", "denseLines", "denseHoles"):
+            p = Settings(
+                N=48, dz=350, mask_type=kind, full_development=False,
+                films=((1, 0, 0), (1, 0, 700), (1, 0, 0)),
+            )
+            a = simulate(p)
+            b = simulate(replace(p, ez_mode="B"), previous=(p, a))
+            assert_array_equal(a["bulk"], b["bulk"])
+            self.assertGreater(abs(a["air"] - b["air"]).max(), 1e-6)
+            assert_allclose(b["air"], b["bulk"][0], atol=1e-12)
+            total = np.zeros_like(b["air"])
+            longitudinal = 0
+            for i in range(len(b["source_rays"])):
+                field = ray_fields(b, i + 1, 1)["air"]
+                total += np.sum(abs(field)**2, axis=2)
+                longitudinal += np.sum(abs(field[:, :, 2])**2)
+            self.assertGreater(longitudinal, 0)
+            assert_allclose(total, b["air"], atol=1e-12)
+
     def test_air_sweep(self):
         for kind in ("denseLines", "denseHoles", "isolatedHole"):
             p = Settings(N=33, Ns=5, dx=60, dz=300, defocus=-110, mask_type=kind)

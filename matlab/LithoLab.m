@@ -67,6 +67,7 @@ p.r_base = 1; p.k_enh = 114.6; p.k_inh = 1/0.036-1; p.inhibition = 2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
 p.fullDevelopment = true;
+p.ez_mode = 'A';  % A keeps local Ez, B projects onto the transverse pupil plane.
 p.waveData = [];
 p.zernike = zeros(37,1);
 p.sourceType = 'annular'; p.sourceData = []; p.polarization = 'linear';
@@ -79,12 +80,13 @@ p.useMex = true;  % optional compiled FMM, automatic MATLAB fallback
 end
 
 function validate(p)
+assert(any(strcmp(p.ez_mode,{'A','B'})),'光瞳局部 Ez 版本须为 A 或 B');
 assert(p.r_base>0 && p.k_enh>=0 && p.k_inh>=0 && p.inhibition>0 && ...
     (~strcmp(p.model,'MACK') || p.exponent>1),'检查显影参数，MACK 指数须大于 1');
 names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
-    if any(strcmp(key,{'model','films','zernike','waveData','sourceType','sourceData','polarization', ...
+    if any(strcmp(key,{'ez_mode','model','films','zernike','waveData','sourceType','sourceData','polarization', ...
             'maskType','rectangles','maskData'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
@@ -111,20 +113,24 @@ assert(isnumeric(f) && isreal(f) && size(f,2)==3 && size(f,1)>=2 && ...
 end
 
 function r = simulate(p, previous, progress)
+if ~isfield(p,'ez_mode'), p.ez_mode='A'; end
 if nargin<2, previous = []; end
 if nargin<3, progress = @(text,percent) []; end
 start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
-    'defocus','waveRotation','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
+    'ez_mode','defocus','waveRotation','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
     'sourceType','sourceData','polarization','maskType','cd','holeX','holeY','pitchX', ...
     'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
 exposure = [optical {'dose','C'}];
 bake = [exposure {'diffusion'}];
 kinetics = [bake {'model','r_base','k_enh','k_inh','inhibition','r_max','r_min','threshold','exponent','notch','S','useMex'}];
 old = [];
-if ~isempty(previous), old = previous.params; end
+if ~isempty(previous)
+    old = previous.params;
+    if ~isfield(old,'ez_mode'), old.ez_mode='A'; end
+end
 reuse = @(keys) ~isempty(old) && all(cellfun(@(k) isequal(old.(k),p.(k)),keys));
 if reuse(optical)
     r = previous;
@@ -485,6 +491,12 @@ else
 end
 end
 
+function projected=projectAir(img,field,p)
+% Project only in the local pupil frame. Global Ez is recovered by rotation.
+if isfield(p,'ez_mode') && strcmp(p.ez_mode,'B'), field(:,3)=0; end
+projected=rotateRays(img,field,false);
+end
+
 function phase=focusSweep(p,img,z)
 % The pupil already contains p.defocus at the top surface.
 ci=reshape(img(3,3,:),[],1);
@@ -543,7 +555,7 @@ for i=1:nr
     fx=f(keep,1); fy=f(keep,2);
     [obj,img,pupil,fs,fp]=opticalBasis(p,fx,fy);
     field=rotateRays(obj,ray(4:6),true).*(pupil.*coeff(idx)*sqrt(ray(3)));
-    air=rotateRays(img,field,false);
+    air=projectAir(img,field,p);
     phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
     sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
     film=[fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m),fs.r(:,m),fp.r(:,m)];
@@ -716,7 +728,7 @@ for i = 1:numel(sx)
     end
     spec = spec*sqrt(weight(i));
     field = rotateRays(obj,js(i,:),true).*(pupil.*spec);
-    projected = rotateRays(img,field,false);
+    projected = projectAir(img,field,p);
     ps = -sn.*field(:,1)+c.*field(:,2);
     pp = -c.*field(:,1)-sn.*field(:,2);
     for start = 1:batch:nz
@@ -759,7 +771,7 @@ fields.spectrum=fftshift(fft2(r.mask.*exp(2i*pi*(ray(1)*x+ray(2)*x.'))));
 ap=logical(r.aperture);
 spec=fields.spectrum(ap)*sqrt(ray(3));
 field=rotateRays(r.jones_obj,ray(4:6),true).*(spec.*r.pupil(ap));
-fields.air=spatialField(ap,rotateRays(r.jones_img,field,false));
+fields.air=spatialField(ap,projectAir(r.jones_img,field,r.params));
 phi=atan2(r.pupil_rays(:,2),r.pupil_rays(:,1));
 sn=sin(phi); c=cos(phi);
 ps=-sn.*field(:,1)+c.*field(:,2);
@@ -1279,6 +1291,9 @@ end
 % Objective: coefficient names include radial order and azimuthal sign.
 page=pages{3};
 fieldBox(page,'mag','缩小倍率',0,.856);
+label(page,[.52 .925 .48 .052],'光瞳局部 Ez',9,muted);
+ezBox=control(page,'popupmenu',[.52 .856 .48 .069],{'A · 保留','B · 置零'}, ...
+    'Tag','ez_mode','Callback',@dirty);
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
 fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
 control(page,'pushbutton',[.62 .608 .38 .065],'清零 Z1–Z37','Callback',@clearWave);
@@ -1397,6 +1412,8 @@ restorePlotTarget(fig,priorFigure);
         for ii=1:numel(keys)
             config.(keys{ii})=str2double(get(edits.(keys{ii}),'String'));
         end
+        modesEz='AB';
+        config.ez_mode=modesEz(get(ezBox,'Value'));
         config.model=models{get(modelBox,'Value')};
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
@@ -1907,6 +1924,9 @@ restorePlotTarget(fig,priorFigure);
         end
         if strcmp(key,'air3d')
             unit=sprintf('%s · 离焦 %.5g nm',unit,result.air_defocus(cursor(3)));
+        end
+        if any(strcmp(key,{'air','air3d'}))
+            unit=[unit ' · Ez ' result.params.ez_mode];
         end
         title(mainAx,['XY    ' items{j,2} '   (' unit ')'],'Interpreter','none');
         imagesc(scaleAx,linspace(0,1,256));

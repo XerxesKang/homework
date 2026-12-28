@@ -66,6 +66,7 @@ class Settings:
     rectangles: tuple = ((0, 0, 3200, 800, 1), (0, 0, 800, 3200, 1))
     wave_data: tuple = ()
     zernike: tuple = (0.0,) * 37
+    ez_mode: str = "A"
 
     def __post_init__(self):
         # Freeze imported arrays so equality-based cache keys remain stable.
@@ -76,6 +77,8 @@ class Settings:
         object.__setattr__(self, "zernike", tuple(map(float, self.zernike)))
 
     def validate(self):
+        if self.ez_mode not in ("A", "B"):
+            raise ValueError("光瞳局部 Ez 版本须为 A 或 B")
         for name, value in vars(self).items():
             if name in ("full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
@@ -86,6 +89,7 @@ class Settings:
                 "source_data",
                 "source_type",
                 "model",
+                "ez_mode",
                 "mask_data",
                 "wave_data",
                 "mask_type",
@@ -553,6 +557,14 @@ def _basis(p, fx, fy):
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
+def _project_air(img, field, mode):
+    """Apply the optional transverse projection before the exit rotation."""
+    if mode == "B":
+        field = field.copy()
+        field[:, 2] = 0
+    return np.einsum("fij,fj->if", img, field)
+
+
 def _focus_sweep(p, img, z):
     """Extra pupil phase relative to the configured surface defocus."""
     slope = p.films[0][0] * (1 - img[:, 2, 2]) / p.wavelength
@@ -624,7 +636,7 @@ def _order_image(p, rays, z, progress, uniform=None):
             np.einsum("fji,j->fi", obj, incident)
             * (pupil * coeff[k] * np.sqrt(weight))[:, None]
         )
-        air = np.einsum("fij,fj->if", img, field)
+        air = _project_air(img, field, p.ez_mode)
         px, py = field[:, :2].T
         sn, c = np.sin(phi), np.cos(phi)
         sp = np.array([-sn * px + c * py, -c * px - sn * py])
@@ -758,7 +770,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         for i, incident in enumerate(js):
             spectrum = next(spectra)
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
-            projected = np.einsum("fij,fj->if", img, field)
+            projected = _project_air(img, field, p.ez_mode)
             px, py = field[:, :2].T
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             # Bound memory of frequency and spatial arrays for large depth stacks.
@@ -810,6 +822,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "wave_import": grid(imported),
         "wave_defocus": grid(defocus),
         "apodization": grid(apodization),
+        "ez_mode": p.ez_mode,
         "air_scale": n[0],
         "bulk_scale": abs(n[m] + 1j * k[m]),
         "interface_rs": s.interface_r.T[order],
@@ -879,7 +892,8 @@ def ray_fields(data, source_index=None, z_index=None):
     img = data["jones_img"].reshape(3, 3, -1)
     amplitude = spectrum[idx] * np.sqrt(weight) * data["pupil"][idx]
     field = np.einsum("jif,j->if", obj, incident) * amplitude
-    projected = np.einsum("ijf,jf->if", img, field)
+    mode = np.asarray(data.get("ez_mode", "A")).item()
+    projected = _project_air(np.moveaxis(img, -1, 0), field.T, mode)
     fx, fy = np.reshape(data["pupil_rays"], (-1, 2)).T
     phi = np.arctan2(fy, fx)
     c, sn = np.cos(phi), np.sin(phi)
