@@ -124,8 +124,7 @@ def text_views(p, data, key, depth, column, row):
         raise ValueError("无效视图或深度")
     coord, unit = data["x"], "nm"
     if key in SOURCE_KEYS:
-        n = len(data["source"])
-        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
+        coord, unit = data["source_axis"], "sigma"
     elif key in PUPIL_KEYS:
         radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
         coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
@@ -252,7 +251,7 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "unknown_arrival": "Inf",
         "grid_yxz": [p.N, p.N, len(data["z"])],
         "dx_nm": p.dx,
-        "dz_nm": data["z"][1],
+        "dz_nm": data["z"][1] - data["z"][0],
         "wavelength_nm": p.wavelength,
         "target_layer": p.m,
         "fft_size": data["fft_size"],

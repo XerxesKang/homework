@@ -96,7 +96,7 @@ class Inputs(unittest.TestCase):
             assert_array_equal(a["pupil"], b["pupil"])
             assert_array_equal(a["bulk"], b["bulk"])
             self.assertGreater(abs(a["air"] - b["air"]).max(), 1e-6)
-            assert_allclose(b["air"], b["bulk"][0], atol=1e-12)
+            assert_allclose(b["air"], b["bulk_edges"][0], atol=1e-12)
             for result in (a, b):
                 total = np.zeros_like(result["air"])
                 longitudinal = 0
@@ -150,9 +150,10 @@ class Inputs(unittest.TestCase):
         for kind in ("denseLines", "denseHoles", "isolatedHole"):
             p = Settings(N=33, Ns=5, dx=60, dz=300, defocus=-110, mask_type=kind)
             r = aerial_bulk(p)
-            assert_array_equal(r["air3d"][0], r["air"])
+            assert_allclose(r["z"], (np.arange(3) + 0.5) * 700 / 3)
+            assert_allclose(r["source_axis"], [-0.8, -0.4, 0, 0.4, 0.8])
             assert_array_equal(r["air_defocus"], p.defocus + r["z"])
-            for i in (1, -1):
+            for i in (0, 1, -1):
                 ref = aerial_bulk(replace(p, defocus=float(p.defocus + r["z"][i])))
                 assert_allclose(r["air3d"][i], ref["air"], atol=1e-12)
             self.assertGreater(np.ptp(r["air3d"], axis=0).max(), 1e-6)
@@ -171,12 +172,14 @@ class Inputs(unittest.TestCase):
         r = simulate(p)
         self.assertEqual(r["layer_theta"].shape[1], 34)
         self.assertTrue(np.isfinite(r["peb"]).all())
-        self.assertEqual(len(r["z"]), 176)
+        self.assertEqual(len(r["z"]), 175)
         self.assertEqual(len(simulate(replace(p, dz=800))["z"]), 2)
         live = preview(replace(p, defocus=250))
         self.assertEqual(live["slices"], len(r["z"]))
         self.assertGreater(live["wave_range"][1], 0.3)
-        self.assertAlmostEqual(live["volume_mib"], 9**2 * 176 * 49 / 1024**2)
+        self.assertAlmostEqual(
+            live["volume_mib"], 9**2 * (175 * 49 + 176 * 41) / 1024**2
+        )
         self.assertGreater(np.max(live["amplitude"]), 1)
 
     def test_source_grid_parity_and_size(self):
@@ -200,7 +203,7 @@ class Inputs(unittest.TestCase):
         r = aerial_bulk(replace(p, zernike=[0.1] + [0] * 36))
         x, y = np.meshgrid(*([r["frequency"] * p.wavelength / p.NA] * 2))
         inside = abs(r["pupil"]) > 0
-        expected = 0.1 + 0.02 * x + 0.04 * y
+        expected = 0.1 + 0.02 * np.clip(1.5 * x, -1, 1) + 0.04 * np.clip(1.5 * y, -1, 1)
         assert_allclose(r["wavefront"][inside], expected[inside], atol=1e-14)
         assert_array_equal(r["wavefront"][~inside], 0)
         for bad in ("1 2", "NaN", "1 2\n3"):
@@ -281,7 +284,11 @@ class Inputs(unittest.TestCase):
         )
         r = aerial_bulk(p)
         y = r["frequency"][:, None] * p.wavelength / p.NA
-        assert_allclose(r["wavefront"], 0.07 * y * r["aperture"], atol=1e-14)
+        assert_allclose(
+            r["wavefront"],
+            (0.04 * y + 0.03 * np.clip(2 * y, -1, 1)) * r["aperture"],
+            atol=1e-14,
+        )
         ref = aerial_bulk(replace(p, mask_type="txt", mask_data=r["mask"]), dense=True)
         for key in ["air", "bulk"]:
             assert_allclose(r[key], ref[key], atol=1e-12)
@@ -497,7 +504,7 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 27456)
+                self.assertEqual(reached.sum(), 19468)
                 assert_allclose(cut["height"], full["height"], atol=0.414)
             if not seconds:
                 assert_allclose(cut["height"], 700)

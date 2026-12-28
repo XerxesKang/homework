@@ -28,7 +28,7 @@ disp('PASS   Jones, Snell, Fresnel, absorption and energy balance');
 p.useMex = false;
 r = LithoLab('simulate',p);
 assert(isequal(r.x,((1:p.N)-(p.N+1)/2)*p.dx) && r.frequency(p.N/2+1)==0);
-assert(nnz(r.source)==28 && isequal(size(r.bulk),[96 96 36]));
+assert(nnz(r.source)==16 && isequal(size(r.bulk),[96 96 35]));
 folder=tempname;
 path=LithoLab('exportmat',r,fullfile(folder,'run'));
 saved=load(path,'data');
@@ -66,18 +66,18 @@ for model={'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'}
     assert(all(diff(curve)>0));
 end
 % Baseline from Python litholab.process.simulate(Settings()).
-near(max(r.air(:)),0.7067731893335658,1e-12);
-near(max(r.bulk(:)),0.5420460565426387,1e-12);
-near(max(r.arrival(:)),19404.551863997418,1e-5);
-near(r.air3d(:,:,1),r.air,0);
+near(max(r.air(:)),0.6849845679724151,1e-12);
+near(max(r.bulk(:)),0.5308690561579409,1e-12);
+near(max(r.arrival(:)),19147.198852104204,1e-5);
+near(r.z,10:20:690,0); near(r.source_axis,(-8:2:8)/9,0);
 near(r.air_defocus,p.defocus+r.z,0);
 q=p; q.defocus=p.defocus+r.z(end);
 shifted=LithoLab('simulate',q);
 near(r.air3d(:,:,end),shifted.air,1e-11);
 near(r.latent,exp(-p.C*p.dose*r.bulk),1e-13);
-near(mean(mean(mean(r.peb))),mean(mean(mean(r.latent))),1e-13);
+near(mean([r.peb(:);r.peb_edges(:)]),mean([r.latent(:);r.latent_edges(:)]),1e-13);
 assert(all(isfinite(r.arrival(:))));
-near(min(r.height(:)),72.29429228653714,1e-5);
+near(min(r.height(:)),42.83269052855735,1e-5);
 v = LithoLab('views',r,'bulk',[22 30 9]);
 near(v.xy,r.bulk(:,:,9),0);
 near(v.xz,squeeze(r.bulk(30,:,:)).',0);
@@ -236,7 +236,7 @@ p.waveData=[-.03 .03;-.03 .03]; p.zernike(2)=.04;
 r=LithoLab('simulate',p);
 p.waveRotation=90;
 r=LithoLab('simulate',p,r);
-near(r.wavefront,.07*r.frequency(:)*p.wavelength/p.NA.*r.aperture,1e-14);
+near(r.wavefront,(.04*r.frequency(:)*p.wavelength/p.NA+.03*max(-1,min(1,2*r.frequency(:)*p.wavelength/p.NA))).*r.aperture,1e-14);
 q=p; q.maskType='txt'; q.maskData=r.mask; q.dense=true;
 ref=LithoLab('simulate',q);
 near(r.air,ref.air,1e-12); near(r.bulk,ref.bulk,1e-12);
@@ -296,7 +296,7 @@ for kind={'isolatedHole','denseLines','denseHoles'}
         near(reshape(sum(ja(:,3,:).^2,1),[],1),ones(size(ja,3),1),1e-12);
     end
     assert(isequal(a.pupil,b.pupil) && isequal(a.source_rays,b.source_rays));
-    near(b.air,b.bulk(:,:,1),1e-12);
+    near(b.air,b.bulk_edges(:,:,1),1e-12);
     assert(isequal(a.bulk,b.bulk) && max(abs(a.air(:)-b.air(:)))>1e-6);
     for item={a,b}
         data=item{1};
@@ -316,7 +316,7 @@ end
 function testClearField()
 p=LithoLab('defaults'); p.maskType='txt'; p.maskData=ones(2);
 r=LithoLab('simulate',p);
-near(r.bulk(:,:,1),1.021274361789677*ones(p.N),1e-12);
+near(r.bulk(:,:,1),1.0325602860862428*ones(p.N),1e-12);
 total=zeros(p.N);
 for i=1:size(r.source_rays,1)
     f=LithoLab('fields',r,i,1);
@@ -326,7 +326,8 @@ near(total,r.bulk(:,:,1),1e-12);
 p.Ns=1; p.sigma_i=0; p.dz=365/6;
 p.films=[1 0 0;1.5 0 365/3;1 0 0];
 r=LithoLab('simulate',p);
-near(reshape(r.bulk(1,1,:),1,[]),[1.5 2/3 1.5],1e-12);
+near(reshape(r.bulk(1,1,:),1,[]),[13/12 13/12],1e-12);
+near(reshape(r.bulk_edges(1,1,:),1,[]),[1.5 2/3 1.5],1e-12);
 disp('PASS   off-grid illumination and unscaled standing-wave peaks');
 end
 
@@ -338,7 +339,7 @@ for angle=[0 90]
         p.fullDevelopment=full;
         r=LithoLab('simulate',p);
         % Perturb only a seed speed (T=0 by definition) to force the full grid.
-        previous=r; previous.rate(1,1,1)=2*r.rate(1,1,1); previous.timeLimit=-1;
+        previous=r; previous.rate_edges(1,1,1)=2*r.rate_edges(1,1,1); previous.timeLimit=-1;
         ref=LithoLab('simulate',p,previous);
         assert(isequal(r.arrival,ref.arrival) && isequal(r.remaining,ref.remaining));
         assert(isequal(r.height,ref.height));
@@ -352,7 +353,7 @@ p=LithoLab('defaults'); p.N=9; p.Ns=1; p.sigma_i=0; p.dz=4;
 p.diffusion=405; p.fullDevelopment=false; p.seconds=0;
 p.films=[p.films(1:end-1,:);repmat([1.5 0 20],30,1);p.films(end,:)];
 r=LithoLab('simulate',p);
-assert(size(r.layer_theta,2)==34 && numel(r.z)==176 && all(isfinite(r.peb(:))));
+assert(size(r.layer_theta,2)==34 && numel(r.z)==175 && all(isfinite(r.peb(:))));
 p.dz=800;
 r=LithoLab('simulate',p);
 assert(numel(r.z)==2);
@@ -482,7 +483,7 @@ mapped=LithoLab('simulate',q,r);
 [wx,wy]=meshgrid(r.frequency*p.wavelength/p.NA);
 inside=abs(r.pupil)>0;
 delta=mapped.wavefront-r.wavefront;
-near(delta(inside),.02*wx(inside)+.04*wy(inside),1e-12);
+near(delta(inside),.02*max(-1,min(1,1.5*wx(inside)))+.04*max(-1,min(1,1.5*wy(inside))),1e-12);
 assert(any(r.mask(:)==.6));
 mixture=zeros(size(r.bulk));
 for j=find(p.sourceData(:)>0).'
@@ -539,7 +540,7 @@ for compiled = [false true]
     assert(all(isfinite(v.range)));
     p.seconds=0;
     zero=LithoLab('simulate',p,cut);
-    assert(nnz(isfinite(zero.arrival))==p.N^2);
+    assert(nnz(isfinite(zero.arrival))==0 && nnz(isfinite(zero.arrival_edges))==p.N^2);
     near(zero.height,700*ones(p.N),1e-12);
     p.seconds=60;
     later=LithoLab('simulate',p,zero);

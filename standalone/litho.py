@@ -435,7 +435,7 @@ def illumination(p):
         ns = p.Ns
         if type(ns) is not int or ns < 1:
             raise ValueError("光源网格 Ns 须为正整数")
-    s = np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1)
+    s = normalized_centers(ns)
     x, y = np.meshgrid(s, s)
     rho = np.hypot(x, y)
     if p.source_type == "txt":
@@ -576,9 +576,9 @@ def objective(p, fx, fy):
     zernike = Zernike37(u, v, p.zernike)
     imported = np.zeros_like(zernike)
     if p.wave_data:
-        # Endpoints span the normalized pupil. Array axes are Y, X.
+        # Cell centers cover the normalized pupil. Array axes are Y, X.
         uv = np.stack([v, u])
-        coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
+        coords = (uv + 1) * (len(p.wave_data) / 2) - 0.5
         imported = map_coordinates(
             np.asarray(p.wave_data), coords, order=1, mode="nearest"
         )
@@ -763,12 +763,13 @@ def _order_fields(data, j, h, weight, z):
     def spatial(values):
         return np.stack([(ey * col) @ ex.T for col in values.T], axis=-1)
 
+    thickness = np.ravel(data.get("z_edges", z))[-1]
     sp = r[:, 8:10]
     if data.get("imaging") == "scalar":
-        scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], None)
+        scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, None)
         bulk = scalar.T * r[:, 5:8]
     else:
-        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], np.arctan2(fy, fx))
+        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, np.arctan2(fy, fx))
         bulk = np.einsum("cpf,fp->fc", transfer[0], sp)
     return {
         "source_index": j,
@@ -783,6 +784,10 @@ def _order_fields(data, j, h, weight, z):
     }
 
 
+def normalized_centers(n):
+    return (2 * np.arange(n) + 1 - n) / n
+
+
 def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     """Return diagnostics and 3D intensity. dense=True uses full inverse FFTs."""
     p.validate()
@@ -795,7 +800,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     js = js * np.sqrt(weights[weights > 0, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
-    z = np.linspace(0, d[m], int(np.ceil(d[m] / p.dz)) + 1)
+    z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
     N, w = p.N, p.wavelength
     axis = np.arange(N) - N // 2
     ix, iy = np.meshgrid(axis, axis)
@@ -885,10 +890,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         display = np.fft.fftshift(fft2(mask))
     order = np.lexsort((rows, cols))
     ns = len(weights)
+    bulk *= abs(n[m] + 1j * k[m])
     return {
         **source,
         **extra,
-        "source_axis": np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1),
+        "source_axis": normalized_centers(ns),
         "source_rays": source_rays,
         "jones_ill": np.moveaxis(source["jones_ill"][source_order], 0, -1),
         "mask_axis": x,
@@ -932,10 +938,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
         "air": n[0] * air[0],
-        "air3d": n[0] * air,
-        "air_defocus": p.defocus + z,
-        "bulk": abs(n[m] + 1j * k[m]) * bulk,
-        "z": z,
+        "air3d": n[0] * air[1::2],
+        "air_defocus": p.defocus + z[1::2],
+        "bulk": bulk[1::2],
+        "bulk_edges": bulk[::2],
+        "z": z[1::2],
+        "z_edges": z[::2],
         "x": x * p.mag,
         "frequency": axis * df,
     }
@@ -988,7 +996,7 @@ def ray_fields(data, source_index=None, z_index=None):
     transfer = _film_transfer(
         *(data[key][idx] for key in ("theta", "kz", "ts", "tp", "rs", "rp")),
         z[z_index - 1 : z_index],
-        z[-1],
+        np.ravel(data.get("z_edges", z))[-1],
         None if scalar else phi,
     )
     if scalar:
@@ -1153,6 +1161,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         p = Settings()
     p.validate()
     changed = set()
+    if previous is not None and "z_edges" not in previous[1]:
+        previous = None
     if previous is not None:
         old, results = previous
         changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
@@ -1161,33 +1171,52 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
     else:
         data = results.copy()
-    spacing = (data["z"][1], p.dx, p.dx)
+    # Interleave physical cell faces and centers on a uniform half-step mesh.
+    z = np.linspace(0, data["z_edges"][-1], 2 * len(data["z"]) + 1)
+    spacing = (z[1], p.dx, p.dx)
+
+    def mesh(key):
+        values = np.empty((len(z), p.N, p.N))
+        values[::2], values[1::2] = data[key + "_edges"], data[key]
+        return values
+
+    def save(key, values):
+        data[key], data[key + "_edges"] = values[1::2], values[::2]
+
     if "latent" not in data or changed & {"C", "dose"}:
         progress("曝光潜像", 0, 1)
-        data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
+        save("latent", np.exp(-p.C * p.dose * mesh("bulk")))
     if "peb" not in data or changed & {"C", "dose", "diffusion"}:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
-        data["peb"] = gaussian_filter(
-            data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
+        save(
+            "peb",
+            gaussian_filter(
+                mesh("latent"),
+                sigma,
+                mode="reflect",
+                radius=np.ceil(3 * sigma).astype(int),
+            ),
         )
     if "rate" not in data or changed - {"seconds", "full_development"}:
-        data["rate"] = development_rate(data["peb"], p)
+        save("rate", development_rate(mesh("peb"), p))
     limit = None if p.full_development else p.seconds
+    rate = mesh("rate")
     if (
         "arrival" not in data
         or changed - {"seconds"}
         or (not p.full_development and "seconds" in changed)
     ):
         progress("全量显影" if p.full_development else "限时显影", 0, 1)
-        data["arrival"] = fmm3d_develop(data["rate"], spacing, limit)
-    data["remaining"], data["height"] = remaining_profile(
-        data["arrival"],
-        data["z"],
+        save("arrival", fmm3d_develop(rate, spacing, limit))
+    remaining, data["height"] = remaining_profile(
+        mesh("arrival"),
+        z,
         p.seconds,
-        None if p.full_development else data["rate"],
+        None if p.full_development else rate,
         spacing,
     )
+    save("remaining", remaining)
     data["solver"] = "scikit-fmm order 1"
     data["timeLimit"] = np.inf if limit is None else limit
     data["elapsed"] = time.perf_counter() - started
@@ -1317,8 +1346,7 @@ def text_views(p, data, key, depth, column, row):
         raise ValueError("无效视图或深度")
     coord, unit = data["x"], "nm"
     if key in SOURCE_KEYS:
-        n = len(data["source"])
-        coord, unit = np.linspace(-1, 1, n) if n > 1 else np.zeros(1), "sigma"
+        coord, unit = data["source_axis"], "sigma"
     elif key in PUPIL_KEYS:
         radius = int(np.floor(p.N * p.dx * p.NA / p.wavelength))
         coord, unit = np.arange(-radius, radius + 1) * 1000 / (p.N * p.dx), "1/um"
@@ -1445,7 +1473,7 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "unknown_arrival": "Inf",
         "grid_yxz": [p.N, p.N, len(data["z"])],
         "dx_nm": p.dx,
-        "dz_nm": data["z"][1],
+        "dz_nm": data["z"][1] - data["z"][0],
         "wavelength_nm": p.wavelength,
         "target_layer": p.m,
         "fft_size": data["fft_size"],
@@ -2010,7 +2038,7 @@ function choose(i){
 }
 function axis(){
  const p=result.settings, key=$('metric').value;
- if(stage===0)return {n:p.Ns,step:p.Ns===1?0:2/(p.Ns-1),mid:(p.Ns-1)/2,unit:'σ'};
+ if(stage===0)return {n:p.Ns,step:2/p.Ns,mid:(p.Ns-1)/2,unit:'σ'};
  if(stage===2||stage===3){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
@@ -2323,7 +2351,7 @@ def preview(p):
             np.maximum.reduceat(a, idx, axis=0), idx, axis=1
         ).tolist()
 
-    u, v = np.meshgrid(*([np.linspace(-1, 1, 101)] * 2))
+    u, v = np.meshgrid(*([normalized_centers(101)] * 2))
     disk = np.hypot(u, v) <= 1
     fc = p.NA / p.wavelength
     _, _, _, fringe, imported, focus, amplitude = objective(
@@ -2336,9 +2364,9 @@ def preview(p):
         image[disk] = values
         return image.tolist()
 
-    slices = 1 + int(np.ceil(p.films[p.m - 1][2] / p.dz))
-    # Five real double volumes and one logical volume, excluding workspace.
-    volume_mib = 49 * p.N**2 * slices / 1024**2
+    slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
+    # Cell faces omit the air sweep. Workspace is additional.
+    volume_mib = p.N**2 * (49 * slices + 41 * (slices + 1)) / 1024**2
     return {
         "source": small(data["source"]),
         "mask": small(mask),

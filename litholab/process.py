@@ -139,6 +139,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         p = Settings()
     p.validate()
     changed = set()
+    if previous is not None and "z_edges" not in previous[1]:
+        previous = None
     if previous is not None:
         old, results = previous
         changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
@@ -147,33 +149,52 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
     else:
         data = results.copy()
-    spacing = (data["z"][1], p.dx, p.dx)
+    # Interleave physical cell faces and centers on a uniform half-step mesh.
+    z = np.linspace(0, data["z_edges"][-1], 2 * len(data["z"]) + 1)
+    spacing = (z[1], p.dx, p.dx)
+
+    def mesh(key):
+        values = np.empty((len(z), p.N, p.N))
+        values[::2], values[1::2] = data[key + "_edges"], data[key]
+        return values
+
+    def save(key, values):
+        data[key], data[key + "_edges"] = values[1::2], values[::2]
+
     if "latent" not in data or changed & {"C", "dose"}:
         progress("曝光潜像", 0, 1)
-        data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
+        save("latent", np.exp(-p.C * p.dose * mesh("bulk")))
     if "peb" not in data or changed & {"C", "dose", "diffusion"}:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
-        data["peb"] = gaussian_filter(
-            data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
+        save(
+            "peb",
+            gaussian_filter(
+                mesh("latent"),
+                sigma,
+                mode="reflect",
+                radius=np.ceil(3 * sigma).astype(int),
+            ),
         )
     if "rate" not in data or changed - {"seconds", "full_development"}:
-        data["rate"] = development_rate(data["peb"], p)
+        save("rate", development_rate(mesh("peb"), p))
     limit = None if p.full_development else p.seconds
+    rate = mesh("rate")
     if (
         "arrival" not in data
         or changed - {"seconds"}
         or (not p.full_development and "seconds" in changed)
     ):
         progress("全量显影" if p.full_development else "限时显影", 0, 1)
-        data["arrival"] = fmm3d_develop(data["rate"], spacing, limit)
-    data["remaining"], data["height"] = remaining_profile(
-        data["arrival"],
-        data["z"],
+        save("arrival", fmm3d_develop(rate, spacing, limit))
+    remaining, data["height"] = remaining_profile(
+        mesh("arrival"),
+        z,
         p.seconds,
-        None if p.full_development else data["rate"],
+        None if p.full_development else rate,
         spacing,
     )
+    save("remaining", remaining)
     data["solver"] = "scikit-fmm order 1"
     data["timeLimit"] = np.inf if limit is None else limit
     data["elapsed"] = time.perf_counter() - started

@@ -28,6 +28,7 @@ if __package__:
         Settings,
         fringe_modes,
         make_mask,
+        normalized_centers,
         objective,
         read_matrix,
         source_fields,
@@ -58,7 +59,7 @@ def preview(p):
             np.maximum.reduceat(a, idx, axis=0), idx, axis=1
         ).tolist()
 
-    u, v = np.meshgrid(*([np.linspace(-1, 1, 101)] * 2))
+    u, v = np.meshgrid(*([normalized_centers(101)] * 2))
     disk = np.hypot(u, v) <= 1
     fc = p.NA / p.wavelength
     _, _, _, fringe, imported, focus, amplitude = objective(
@@ -71,9 +72,9 @@ def preview(p):
         image[disk] = values
         return image.tolist()
 
-    slices = 1 + int(np.ceil(p.films[p.m - 1][2] / p.dz))
-    # Five real double volumes and one logical volume, excluding workspace.
-    volume_mib = 49 * p.N**2 * slices / 1024**2
+    slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
+    # Cell faces omit the air sweep. Workspace is additional.
+    volume_mib = p.N**2 * (49 * slices + 41 * (slices + 1)) / 1024**2
     return {
         "source": small(data["source"]),
         "mask": small(mask),

@@ -426,7 +426,7 @@ def illumination(p):
         ns = p.Ns
         if type(ns) is not int or ns < 1:
             raise ValueError("光源网格 Ns 须为正整数")
-    s = np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1)
+    s = normalized_centers(ns)
     x, y = np.meshgrid(s, s)
     rho = np.hypot(x, y)
     if p.source_type == "txt":
@@ -567,9 +567,9 @@ def objective(p, fx, fy):
     zernike = Zernike37(u, v, p.zernike)
     imported = np.zeros_like(zernike)
     if p.wave_data:
-        # Endpoints span the normalized pupil. Array axes are Y, X.
+        # Cell centers cover the normalized pupil. Array axes are Y, X.
         uv = np.stack([v, u])
-        coords = (uv + 1) * ((len(p.wave_data) - 1) / 2)
+        coords = (uv + 1) * (len(p.wave_data) / 2) - 0.5
         imported = map_coordinates(
             np.asarray(p.wave_data), coords, order=1, mode="nearest"
         )
@@ -754,12 +754,13 @@ def _order_fields(data, j, h, weight, z):
     def spatial(values):
         return np.stack([(ey * col) @ ex.T for col in values.T], axis=-1)
 
+    thickness = np.ravel(data.get("z_edges", z))[-1]
     sp = r[:, 8:10]
     if data.get("imaging") == "scalar":
-        scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], None)
+        scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, None)
         bulk = scalar.T * r[:, 5:8]
     else:
-        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], np.arctan2(fy, fx))
+        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, np.arctan2(fy, fx))
         bulk = np.einsum("cpf,fp->fc", transfer[0], sp)
     return {
         "source_index": j,
@@ -774,6 +775,10 @@ def _order_fields(data, j, h, weight, z):
     }
 
 
+def normalized_centers(n):
+    return (2 * np.arange(n) + 1 - n) / n
+
+
 def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     """Return diagnostics and 3D intensity. dense=True uses full inverse FFTs."""
     p.validate()
@@ -786,7 +791,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     js = js * np.sqrt(weights[weights > 0, None])
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
-    z = np.linspace(0, d[m], int(np.ceil(d[m] / p.dz)) + 1)
+    z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
     N, w = p.N, p.wavelength
     axis = np.arange(N) - N // 2
     ix, iy = np.meshgrid(axis, axis)
@@ -876,10 +881,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         display = np.fft.fftshift(fft2(mask))
     order = np.lexsort((rows, cols))
     ns = len(weights)
+    bulk *= abs(n[m] + 1j * k[m])
     return {
         **source,
         **extra,
-        "source_axis": np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1),
+        "source_axis": normalized_centers(ns),
         "source_rays": source_rays,
         "jones_ill": np.moveaxis(source["jones_ill"][source_order], 0, -1),
         "mask_axis": x,
@@ -923,10 +929,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
         "air": n[0] * air[0],
-        "air3d": n[0] * air,
-        "air_defocus": p.defocus + z,
-        "bulk": abs(n[m] + 1j * k[m]) * bulk,
-        "z": z,
+        "air3d": n[0] * air[1::2],
+        "air_defocus": p.defocus + z[1::2],
+        "bulk": bulk[1::2],
+        "bulk_edges": bulk[::2],
+        "z": z[1::2],
+        "z_edges": z[::2],
         "x": x * p.mag,
         "frequency": axis * df,
     }
@@ -979,7 +987,7 @@ def ray_fields(data, source_index=None, z_index=None):
     transfer = _film_transfer(
         *(data[key][idx] for key in ("theta", "kz", "ts", "tp", "rs", "rp")),
         z[z_index - 1 : z_index],
-        z[-1],
+        np.ravel(data.get("z_edges", z))[-1],
         None if scalar else phi,
     )
     if scalar:

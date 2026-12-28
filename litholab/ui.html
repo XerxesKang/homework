@@ -497,7 +497,7 @@ function choose(i){
 }
 function axis(){
  const p=result.settings, key=$('metric').value;
- if(stage===0)return {n:p.Ns,step:p.Ns===1?0:2/(p.Ns-1),mid:(p.Ns-1)/2,unit:'σ'};
+ if(stage===0)return {n:p.Ns,step:2/p.Ns,mid:(p.Ns-1)/2,unit:'σ'};
  if(stage===2||stage===3){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};

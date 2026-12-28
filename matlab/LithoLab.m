@@ -130,7 +130,7 @@ exposure = [optical {'dose','C'}];
 bake = [exposure {'diffusion'}];
 kinetics = [bake {'model','r_base','k_enh','k_inh','inhibition','r_max','r_min','threshold','exponent','notch','S','useMex'}];
 old = [];
-if ~isempty(previous)
+if ~isempty(previous) && isfield(previous,'z_edges')
     old = previous.params;
     if ~isfield(old,'imaging'), old.imaging='vector'; end
     if ~isfield(old,'ez_mode'), old.ez_mode='A'; end
@@ -138,8 +138,18 @@ end
 reuse = @(keys) ~isempty(old) && all(cellfun(@(k) isequal(old.(k),p.(k)),keys));
 if reuse(optical)
     r = previous;
+    r.z=linspace(0,r.z_edges(end),2*numel(r.z)+1);
+    for name={'bulk','latent','peb','rate','arrival','remaining'}
+        key=name{1};
+        a=zeros(p.N,p.N,numel(r.z),'like',r.(key));
+        a(:,:,1:2:end)=r.([key '_edges']);
+        a(:,:,2:2:end)=r.(key);
+        r.(key)=a;
+    end
 else
     r = imageFields(p,progress);
+    r.air3d=r.air3d(:,:,2:2:end);
+    r.air_defocus=r.air_defocus(2:2:end);
 end
 opticsTime = toc(start);
 if ~reuse(exposure)
@@ -195,6 +205,14 @@ if computeTime || old.seconds~=p.seconds
         r.remaining=repmat(r.remaining,copies);
         r.height=repmat(r.height,copies(1:2));
     end
+end
+% Only cell centers belong to the displayed resist volume.
+r.z_edges=r.z(1:2:end);
+r.z=r.z(2:2:end);
+for name={'bulk','latent','peb','rate','arrival','remaining'}
+    key=name{1};
+    r.([key '_edges'])=r.(key)(:,:,1:2:end);
+    r.(key)=r.(key)(:,:,2:2:end);
 end
 r.params = p;
 r.timing = struct('optics',opticsTime,'development',toc(start)-beforeDevelop,'total',toc(start));
@@ -336,8 +354,7 @@ else
     ns=p.Ns;
     assert(isfinite(ns) && ns>=1 && fix(ns)==ns,'光源网格 Ns 须为正整数');
 end
-s = linspace(-1,1,ns);
-if ns==1, s=0; end
+s = 2*cellCenters(ns)/ns;
 [sx,sy] = meshgrid(s);
 rho = hypot(sx,sy);
 switch p.sourceType
@@ -489,8 +506,8 @@ if ~isempty(p.waveData)
     if isscalar(a)
         imported(:)=a;
     else
-        axisP=linspace(-1,1,size(a,1));
-        u=max(-1,min(1,u)); v=max(-1,min(1,v));
+        axisP=2*cellCenters(size(a,1))/size(a,1);
+        u=max(axisP(1),min(axisP(end),u)); v=max(axisP(1),min(axisP(end),v));
         imported=reshape(interp2(axisP,axisP,a,u,v,'linear'),[],1);
     end
 end
@@ -657,7 +674,7 @@ fields.frequencies=f;
 fields.spectrum=rows(:,5); fields.sp=rows(:,9:10);
 phi=atan2(f(:,2),f(:,1));
 if isfield(r.params,'imaging') && strcmp(r.params.imaging,'scalar'), phi=[]; end
-bulk=lineBulk(phi,fields.sp,rows(:,11:16),fields.z_nm,r.z(end));
+bulk=lineBulk(phi,fields.sp,rows(:,11:16),fields.z_nm,r.params.films(r.params.m,3));
 ex=exp(2i*pi*r.x(:)*f(:,1).'); ey=exp(2i*pi*r.x(:)*f(:,2).');
 for j=1:3
     fields.air(:,:,j)=(ey.*rows(:,5+j).')*ex.';
@@ -668,7 +685,7 @@ end
 function r = imageFields(p,progress)
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
-r.z = linspace(0,d,ceil(d/p.dz)+1);
+r.z = linspace(0,d,2*max(2,ceil(d/p.dz))+1);
 r.air_defocus=p.defocus+r.z;
 r.x = cellCenters(N)*p.dx;
 xm = r.x/p.mag;
@@ -827,7 +844,7 @@ ps=-sn.*field(:,1)+c.*field(:,2);
 pp=-c.*field(:,1)-sn.*field(:,2);
 fields.sp=[ps pp];
 [es,er,ez]=filmTransfer(r.theta(ap),r.kz(ap),r.ts(ap),r.tp(ap),r.rs(ap),r.rp(ap), ...
-    fields.z_nm,r.z(end));
+    fields.z_nm,r.params.films(r.params.m,3));
 if isfield(r.params,'imaging') && strcmp(r.params.imaging,'scalar')
     fields.sp=field(:,1:2);
     fields.bulk=spatialField(ap,field.*es);
@@ -1008,7 +1025,7 @@ end
 v.coord = r.x; v.unit = 'nm';
 switch key
     case {'source','jx','jy','jz'}
-        v.coord = linspace(-1,1,size(a,1)); v.unit = 'sigma';
+        v.coord = r.source_axis; v.unit = 'sigma';
         if size(a,1)==1, v.coord = 0; end
     case 'mask'
         v.coord = r.x/p.mag;
@@ -1148,7 +1165,7 @@ rays=r.source_rays;
 info=struct('schema','LithoLab/2','producer',producer,'solver',r.solver, ...
     'elapsed_s',r.elapsed,'model',p.model,'full_development',logical(p.fullDevelopment), ...
     'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.bulk), ...
-    'dx_nm',p.dx,'dz_nm',r.z(2),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
+    'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
     'fft_size',r.fft_size,'source_points',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
     'index_base',1,'view',key,'cursor_xyz',idx,'source_index',fields.source_index, ...
     'z_nm',fields.z_nm,'volume_axes','y,x,z','field_axes','y,x,component', ...
@@ -1602,8 +1619,8 @@ restorePlotTarget(fig,priorFigure);
 
     function updateSize(config)
         try
-            layers=1+ceil(config.films(config.m,3)/config.dz);
-            mib=49*config.N^2*layers/1024^2;
+            layers=max(2,ceil(config.films(config.m,3)/config.dz));
+            mib=config.N^2*(49*layers+41*(layers+1))/1024^2;
             assert(isfinite(mib) && mib>0);
             color=muted;
             if mib>=1024, color=[.72 .33 .05]; end
@@ -1616,7 +1633,7 @@ restorePlotTarget(fig,priorFigure);
 
     function drawObjective(config)
         try
-            [u,v]=meshgrid(linspace(-1,1,101));
+            [u,v]=meshgrid(2*cellCenters(101)/101);
             disk=hypot(u,v)<=1;
             fc=config.NA/config.wavelength;
             [~,~,~,fringe,imported,focus,amp]=objective(config,u(disk)*fc,v(disk)*fc);
