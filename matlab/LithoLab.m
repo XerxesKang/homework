@@ -150,16 +150,25 @@ if ~p.fullDevelopment, limit=p.seconds; end
 computeTime = ~reuse(kinetics) || ~isfield(r,'timeLimit') || r.timeLimit~=limit;
 if computeTime
     spacing = [p.dx p.dx r.z(2)];
+    % Identical speed profiles and the planar seed give identical arrivals.
+    % There is no earlier upwind neighbor along a constant axis.
+    speed=r.rate;
+    for dim=1:2
+        if dim==1, section=speed(1,:,:); else, section=speed(:,1,:); end
+        if all(all(speed(:,:,2)==section(:,:,2))) && all(reshape(speed==section,[],1))
+            speed=section;
+        end
+    end
     if p.useMex && exist('litho_fmm','file')==3
         progress('快速行进法 MEX',0.78);
         if isfinite(limit)
-            r.arrival = litho_fmm(r.rate,spacing,limit);
+            r.arrival = litho_fmm(speed,spacing,limit);
         else
-            r.arrival = litho_fmm(r.rate,spacing);
+            r.arrival = litho_fmm(speed,spacing);
         end
         r.solver = 'FMM MEX';
     else
-        r.arrival = develop(r.rate,spacing,progress,limit);
+        r.arrival = develop(speed,spacing,progress,limit);
         r.solver = 'MATLAB FIM';
     end
 end
@@ -170,6 +179,12 @@ if computeTime || old.seconds~=p.seconds
     r.height = heightProfile(r.arrival,r.remaining,r.z,p.seconds);
     % Trial values beyond the stop time serve only for front interpolation.
     if isfinite(limit), r.arrival(r.remaining) = Inf; end
+    if ~isequal(size(r.arrival),size(r.rate))
+        copies=size(r.rate)./size(r.arrival);
+        r.arrival=repmat(r.arrival,copies);
+        r.remaining=repmat(r.remaining,copies);
+        r.height=repmat(r.height,copies(1:2));
+    end
 end
 r.params = p;
 r.timing = struct('optics',opticsTime,'development',toc(start)-beforeDevelop,'total',toc(start));
@@ -819,7 +834,15 @@ slow = zeros(sz);
 slow(2:end-1,2:end-1,3:end-1)=1./rate(:,:,2:end);
 stride = [1 sz(1) sz(1)*sz(2)];
 offset = [-stride stride];
-active = find(T==0)+stride(3);
+[iy,ix]=ndgrid(2:sz(1)-1,1:sz(2)-2);
+active=iy(:)+ix(:)*stride(2)+2*stride(3);
+axisWeights=1./h.^2;
+% Stamp each neighbor with its last list position, avoiding a global sort.
+if numel(T)>double(intmax('uint32'))/6
+    last=zeros(sz);
+else
+    last=zeros(sz,'uint32');
+end
 iter = 0;
 while ~isempty(active)
     iter = iter+1;
@@ -830,7 +853,7 @@ while ~isempty(active)
     % Causality: trials past the requested time cannot drive the front.
     lo(lo>limit) = Inf;
     [a,order] = sort(lo,2);
-    weights = 1./h(order).^2;
+    weights = reshape(axisWeights(order),size(order));
     % Shift by the earliest neighbor before solving the local quadratic.
     b = a(:,2)-a(:,1); c = a(:,3)-a(:,1);
     f2 = slow(active).^2;
@@ -859,7 +882,10 @@ while ~isempty(active)
     nb = active+offset;
     % Only later arrivals can be decreased by an earlier neighbor.
     next = nb(T(nb)>T(active) & slow(nb)>0);
-    active = unique(next(:));
+    next=next(:);
+    positions=(1:numel(next)).';
+    last(next)=positions;
+    active=next(last(next)==positions);
 end
 T = T(2:end-1,2:end-1,2:end-1);
 end

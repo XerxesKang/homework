@@ -138,6 +138,7 @@ end
 assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
+testRepeatedSections();
 testFeatures();
 testLargeSettings();
 testSourceGrid();
@@ -247,6 +248,23 @@ end
 near(air*r.air_scale,r.air,1e-12);
 near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
+end
+
+function testRepeatedSections()
+p=LithoLab('defaults'); p.N=33; p.dz=35; p.Ns=5; p.useMex=false;
+for angle=[0 90]
+    p.rotation=angle;
+    for full=[false true]
+        p.fullDevelopment=full;
+        r=LithoLab('simulate',p);
+        % Perturb only a seed speed (T=0 by definition) to force the full grid.
+        previous=r; previous.rate(1,1,1)=2*r.rate(1,1,1); previous.timeLimit=-1;
+        ref=LithoLab('simulate',p,previous);
+        assert(isequal(r.arrival,ref.arrival) && isequal(r.remaining,ref.remaining));
+        assert(isequal(r.height,ref.height));
+    end
+end
+disp('PASS   repeated sections match full-grid development');
 end
 
 function testLargeSettings()

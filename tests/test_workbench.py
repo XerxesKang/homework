@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import skfmm
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.io import loadmat
 
@@ -34,7 +35,7 @@ from litholab.optics import (
     read_matrix,
     source_fields,
 )
-from litholab.process import development_rate, simulate
+from litholab.process import development_rate, fmm3d_develop, simulate
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "matlab/examples"
 
@@ -270,6 +271,23 @@ class Inputs(unittest.TestCase):
 
 
 class Development(unittest.TestCase):
+    def test_identical_sections_match_full_grid(self):
+        rng = np.random.default_rng(42)
+        spacing = (10, 20, 20)
+        for shape in [(9, 1, 15), (9, 13, 1), (9, 1, 1), (9, 13, 15)]:
+            rate = np.broadcast_to(rng.uniform(.1, 5, shape), (9, 13, 15)).copy()
+            if shape == rate.shape:
+                rate[1] = 1  # Equal first layer alone cannot justify reuse.
+            seed = np.ones_like(rate)
+            seed[0] = 0
+            for limit in (None, 25):
+                ref = skfmm.travel_time(
+                    seed, rate, dx=list(spacing), order=1, narrow=limit or 0
+                )
+                assert_array_equal(
+                    fmm3d_develop(rate, spacing, limit), np.ma.filled(ref, np.inf)
+                )
+
     def test_txt_views(self):
         p = example()
         data = simulate(p)

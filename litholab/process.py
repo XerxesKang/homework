@@ -37,12 +37,24 @@ def fmm3d_develop(rate, spacing, limit=None):
         arrival = np.full(rate.shape, np.inf)
         arrival[0] = 0.0
         return arrival
+    # The entire top plane is seeded. A constant lateral axis cannot
+    # supply an earlier neighbor, so solve one copy with the same stencil.
+    shape = rate.shape
+    if rate.ndim == 3 and len(rate) > 1:
+        for axis in (1, 2):
+            section = rate[:, :1, :] if axis == 1 else rate[:, :, :1]
+            if np.all(rate[1] == section[1]) and np.all(rate == section):
+                rate = section
+    rate = np.ascontiguousarray(rate)
     seed = np.ones_like(rate)
     seed[0] = 0
     times = skfmm.travel_time(
         seed, rate, dx=list(spacing), order=1, narrow=limit or 0.0
     )
-    return np.ma.filled(times, np.inf)
+    arrival = np.ma.filled(times, np.inf)
+    if arrival.shape != shape:
+        return np.broadcast_to(arrival, shape).copy()
+    return arrival
 
 
 def _front_estimates(arrival, rate, spacing, upper, found):
