@@ -91,7 +91,7 @@ for j = 1:numel(names)
         '参数 %s 必须是有限实数', key);
 end
 assert(p.N>=1 && fix(p.N)==p.N, '掩膜与晶圆共用的网格点数 N 须为正整数');
-assert(p.Ns>=1 && p.Ns<=61 && mod(p.Ns,2)==1, 'Ns 须为 1 至 61 的奇数');
+assert(p.Ns>=1 && fix(p.Ns)==p.Ns, '光源网格 Ns 须为正整数');
 assert(p.periods >= 0 && p.length>=0 && fix(p.periods)==p.periods, '线长和周期数须非负，周期数须为整数');
 assert(min([p.dx p.dz p.mag p.pitch p.wavelength p.S p.r_min p.exponent])>0, ...
     '采样、波长、倍率、掩模尺寸及速率参数须为正');
@@ -308,7 +308,7 @@ if strcmp(p.sourceType,'txt')
     ns = size(weights,1);
 else
     ns=p.Ns;
-    assert(ns>=1 && ns<=61 && mod(ns,2)==1,'Ns 须为 1 至 61 的奇数');
+    assert(isfinite(ns) && ns>=1 && fix(ns)==ns,'光源网格 Ns 须为正整数');
 end
 s = linspace(-1,1,ns);
 if ns==1, s=0; end

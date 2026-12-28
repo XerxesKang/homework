@@ -51,6 +51,22 @@ def example():
 
 
 class Inputs(unittest.TestCase):
+    def test_source_grid_parity_and_size(self):
+        for ns in (8, 513, 514):
+            p = Settings(N=17, Ns=ns, dz=700)
+            p.validate()
+            data, *_ = source_fields(p)
+            weights = data["source"]
+            self.assertEqual(weights.shape, (ns, ns))
+            assert_array_equal(weights, weights[::-1, ::-1])
+            self.assertAlmostEqual(weights.sum(), 1)
+        r = aerial_bulk(replace(p, source_type="circular", sigma_o=0.004))
+        self.assertEqual(len(r["source_rays"]), 4)
+        self.assertTrue(np.isfinite(r["air"]).all())
+        for ns in (0, -1, 1.5):
+            with self.assertRaises(ValueError):
+                source_fields(replace(p, Ns=ns))
+
     def test_wave_map(self):
         p = parse_settings({"wave_data": (EXAMPLES / "wave.txt").read_text()})
         r = aerial_bulk(replace(p, zernike=[0.1] + [0] * 36))

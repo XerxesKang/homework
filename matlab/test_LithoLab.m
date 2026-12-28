@@ -134,6 +134,7 @@ assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testFeatures();
+testSourceGrid();
 testSharedGrid();
 testLines();
 testLattice();
@@ -213,6 +214,21 @@ end
 near(air*r.air_scale,r.air,1e-12);
 near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
+end
+
+function testSourceGrid()
+p=LithoLab('defaults'); p.N=17; p.dz=700;
+for n=[8 513 514]
+    p.Ns=n;
+    s=LithoLab('source',p);
+    assert(isequal(size(s.weights),[n n]));
+    near(s.weights,rot90(s.weights,2),0);
+    near(sum(s.weights(:)),1,1e-10);
+end
+p.sourceType='circular'; p.sigma_o=.004;
+r=LithoLab('simulate',p);
+assert(size(r.source_rays,1)==4 && all(isfinite(r.air(:))));
+disp('PASS   odd and even source grids including Ns > 512');
 end
 
 function testSharedGrid()

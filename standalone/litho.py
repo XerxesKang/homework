@@ -109,8 +109,8 @@ class Settings:
             raise ValueError("N、Ns、m、periods 必须为整数")
         if self.N < 1:
             raise ValueError("掩膜与晶圆共用的网格点数 N 须为正整数")
-        if not (1 <= self.Ns <= 61 and self.Ns % 2):
-            raise ValueError("光源网格 Ns 需为 1–61 的奇数")
+        if self.Ns < 1:
+            raise ValueError("光源网格 Ns 须为正整数")
         if (
             min(
                 self.dx,
@@ -430,6 +430,8 @@ def illumination(p):
         ns = len(a)
     else:
         ns = p.Ns
+        if type(ns) is not int or ns < 1:
+            raise ValueError("光源网格 Ns 须为正整数")
     s = np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1)
     x, y = np.meshgrid(s, s)
     rho = np.hypot(x, y)
