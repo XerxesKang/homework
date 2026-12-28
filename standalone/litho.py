@@ -1766,6 +1766,12 @@ figcaption{margin-top:5px}
 #txtPart{margin-left:auto}
 @media(max-width:1100px){main{grid-template-columns:285px minmax(0,1fr)}#tabs span{display:none}}
 @media(max-width:680px){header{gap:5px}header a,#run{padding:6px 4px}header .brand{font-size:14px}header svg{display:none}#groups{position:sticky;top:0;background:white;z-index:2}.minis{max-width:295px}aside{max-height:42vh}}
+#settingsTools{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:10px}
+#settingsTools button{flex:1;white-space:nowrap;padding:9px 6px;font-size:13px;font-weight:650}
+#importSettings{background:#edf2ff;color:var(--blue);border-color:#bacaef}
+#exportSettings{background:var(--blue);color:white;border-color:var(--blue)}
+#settingsTools button:hover{filter:brightness(.94)}
+#settingsTools label{white-space:nowrap;font-size:12px}
 </style>
 <header>
 <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true">
@@ -1781,7 +1787,7 @@ figcaption{margin-top:5px}
 <main>
 <aside>
 <div class="row"><h2>工艺参数</h2><button id="reset">恢复默认</button></div>
-<div class="row" style="margin-top:10px">
+<div id="settingsTools">
 <button id="importSettings">导入 JSON</button><button id="exportSettings">导出 JSON</button>
 <label class="check"><input type="checkbox" id="runOnLoad" checked>导入后运行</label>
 <input id="settingsFile" type="file" accept=".json,application/json" hidden>
