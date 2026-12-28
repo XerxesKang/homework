@@ -100,6 +100,44 @@ def parse_settings(obj):
     return p
 
 
+def parameter_file(obj):
+    """Validate a complete portable snapshot before touching GUI controls."""
+    if not isinstance(obj, dict) or obj.get("schema") != "LithoLab/settings/1":
+        raise ValueError("请选择 LithoLab 参数 JSON 文件")
+    values = obj.get("parameters")
+    if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
+        raise ValueError("参数字段缺失或不兼容")
+    options = obj.get("matlab", {"dense": False, "use_mex": True})
+    if (
+        not isinstance(options, dict)
+        or set(options) != {"dense", "use_mex"}
+        or not all(isinstance(v, bool) for v in options.values())
+    ):
+        raise ValueError("MATLAB 求解选项无效")
+    p = parse_settings(values.copy())
+    for key in ("source_data", "mask_data", "wave_data", "rectangles"):
+        a = np.asarray(getattr(p, key))
+        if not a.size:
+            if (
+                (key == "source_data" and p.source_type == "txt")
+                or (key == "mask_data" and p.mask_type == "txt")
+                or (key == "rectangles" and p.mask_type == "custom")
+            ):
+                raise ValueError(f"请提供 {key}")
+            continue
+        if (
+            a.ndim != 2
+            or a.shape[1] != (5 if key == "rectangles" else len(a))
+            or not np.isfinite(a).all()
+        ):
+            raise ValueError(f"{key} 尺寸或数值无效")
+        if key == "source_data" and (a.min() < 0 or a.max() == 0):
+            raise ValueError("无效光源权重")
+        if key == "mask_data" and (a.min() < 0 or a.max() > 1):
+            raise ValueError("掩膜振幅须在 0–1 之间")
+    return {"schema": obj["schema"], "parameters": asdict(p), "matlab": options}
+
+
 class Experiment:
     def __init__(self, p):
         self.initial = replace(p, full_development=False)
@@ -203,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path not in ("/run", "/preview", "/stop")
+                    url.path not in ("/run", "/preview", "/stop", "/settings")
                     or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
@@ -214,6 +252,8 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path == "/stop":
                     exp.stop()
                     return self.reply({"ok": True})
+                if url.path == "/settings":
+                    return self.reply(parameter_file(json.loads(body)))
                 p = parse_settings(json.loads(body))
                 if url.path == "/preview":
                     return self.reply(preview(p))

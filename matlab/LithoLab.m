@@ -18,6 +18,10 @@ switch lower(action)
         out = workbench();
     case {'defaults','full'}
         out = defaults(strcmpi(action,'full'));
+    case 'exportsettings'
+        out = exportSettings(varargin{:});
+    case 'importsettings'
+        out = importSettings(varargin{:});
     case 'simulate'
         out = simulate(varargin{:});
     case 'fields'
@@ -78,6 +82,81 @@ p.ellipse = false; p.invert = false; p.maskData = [];
 p.rectangles = [0 0 3200 800 1; 0 0 800 3200 1];
 p.dense = false;  % full-size inverse FFT reference mode
 p.useMex = true;  % optional compiled FMM, automatic MATLAB fallback
+end
+
+function name=parameterName(key)
+    if strcmp(key,'Ns') || numel(key)==1 || strcmp(key,'NA')
+        name=key;
+    else
+        name=lower(regexprep(key,'([a-z])([A-Z])','$1_$2'));
+    end
+end
+
+function path=exportSettings(p,path)
+checkSettings(p);
+[~,~,ext]=fileparts(path);
+if isempty(ext), path=[char(path) '.json']; else, assert(strcmpi(ext,'.json'),'请选择 JSON 文件'); end
+doc.schema='LithoLab/settings/1';
+doc.matlab=struct('dense',logical(p.dense),'use_mex',logical(p.useMex));
+names=fieldnames(defaults(false));
+for j=1:numel(names)
+    key=names{j};
+    if any(strcmp(key,{'dense','useMex'})), continue; end
+    a=p.(key);
+    % JSON vectors otherwise lose the row dimension for a single rectangle or pixel.
+    if any(strcmp(key,{'sourceData','maskData','waveData'})) && isscalar(a)
+        a={{a}};
+    elseif strcmp(key,'rectangles') && size(a,1)==1
+        a={a};
+    end
+    doc.parameters.(parameterName(key))=a;
+end
+writeTable(path,jsonencode(doc),[]);
+end
+
+function p=importSettings(path)
+doc=jsondecode(fileread(path));
+assert(isstruct(doc) && isscalar(doc) && isfield(doc,'schema') && ...
+    strcmp(doc.schema,'LithoLab/settings/1') && isfield(doc,'parameters') && ...
+    isstruct(doc.parameters) && isscalar(doc.parameters),'请选择 LithoLab 参数 JSON 文件');
+p=defaults(false);
+names=fieldnames(p);
+assert(numel(fieldnames(doc.parameters))==numel(names)-2,'参数字段缺失或不兼容');
+for j=1:numel(names)
+    key=names{j};
+    if any(strcmp(key,{'dense','useMex'})), continue; end
+    name=parameterName(key);
+    assert(isfield(doc.parameters,name),'缺少参数 %s',name);
+    p.(key)=doc.parameters.(name);
+end
+if isfield(doc,'matlab')
+    p.dense=doc.matlab.dense; p.useMex=doc.matlab.use_mex;
+end
+checkSettings(p);
+p.zernike=p.zernike(:);
+end
+
+function checkSettings(p)
+validate(p);
+for key={'dense','useMex','fullDevelopment','ellipse','invert'}
+    assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
+end
+assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
+    ischar(p.polarization) && any(strcmp(p.polarization,{'x','y','s','p','linear','unpolarized'})) && ...
+    ischar(p.sourceType) && any(strcmp(p.sourceType,{'circular','annular','txt'})) && ...
+    ischar(p.maskType) && any(strcmp(p.maskType,{'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'})), ...
+    '未知光源、偏振、掩膜或显影模型');
+assert(isnumeric(p.zernike) && isvector(p.zernike) && numel(p.zernike)==37 && all(isfinite(p.zernike(:))),'需要 37 项像差系数');
+for key={'sourceData','maskData','waveData'}
+    a=p.(key{1});
+    assert(isnumeric(a) && ismatrix(a) && size(a,1)==size(a,2) && all(isfinite(a(:))),'%s 须为有限方阵',key{1});
+end
+assert(isempty(p.sourceData) || (min(p.sourceData(:))>=0 && max(p.sourceData(:))>0),'无效光源权重');
+assert(all(p.maskData(:)>=0 & p.maskData(:)<=1),'掩膜振幅须在 0–1 之间');
+assert(~strcmp(p.sourceType,'txt') || ~isempty(p.sourceData),'缺少光源矩阵');
+assert(~strcmp(p.maskType,'txt') || ~isempty(p.maskData),'缺少掩膜矩阵');
+assert(isnumeric(p.rectangles) && ismatrix(p.rectangles) && all(isfinite(p.rectangles(:))) && ...
+    (size(p.rectangles,2)==5 || (isempty(p.rectangles) && ~strcmp(p.maskType,'custom'))),'自定义矩形需要五列');
 end
 
 function validate(p)
@@ -393,7 +472,7 @@ switch lower(p.polarization)
     case 'unpolarized'
         % Adjacent incoherent X/Y modes at each physical source point.
         angle=repmat([0;pi/2],numel(phi),1);
-        out.sx=repelem(out.sx,2); out.sy=repelem(out.sy,2);
+        out.sx=repelem(out.sx,2,1); out.sy=repelem(out.sy,2,1);
     case 'linear', angle = (p.pol_deg*pi/180)*ones(size(phi));
     otherwise, error('请选择 X、Y、S、P 或自定义线偏振');
 end
@@ -705,7 +784,7 @@ sx=illum.sx; sy=illum.sy; js=illum.js;
 weight = r.source(r.source>0);
 r.y=r.x; r.mask_axis=xm; r.source_axis=illum.axis;
 modes=numel(sx)/numel(weight);
-weight=repelem(weight,modes)/modes;
+weight=repelem(weight,modes,1)/modes;
 r.source_rays=[sx sy weight js];
 isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
 % Diagnostic of the displayed raster, independent of the diffraction orders.
@@ -1191,11 +1270,7 @@ controls=rmfield(p,{'films','sourceData','waveData','maskData','rectangles','zer
 names=fieldnames(controls);
 for j=1:numel(names)
     key=names{j};
-    if strcmp(key,'Ns') || numel(key)==1 || strcmp(key,'NA')
-        name=key;
-    else
-        name=lower(regexprep(key,'([a-z])([A-Z])','$1_$2'));
-    end
+    name=parameterName(key);
     info.parameters.(name)=controls.(key);
 end
 writeTable(fullfile(folder,'manifest.json'),jsonencode(info),[]);
@@ -1298,6 +1373,11 @@ fig = figure('Name','Litho Lab  ·  计算光刻','NumberTitle','off', ...
     'MenuBar','none','ToolBar','none','Color',bg,'Tag','LithoLab', ...
     'WindowStyle','normal','HandleVisibility','off', ...
     'CloseRequestFcn',@(src,~) delete(src));
+settingsMenu=uimenu(fig,'Label','仿真参数');
+uimenu(settingsMenu,'Label','导入 JSON 并运行','Callback',@(~,~) loadForm(true));
+uimenu(settingsMenu,'Label','仅导入 JSON','Callback',@(~,~) loadForm(false));
+uimenu(settingsMenu,'Label','导出当前参数 JSON','Callback',@saveForm);
+denseMode=false;
 job=[]; queue=[]; controls=[];
 set(fig,'DeleteFcn',@discardJob);
 items = stages(); initial = defaults(false);
@@ -1496,6 +1576,7 @@ restorePlotTarget(fig,priorFigure);
 
     function config = readForm()
         config = defaults(false);
+        config.dense=denseMode;
         keys=fieldnames(edits);
         for ii=1:numel(keys)
             config.(keys{ii})=str2double(get(edits.(keys{ii}),'String'));
@@ -1517,6 +1598,53 @@ restorePlotTarget(fig,priorFigure);
         config.invert=logical(get(invert,'Value'));
         config.rectangles=get(rectTable,'Data');
         config.maskData=maskData;
+    end
+
+    function saveForm(varargin)
+        [name,folder]=uiputfile('*.json','导出当前参数','litho_settings.json');
+        if isequal(name,0), return; end
+        try
+            exportSettings(readForm(),fullfile(folder,name));
+            set(status,'String',['已导出参数 · ' name]);
+        catch err
+            set(status,'String',['导出失败 · ' err.message]);
+        end
+    end
+
+    function loadForm(autoRun)
+        if busy, set(status,'String','请等待当前仿真结束'); return; end
+        [name,folder]=uigetfile('*.json','导入仿真参数');
+        if isequal(name,0), return; end
+        try
+            cfg=importSettings(fullfile(folder,name));
+            keys=fieldnames(edits);
+            for j=1:numel(keys)
+                key=keys{j};
+                set(edits.(key),'String',sprintf('%.17g',cfg.(key)));
+            end
+            denseMode=cfg.dense;
+            set(imagingBox,'Value',find(strcmp(cfg.imaging,{'vector','scalar'})));
+            set(ezBox,'Value',find(cfg.ez_mode=='AB'));
+            set(modelBox,'Value',find(strcmp(cfg.model,models)));
+            set(pol,'Value',find(strcmp(cfg.polarization,polarizations)));
+            set(sourceKind,'Value',find(strcmp(cfg.sourceType,sourceTypes)));
+            set(maskKind,'Value',find(strcmp(cfg.maskType,maskTypes)));
+            set(useMex,'Value',cfg.useMex); set(fullDev,'Value',cfg.fullDevelopment);
+            set(ellipse,'Value',cfg.ellipse); set(invert,'Value',cfg.invert);
+            set(films,'Data',cfg.films); set(rectTable,'Data',cfg.rectangles);
+            set(zTable,'Data',cfg.zernike);
+            waveData=cfg.waveData; sourceData=cfg.sourceData; maskData=cfg.maskData;
+            sourceFile='未导入光源'; maskFile='未导入掩膜';
+            if ~isempty(sourceData), sourceFile=sprintf('JSON · %d × %d',size(sourceData)); end
+            if ~isempty(maskData), maskFile=sprintf('JSON · %d × %d',size(maskData)); end
+            set(waveInfo,'String','方阵 / waves · 叠加 Z1–Z37');
+            if ~isempty(waveData), set(waveInfo,'String',sprintf('JSON · %d × %d waves + Z',size(waveData))); end
+            waferPage(); dirty();
+            set(status,'String','已载入参数，右侧仍为上次运行结果');
+            if autoRun, runModel(); end
+        catch err
+            set(status,'String',['导入失败 · ' err.message]);
+        end
     end
 
     function toggleFields(keys,enabled)

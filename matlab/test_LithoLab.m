@@ -142,6 +142,7 @@ testCutoff(r.params,r);
 testRepeatedSections();
 testClearField();
 testUnpolarized();
+testSettingsFile();
 testEzModes();
 testAbbe();
 testFeatures();
@@ -312,6 +313,23 @@ for kind={'isolatedHole','denseLines','denseHoles'}
     end
 end
 disp('PASS   three SPK/SP matrices and global longitudinal fields');
+end
+
+function testSettingsFile()
+p=LithoLab('defaults'); p.N=24; p.dz=180; p.useMex=false; p.fullDevelopment=false;
+p.sourceType='txt'; p.sourceData=1; p.polarization='unpolarized';
+p.maskType='txt'; p.maskData=[0 1;.2 .6]; p.waveData=.015;
+p.zernike=(0:36)'*.001; p.rectangles=p.rectangles(1,:); p.dose=173.5;
+path=LithoLab('exportsettings',p,tempname);
+cleanup=onCleanup(@() delete(path)); %#ok<NASGU>
+q=LithoLab('importsettings',path);
+for key=fieldnames(p).'
+    k=key{1};
+    if isnumeric(p.(k)), near(p.(k),q.(k),1e-12); else, assert(isequal(p.(k),q.(k))); end
+end
+a=LithoLab('simulate',p); b=LithoLab('simulate',q);
+near(a.air,b.air,1e-12); near(a.bulk,b.bulk,1e-12); near(a.height,b.height,1e-8);
+disp('PASS   settings JSON round trip and replay');
 end
 
 function testUnpolarized()

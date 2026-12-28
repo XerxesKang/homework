@@ -140,6 +140,11 @@ figcaption{margin-top:5px}
 <main>
 <aside>
 <div class="row"><h2>工艺参数</h2><button id="reset">恢复默认</button></div>
+<div class="row" style="margin-top:10px">
+<button id="importSettings">导入 JSON</button><button id="exportSettings">导出 JSON</button>
+<label class="check"><input type="checkbox" id="runOnLoad" checked>导入后运行</label>
+<input id="settingsFile" type="file" accept=".json,application/json" hidden>
+</div>
 <div id="presets"><button id="preview">快速预览</button><button id="full">原始采样</button></div>
 <nav id="groups" aria-label="参数分类"></nav>
 <form id="params">
@@ -400,7 +405,7 @@ function adapt(){
  $('scope').textContent=full?'全量计算':'限时计算';
  $('scopeHint').textContent=full?'改变显影时间时可复用完整到达时间场。':'达到指定时间即停止传播，未到达区域显示为灰色。胶厚为前沿插值估计。';
 }
-function setForm(p,sampling=false){
+function setForm(p,sampling=false,exact=false){
  for(const k of fields){
   if(sampling&&!['N','Ns','dx','dz'].includes(k))continue;
   const el=entry(k);
@@ -412,8 +417,8 @@ function setForm(p,sampling=false){
   buildLayers(entry("films").value);
   p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
   for(const key of ['source_data','mask_data','wave_data'])entry(key).oninput();
-  if(p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
-  if(!p.cd)entry('cd').value=p.pitch/2;
+  if(!exact&&p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
+  if(!exact&&!p.cd)entry('cd').value=p.pitch/2;
  }
  markChanged();
 }
@@ -421,11 +426,11 @@ function num(el){
  if(el.value.trim()===''||!Number.isFinite(+el.value))throw Error('请填写有效的数值参数');
  return +el.value;
 }
-function parameters(){
+function parameters(all=false){
  const p={};
  for(const k of fields){
   const el=entry(k);
-  if($('wrap_'+k)?.hidden)continue;
+  if(!all&&$('wrap_'+k)?.hidden)continue;
   p[k]=el.type==='checkbox'?el.checked:el.type==='number'?num(el):el.value;
  }
  p.zernike=Array.from($('zlist').querySelectorAll('input'),num);
@@ -469,7 +474,36 @@ $('params').oninput=e=>{if(e.target.type!=='file')markChanged()};
 $('params').onsubmit=e=>{e.preventDefault();run()};
 $('preview').onclick=()=>setForm(presets.preview,true);
 $('full').onclick=()=>setForm(presets.full,true);
-$('reset').onclick=()=>setForm(presets.preview);
+let matlabOptions;
+$('reset').onclick=()=>{matlabOptions=undefined;setForm(presets.preview)};
+async function checkSettings(doc){
+ const checked=await json('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(doc)});
+ for(const [key,options] of Object.entries(choices)){
+  if(!Object.hasOwn(options,checked.parameters[key]))throw Error('未知选项 '+key);
+ }
+ return checked;
+}
+$('exportSettings').onclick=async()=>{
+ try{
+  const doc=await checkSettings({schema:'LithoLab/settings/1',parameters:parameters(true),matlab:matlabOptions});
+  const file=new Blob([JSON.stringify(doc,null,2)],{type:'application/json'});
+  const link=document.createElement('a');
+  link.download='litho_settings.json';link.href=URL.createObjectURL(file);link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000);$('err').hidden=true;
+ }catch(e){alertError(e)}
+};
+$('importSettings').onclick=()=>{if(!busy)$('settingsFile').click()};
+$('settingsFile').onchange=async e=>{
+ const file=e.target.files[0];e.target.value='';
+ if(!file)return;
+ try{
+  const doc=await checkSettings(JSON.parse(await file.text()));
+  if(busy)throw Error('请等待当前仿真结束');
+  setForm(doc.parameters,false,true);matlabOptions=doc.matlab;
+  $('err').hidden=true;
+  if($('runOnLoad').checked)await run();
+ }catch(e){alertError(e)}
+};
 stages.forEach(([label],i)=>{
  const b=document.createElement('button');
  b.innerHTML='<span>'+String(i+1).padStart(2,'0')+'</span>'+label;
@@ -599,6 +633,7 @@ $('stop').onclick=async()=>{
 };
 async function run(){
  if(busy)return;
+ $('importSettings').disabled=true;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
@@ -623,7 +658,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   $('stop').hidden=true;$('run').hidden=false;
-  busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
+  busy=false;$('importSettings').disabled=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
   for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }

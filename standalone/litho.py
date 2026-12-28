@@ -1697,6 +1697,11 @@ figcaption{margin-top:5px}
 <main>
 <aside>
 <div class="row"><h2>工艺参数</h2><button id="reset">恢复默认</button></div>
+<div class="row" style="margin-top:10px">
+<button id="importSettings">导入 JSON</button><button id="exportSettings">导出 JSON</button>
+<label class="check"><input type="checkbox" id="runOnLoad" checked>导入后运行</label>
+<input id="settingsFile" type="file" accept=".json,application/json" hidden>
+</div>
 <div id="presets"><button id="preview">快速预览</button><button id="full">原始采样</button></div>
 <nav id="groups" aria-label="参数分类"></nav>
 <form id="params">
@@ -1957,7 +1962,7 @@ function adapt(){
  $('scope').textContent=full?'全量计算':'限时计算';
  $('scopeHint').textContent=full?'改变显影时间时可复用完整到达时间场。':'达到指定时间即停止传播，未到达区域显示为灰色。胶厚为前沿插值估计。';
 }
-function setForm(p,sampling=false){
+function setForm(p,sampling=false,exact=false){
  for(const k of fields){
   if(sampling&&!['N','Ns','dx','dz'].includes(k))continue;
   const el=entry(k);
@@ -1969,8 +1974,8 @@ function setForm(p,sampling=false){
   buildLayers(entry("films").value);
   p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
   for(const key of ['source_data','mask_data','wave_data'])entry(key).oninput();
-  if(p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
-  if(!p.cd)entry('cd').value=p.pitch/2;
+  if(!exact&&p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
+  if(!exact&&!p.cd)entry('cd').value=p.pitch/2;
  }
  markChanged();
 }
@@ -1978,11 +1983,11 @@ function num(el){
  if(el.value.trim()===''||!Number.isFinite(+el.value))throw Error('请填写有效的数值参数');
  return +el.value;
 }
-function parameters(){
+function parameters(all=false){
  const p={};
  for(const k of fields){
   const el=entry(k);
-  if($('wrap_'+k)?.hidden)continue;
+  if(!all&&$('wrap_'+k)?.hidden)continue;
   p[k]=el.type==='checkbox'?el.checked:el.type==='number'?num(el):el.value;
  }
  p.zernike=Array.from($('zlist').querySelectorAll('input'),num);
@@ -2026,7 +2031,36 @@ $('params').oninput=e=>{if(e.target.type!=='file')markChanged()};
 $('params').onsubmit=e=>{e.preventDefault();run()};
 $('preview').onclick=()=>setForm(presets.preview,true);
 $('full').onclick=()=>setForm(presets.full,true);
-$('reset').onclick=()=>setForm(presets.preview);
+let matlabOptions;
+$('reset').onclick=()=>{matlabOptions=undefined;setForm(presets.preview)};
+async function checkSettings(doc){
+ const checked=await json('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(doc)});
+ for(const [key,options] of Object.entries(choices)){
+  if(!Object.hasOwn(options,checked.parameters[key]))throw Error('未知选项 '+key);
+ }
+ return checked;
+}
+$('exportSettings').onclick=async()=>{
+ try{
+  const doc=await checkSettings({schema:'LithoLab/settings/1',parameters:parameters(true),matlab:matlabOptions});
+  const file=new Blob([JSON.stringify(doc,null,2)],{type:'application/json'});
+  const link=document.createElement('a');
+  link.download='litho_settings.json';link.href=URL.createObjectURL(file);link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000);$('err').hidden=true;
+ }catch(e){alertError(e)}
+};
+$('importSettings').onclick=()=>{if(!busy)$('settingsFile').click()};
+$('settingsFile').onchange=async e=>{
+ const file=e.target.files[0];e.target.value='';
+ if(!file)return;
+ try{
+  const doc=await checkSettings(JSON.parse(await file.text()));
+  if(busy)throw Error('请等待当前仿真结束');
+  setForm(doc.parameters,false,true);matlabOptions=doc.matlab;
+  $('err').hidden=true;
+  if($('runOnLoad').checked)await run();
+ }catch(e){alertError(e)}
+};
 stages.forEach(([label],i)=>{
  const b=document.createElement('button');
  b.innerHTML='<span>'+String(i+1).padStart(2,'0')+'</span>'+label;
@@ -2156,6 +2190,7 @@ $('stop').onclick=async()=>{
 };
 async function run(){
  if(busy)return;
+ $('importSettings').disabled=true;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
@@ -2180,7 +2215,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   $('stop').hidden=true;$('run').hidden=false;
-  busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
+  busy=false;$('importSettings').disabled=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
   for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
@@ -2410,6 +2445,44 @@ def parse_settings(obj):
     return p
 
 
+def parameter_file(obj):
+    """Validate a complete portable snapshot before touching GUI controls."""
+    if not isinstance(obj, dict) or obj.get("schema") != "LithoLab/settings/1":
+        raise ValueError("请选择 LithoLab 参数 JSON 文件")
+    values = obj.get("parameters")
+    if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
+        raise ValueError("参数字段缺失或不兼容")
+    options = obj.get("matlab", {"dense": False, "use_mex": True})
+    if (
+        not isinstance(options, dict)
+        or set(options) != {"dense", "use_mex"}
+        or not all(isinstance(v, bool) for v in options.values())
+    ):
+        raise ValueError("MATLAB 求解选项无效")
+    p = parse_settings(values.copy())
+    for key in ("source_data", "mask_data", "wave_data", "rectangles"):
+        a = np.asarray(getattr(p, key))
+        if not a.size:
+            if (
+                (key == "source_data" and p.source_type == "txt")
+                or (key == "mask_data" and p.mask_type == "txt")
+                or (key == "rectangles" and p.mask_type == "custom")
+            ):
+                raise ValueError(f"请提供 {key}")
+            continue
+        if (
+            a.ndim != 2
+            or a.shape[1] != (5 if key == "rectangles" else len(a))
+            or not np.isfinite(a).all()
+        ):
+            raise ValueError(f"{key} 尺寸或数值无效")
+        if key == "source_data" and (a.min() < 0 or a.max() == 0):
+            raise ValueError("无效光源权重")
+        if key == "mask_data" and (a.min() < 0 or a.max() > 1):
+            raise ValueError("掩膜振幅须在 0–1 之间")
+    return {"schema": obj["schema"], "parameters": asdict(p), "matlab": options}
+
+
 class Experiment:
     def __init__(self, p):
         self.initial = replace(p, full_development=False)
@@ -2513,7 +2586,7 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path not in ("/run", "/preview", "/stop")
+                    url.path not in ("/run", "/preview", "/stop", "/settings")
                     or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
@@ -2524,6 +2597,8 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path == "/stop":
                     exp.stop()
                     return self.reply({"ok": True})
+                if url.path == "/settings":
+                    return self.reply(parameter_file(json.loads(body)))
                 p = parse_settings(json.loads(body))
                 if url.path == "/preview":
                     return self.reply(preview(p))

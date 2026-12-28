@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 import zipfile
-from dataclasses import replace
+from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +20,7 @@ from litholab.__main__ import (
     export_text,
     export_zip,
     matlab_archive,
+    parameter_file,
     parse_settings,
     preview,
     view,
@@ -54,6 +55,45 @@ def example():
 
 
 class Inputs(unittest.TestCase):
+    def test_settings_file(self):
+        p = replace(
+            example(),
+            N=24,
+            dz=180,
+            polarization="unpolarized",
+            wave_data=((0.015,),),
+            rectangles=((0, 0, 100, 200, 0.8),),
+            zernike=np.arange(37) * 0.001,
+            full_development=False,
+            dose=173.5,
+        )
+        doc = {
+            "schema": "LithoLab/settings/1",
+            "parameters": asdict(p),
+            "matlab": {"dense": False, "use_mex": False},
+        }
+        doc["parameters"]["wave_data"] = "0.015"
+        saved = json.loads(json.dumps(parameter_file(doc)))
+        self.assertEqual(saved["matlab"], doc["matlab"])
+        restored = parse_settings(parameter_file(saved)["parameters"])
+        self.assertEqual(restored, p)
+        original, replayed = simulate(p), simulate(restored)
+        for key in ("air", "bulk", "height"):
+            assert_array_equal(original[key], replayed[key])
+        for change in (
+            {"zernike": [1]},
+            {"source_data": [[1, 2]]},
+            {"mask_data": []},
+            {"N": 0},
+        ):
+            with self.assertRaises(ValueError):
+                parameter_file(
+                    {**saved, "parameters": {**saved["parameters"], **change}}
+                )
+        del saved["parameters"]["seconds"]
+        with self.assertRaises(ValueError):
+            parameter_file(saved)
+
     def test_unpolarized(self):
         for kind, mode in (
             ("denseLines", "A"),

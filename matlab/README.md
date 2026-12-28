@@ -8,6 +8,21 @@ LithoLab
 
 建议使用 MATLAB R2020b 或更新版本，保留 UTF-8 编码。基础计算使用 MATLAB 自带函数，无需 Python、附加工具箱或编译器。界面初始化时会自动运行快速预览。需要调试单个步骤时，可在文件中的局部函数内设断点。
 
+## 保存参数与复现实验
+
+- Python 桌面和网页版在「工艺参数」下点击「导出 JSON」。点击「导入 JSON」并选择文件后默认自动运行。取消「导入后运行」可先核对或修改参数。
+- MATLAB 在窗口的「仿真参数」菜单选择「导出当前参数 JSON」。下次选择「导入 JSON 并运行」或「仅导入 JSON」。
+
+两版共用 `LithoLab/settings/1` 格式。导出读取当前表单，包含尚未运行的修改、隐藏选项、光源和掩膜矩阵、自定义矩形、像差矩阵及 37 项系数、膜层表、曝光、烘烤和显影设置。TXT 数值嵌入文件，换电脑无需原 TXT。MATLAB 的 `dense` 和 `use_mex` 单独保存在 `matlab` 中，Python 保留这两个选项供回传。仅导入时右侧仍是上次运行结果。完整结果另存 MAT 或 ZIP，ZIP 中的 `manifest.json` 仅供查阅。
+
+```matlab
+p = LithoLab('defaults');
+p.fullDevelopment = false;
+path = LithoLab('exportsettings',p,'litho_settings.json');
+q = LithoLab('importsettings',path);
+r = LithoLab('simulate',q);
+```
+
 MATLAB R2021b 及以上版本在可用时通过 `backgroundPool` 执行启动预览和后续仿真，命令行可继续运行其他脚本。较旧版本、GNU Octave 或后台任务提交失败时使用同步计算。直接调用 `LithoLab('simulate',p)` 仍同步返回结果。
 
 窗口使用普通非模态模式并隐藏图形句柄。默认设置下，`close all` 保留工作台，`plot` 也不会覆盖其图像。关闭窗口时会取消该窗口尚未完成的后台任务。
