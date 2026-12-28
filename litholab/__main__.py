@@ -33,7 +33,7 @@ if __package__:
         read_matrix,
         source_fields,
     )
-    from .process import simulate
+    from .process import cursor_profiles, simulate
 
 HTML = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
 
@@ -275,6 +275,9 @@ class Handler(BaseHTTPRequestHandler):
             if exp.result is None:
                 return self.reply({"message": "请先运行模拟"}, 409)
             p, data = exp.result
+            if url.path == "/profile":
+                q = parse_qs(url.query)
+                return self.reply(cursor_profiles(data, int(q["x"][0]), int(q["y"][0])))
             if url.path == "/view":
                 query = parse_qs(url.query)
                 buf = view(

@@ -12,7 +12,7 @@ from scipy.io import savemat
 
 if __package__:
     from .optics import fringe_modes, ray_fields
-    from .process import development_rate
+    from .process import cursor_profiles, development_rate
 
 
 def archive(file, p, result):
@@ -105,7 +105,18 @@ PUPIL_KEYS = (
 VIEW_KEYS = (
     SOURCE_KEYS
     + PUPIL_KEYS
-    + ("mask", "air", "air3d", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+    + (
+        "mask",
+        "air",
+        "air3d",
+        "bulk",
+        "latent",
+        "peb",
+        "rate",
+        "arrival",
+        "remaining",
+        "height",
+    )
 )
 UNITS = {
     "pupil_angle": "rad",
@@ -278,6 +289,23 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         with bundle.open(name + ".csv", "w") as out:
             np.savetxt(out, a, header=header, comments="", delimiter=",", fmt="%.17g")
 
+    if key in SOURCE_KEYS or key in PUPIL_KEYS:
+        column = row = p.N // 2
+    for axis, fit in zip("xy", cursor_profiles(data, column, row)):
+        if fit:
+            csv(
+                "profile_" + axis,
+                "height_nm,left_nm,right_nm,fit_left_nm,fit_right_nm,cd_nm,left_deg,right_deg,ridge",
+                np.column_stack(
+                    (
+                        fit["levels"],
+                        fit["walls"],
+                        fit["fitted"],
+                        fit["cd"],
+                        np.tile([*fit["angles"], int(fit["ridge"])], (9, 1)),
+                    )
+                ),
+            )
     csv(
         "sources",
         "index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez",

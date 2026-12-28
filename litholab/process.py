@@ -199,3 +199,58 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     data["timeLimit"] = np.inf if limit is None else limit
     data["elapsed"] = time.perf_counter() - started
     return data
+
+
+def fit_profile(x, height, index, thickness):
+    """Trace one ridge or opening from its half-height crossings. Units are nm."""
+    x, h = np.asarray(x), np.asarray(height)
+    if not 0 <= index < len(x):
+        raise ValueError("截线位置越界")
+    ridge = bool(h[index] >= thickness / 2)
+    inside = (h >= thickness / 2) == ridge
+    edges = np.flatnonzero(inside[1:] != inside[:-1])
+    j = np.searchsorted(edges, index)
+    if not 0 < j < len(edges):
+        return None
+    # Stop before the neighbouring feature, including in a periodic pattern.
+    lo = edges[j - 2] + 1 if j >= 2 else 0
+    hi = edges[j + 1] + 1 if j + 1 < len(edges) else len(x)
+    a, b = edges[j - 1] + 1, edges[j] + 1
+    sign = 1 if ridge else -1
+    peak = a + np.argmax(sign * h[a:b])
+    levels = thickness * np.arange(1, 10) / 10
+    sides = []
+    for ids in (np.arange(peak, lo - 1, -1), np.arange(peak, hi)):
+        u, v = x[ids], h[ids]
+        points = []
+        for z in levels:
+            crossings = np.flatnonzero(
+                (sign * (v[:-1] - z) >= 0) & (sign * (v[1:] - z) < 0)
+            )
+            if len(crossings) != 1:
+                return None
+            i = crossings[0]
+            points.append(u[i] + (z - v[i]) * (u[i + 1] - u[i]) / (v[i + 1] - v[i]))
+        sides.append(points)
+    walls = np.array(sides).T
+    if np.any(walls[:, 1] <= walls[:, 0]):
+        return None
+    # Regress lateral position against height so vertical walls remain well posed.
+    slope, intercept = np.polyfit(levels[1:-1], walls[1:-1], 1)
+    fitted = levels[:, None] * slope + intercept
+    return {
+        "ridge": ridge,
+        "levels": levels.tolist(),
+        "walls": walls.tolist(),
+        "fitted": fitted.tolist(),
+        "angles": np.degrees(np.arctan2(1, abs(slope))).tolist(),
+        "cd": (walls[:, 1] - walls[:, 0]).tolist(),
+    }
+
+
+def cursor_profiles(data, column, row):
+    x, h = data["x"], data["height"]
+    if not (0 <= column < len(x) and 0 <= row < len(x)):
+        raise ValueError("截线位置越界")
+    d = data["z_edges"][-1]
+    return [fit_profile(x, h[row, :], column, d), fit_profile(x, h[:, column], row, d)]

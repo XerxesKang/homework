@@ -34,6 +34,8 @@ switch lower(action)
         out = exportViews(varargin{:});
     case 'rate'
         out = rateModel(varargin{:});
+    case 'fitprofile'
+        out=fitProfile(varargin{:});
     case 'views'
         out = makeViews(varargin{:});
     case 'zernike'
@@ -1102,7 +1104,7 @@ items = {
     'rate',    '09   显影速率',           'nm/s'
     'arrival', '10   显影液到达时间',     's'
     'remaining','11   显影后保留区域',    '0 / 1'
-    'height',  '12   剩余胶厚',           'nm'
+    'height',  '12   剩余胶厚 · 轮廓拟合',           'nm'
     };
 end
 
@@ -1161,6 +1163,43 @@ if any(strcmp(key,{'mask','remaining'}))
 elseif v.range(1)==v.range(2)
     v.range = [min(0,v.range(1)) max(1,v.range(2))];
 end
+end
+
+function fit=fitProfile(x,h,index,d)
+% Follow one half-height feature, stopping before each neighbouring feature.
+x=x(:); h=h(:); fit=[];
+ridge=h(index)>=d/2; signH=2*ridge-1;
+edges=find(diff(h>=d/2));
+j=find(edges>=index,1);
+if isempty(j) || j==1, return; end
+lo=1; hi=numel(x);
+if j>2, lo=edges(j-2)+1; end
+if j<numel(edges), hi=edges(j+1); end
+[~,peak]=max(signH*h(edges(j-1)+1:edges(j)));
+peak=peak+edges(j-1);
+levels=d*(1:9)'/10; walls=zeros(9,2);
+for side=1:2
+    if side==1, ids=peak:-1:lo; else, ids=peak:hi; end
+    u=x(ids); v=h(ids);
+    for k=1:9
+        z=levels(k);
+        i=find(signH*(v(1:end-1)-z)>=0 & signH*(v(2:end)-z)<0);
+        if numel(i)~=1, return; end
+        walls(k,side)=u(i)+(z-v(i))*(u(i+1)-u(i))/(v(i+1)-v(i));
+    end
+end
+cd=walls(:,2)-walls(:,1);
+if any(cd<=0), return; end
+design=[levels ones(9,1)];
+coeff=design(2:8,:)\walls(2:8,:);
+fit=struct('ridge',ridge,'levels',levels,'walls',walls,'cd',cd,...
+    'fitted',design*coeff,'angles',atan2d(1,abs(coeff(1,:))));
+end
+
+function fits=cursorProfiles(r,idx)
+d=r.z_edges(end);
+fits={fitProfile(r.x,r.height(idx(2),:),idx(1),d),...
+      fitProfile(r.x,r.height(:,idx(1)),idx(2),d)};
 end
 
 function rate = rateModel(peb,p)
@@ -1275,6 +1314,19 @@ for j=1:numel(names)
     info.parameters.(name)=controls.(key);
 end
 writeTable(fullfile(folder,'manifest.json'),jsonencode(info),[]);
+if any(strcmp(key,{'height','remaining','arrival','rate','peb','latent','bulk','air','air3d','mask'}))
+    fits=cursorProfiles(r,idx);
+else
+    fits=cursorProfiles(r,[1 1]*(floor(p.N/2)+1));
+end
+axesNames='xy';
+for j=1:2
+    fit=fits{j};
+    if isempty(fit), continue; end
+    writeTable(fullfile(folder,['profile_' axesNames(j) '.csv']),...
+        'height_nm,left_nm,right_nm,fit_left_nm,fit_right_nm,cd_nm,left_deg,right_deg,ridge',...
+        [fit.levels fit.walls fit.fitted fit.cd repmat([fit.angles fit.ridge],9,1)]);
+end
 writeTable(fullfile(folder,'sources.csv'),'index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez', ...
     [(1:size(rays,1)).' rays]);
 writeTable(fullfile(folder,'films.csv'),'layer,n,kappa,thickness_nm', ...
@@ -2180,6 +2232,11 @@ restorePlotTarget(fig,priorFigure);
         else
             profile(topAx,xy,v.xz,px,'X',v.unit,unit,py,'Y');
             profile(bottomAx,xy,v.yz,py,'Y',v.unit,unit,px,'X');
+            if strcmp(key,'height')
+                fits=cursorProfiles(result,cursor);
+                drawFit(topAx,fits{1},'X'); drawFit(bottomAx,fits{2},'Y');
+                setappdata(fig,'profileFits',fits);
+            end
         end
         setappdata(fig,'cursor',cursor);
         restorePlotTarget(fig,previousPlot);
@@ -2218,6 +2275,20 @@ grid(ax,'on');
 line(ax,[point point],ylim(ax),'Color',[.8 .35 .1],'LineStyle','--');
 xlabel(ax,[label ' / ' coordUnit]); ylabel(ax,unit);
 title(ax,sprintf('%s 方向剖面     %s = %.4g %s',label,other,fixed,coordUnit));
+end
+
+function drawFit(ax,fit,label)
+if isempty(fit)
+    title(ax,[label ' · 无完整双侧轮廓']); return
+end
+for side=1:2
+    line(ax,fit.fitted([2 8],side),fit.levels([2 8]),'Color',[0 .52 .42],'LineWidth',2);
+    line(ax,fit.walls([1 5 9],side),fit.levels([1 5 9]),'Color',[0 .52 .42],...
+        'LineStyle','none','Marker','o');
+end
+kind='开口'; if fit.ridge, kind='胶线'; end
+title(ax,{sprintf('%s · %s   左/右侧壁角 %.2f° / %.2f°',label,kind,fit.angles),...
+    sprintf('上/中/下 CD   %.4g / %.4g / %.4g nm',fit.cd([9 5 1]))},'FontSize',9);
 end
 
 function surfaceView(ax,v,unit,azimuth)

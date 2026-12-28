@@ -36,7 +36,7 @@ from litholab.optics import (
     read_matrix,
     source_fields,
 )
-from litholab.process import development_rate, fmm3d_develop, simulate
+from litholab.process import development_rate, fit_profile, fmm3d_develop, simulate
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "matlab/examples"
 
@@ -422,6 +422,20 @@ class Inputs(unittest.TestCase):
 
 
 class Development(unittest.TestCase):
+    def test_profile_cd_and_angles(self):
+        x = np.arange(-5.0, 6.0)
+        h = np.clip(5 - abs(x), 0, 4)
+        for ridge in (True, False):
+            fit = fit_profile(x, h if ridge else 4 - h, 5, 4)
+            self.assertEqual(fit["ridge"], ridge)
+            assert_allclose(fit["angles"], [45, 45])
+            assert_allclose(fit["walls"], fit["fitted"], atol=1e-12)
+            expected = [9.2, 6, 2.8]
+            assert_allclose(fit["cd"][::4], expected if ridge else expected[::-1])
+        self.assertIsNone(fit_profile(x, h, 0, 4))
+        self.assertIsNone(fit_profile(x, h * 0, 5, 4))
+        self.assertIsNone(fit_profile(x, h * 0.75, 5, 4))
+
     def test_identical_sections_match_full_grid(self):
         rng = np.random.default_rng(42)
         spacing = (10, 20, 20)

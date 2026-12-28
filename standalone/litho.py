@@ -1237,6 +1237,61 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     return data
 
 
+def fit_profile(x, height, index, thickness):
+    """Trace one ridge or opening from its half-height crossings. Units are nm."""
+    x, h = np.asarray(x), np.asarray(height)
+    if not 0 <= index < len(x):
+        raise ValueError("截线位置越界")
+    ridge = bool(h[index] >= thickness / 2)
+    inside = (h >= thickness / 2) == ridge
+    edges = np.flatnonzero(inside[1:] != inside[:-1])
+    j = np.searchsorted(edges, index)
+    if not 0 < j < len(edges):
+        return None
+    # Stop before the neighbouring feature, including in a periodic pattern.
+    lo = edges[j - 2] + 1 if j >= 2 else 0
+    hi = edges[j + 1] + 1 if j + 1 < len(edges) else len(x)
+    a, b = edges[j - 1] + 1, edges[j] + 1
+    sign = 1 if ridge else -1
+    peak = a + np.argmax(sign * h[a:b])
+    levels = thickness * np.arange(1, 10) / 10
+    sides = []
+    for ids in (np.arange(peak, lo - 1, -1), np.arange(peak, hi)):
+        u, v = x[ids], h[ids]
+        points = []
+        for z in levels:
+            crossings = np.flatnonzero(
+                (sign * (v[:-1] - z) >= 0) & (sign * (v[1:] - z) < 0)
+            )
+            if len(crossings) != 1:
+                return None
+            i = crossings[0]
+            points.append(u[i] + (z - v[i]) * (u[i + 1] - u[i]) / (v[i + 1] - v[i]))
+        sides.append(points)
+    walls = np.array(sides).T
+    if np.any(walls[:, 1] <= walls[:, 0]):
+        return None
+    # Regress lateral position against height so vertical walls remain well posed.
+    slope, intercept = np.polyfit(levels[1:-1], walls[1:-1], 1)
+    fitted = levels[:, None] * slope + intercept
+    return {
+        "ridge": ridge,
+        "levels": levels.tolist(),
+        "walls": walls.tolist(),
+        "fitted": fitted.tolist(),
+        "angles": np.degrees(np.arctan2(1, abs(slope))).tolist(),
+        "cd": (walls[:, 1] - walls[:, 0]).tolist(),
+    }
+
+
+def cursor_profiles(data, column, row):
+    x, h = data["x"], data["height"]
+    if not (0 <= column < len(x) and 0 <= row < len(x)):
+        raise ValueError("截线位置越界")
+    d = data["z_edges"][-1]
+    return [fit_profile(x, h[row, :], column, d), fit_profile(x, h[:, column], row, d)]
+
+
 # export.py
 """Numerical archives, portable run bundles and GUI planes."""
 
@@ -1341,7 +1396,18 @@ PUPIL_KEYS = (
 VIEW_KEYS = (
     SOURCE_KEYS
     + PUPIL_KEYS
-    + ("mask", "air", "air3d", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+    + (
+        "mask",
+        "air",
+        "air3d",
+        "bulk",
+        "latent",
+        "peb",
+        "rate",
+        "arrival",
+        "remaining",
+        "height",
+    )
 )
 UNITS = {
     "pupil_angle": "rad",
@@ -1514,6 +1580,23 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         with bundle.open(name + ".csv", "w") as out:
             np.savetxt(out, a, header=header, comments="", delimiter=",", fmt="%.17g")
 
+    if key in SOURCE_KEYS or key in PUPIL_KEYS:
+        column = row = p.N // 2
+    for axis, fit in zip("xy", cursor_profiles(data, column, row)):
+        if fit:
+            csv(
+                "profile_" + axis,
+                "height_nm,left_nm,right_nm,fit_left_nm,fit_right_nm,cd_nm,left_deg,right_deg,ridge",
+                np.column_stack(
+                    (
+                        fit["levels"],
+                        fit["walls"],
+                        fit["fitted"],
+                        fit["cd"],
+                        np.tile([*fit["angles"], int(fit["ridge"])], (9, 1)),
+                    )
+                ),
+            )
     csv(
         "sources",
         "index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez",
@@ -1775,7 +1858,7 @@ const stages=[
  ['显影速率',{rate:'局部溶解速率'},'正性光刻胶显影模型。亮区的局部溶解速度较快。'],
  ['到达时间',{arrival:'显影液到达时间'},'使用一阶快速行进法，从胶层顶部沿三维空间传播。'],
  ['剩余胶',{remaining:'显影后胶形'},'亮区表示保留的光刻胶，暗区表示显影液已到达。'],
- ['胶厚',{height:'剩余胶厚'},'按各列首次保留光刻胶的深度计算，并在相邻采样点间线性插值。完全清除处为零。']
+ ['胶厚',{height:'剩余胶厚 · 轮廓拟合'},'点击胶线或开口。绿线拟合原胶厚 20%–80% 区间，圆点为 90%、50%、10% 高度的边界。']
 ];
 const colors=['#0a1534','#183c80','#176fa2','#19a8ae','#71d4a6','#e3ea7a','#ffce52'];
 $('scale').style.background='linear-gradient(to right,'+colors.join(',')+')';
@@ -2259,7 +2342,7 @@ function chartCanvas(canvas){
  const g=canvas.getContext('2d');g.scale(dpr,dpr);
  return [g,w,h];
 }
-function lineChart(canvas,vals,index){
+function lineChart(canvas,vals,index,fit){
  const [g,w,h]=chartCanvas(canvas),[lo,hi]=limits(vals);
  const left=58,right=w-12,top=12,bottom=h-10;
  g.font='11px system-ui';g.fillStyle='#66738a';g.textAlign='right';
@@ -2274,6 +2357,16 @@ function lineChart(canvas,vals,index){
  if(vals.length===1)g.lineTo(right,bottom-(bottom-top)*(vals[0]-lo)/(hi-lo));
  g.stroke();g.lineTo(right,bottom);g.lineTo(left,bottom);g.closePath();g.fillStyle='#3054d612';g.fill();
  g.strokeStyle='#dd842c';g.setLineDash([4,4]);g.beginPath();g.moveTo(position(index),top);g.lineTo(position(index),bottom);g.stroke();
+ if(fit){
+  const xx=v=>position(v/slice.a.step+slice.a.mid),yy=v=>bottom-(bottom-top)*(v-lo)/(hi-lo);
+  g.setLineDash([]);g.strokeStyle='#00836e';g.fillStyle='#00836e';g.lineWidth=2.5;
+  for(const side of [0,1]){
+   g.beginPath();for(const i of [1,7])g.lineTo(xx(fit.fitted[i][side]),yy(fit.levels[i]));g.stroke();
+   for(const i of [0,4,8]){
+    g.beginPath();g.arc(xx(fit.walls[i][side]),yy(fit.levels[i]),3,0,2*Math.PI);g.fill();
+   }
+  }
+ }
 }
 function surface(canvas,plane,n,lo,hi,angle){
  const [g,w,h]=chartCanvas(canvas),theta=angle*Math.PI/180,c=Math.cos(theta),s=Math.sin(theta);
@@ -2326,7 +2419,12 @@ function drawCharts(){
     $('z').value=Math.floor(nz*e.offsetY/el.clientHeight);
     $(k?'y':'x').value=Math.floor(n*e.offsetX/el.clientWidth);render();
    };
-  }else lineChart(el,vals,k?y:x);
+  }else lineChart(el,vals,k?y:x,slice.fits?.[k]);
+  if(slice.fits){
+   const fit=slice.fits[k];
+   $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 上/中/下 CD '+[8,4,0].map(i=>fmt(fit.cd[i])).join(' / ')+' nm':'无完整双侧轮廓';
+   if(fit)$(id+'Label').textContent=axisName+' · 左/右 '+fit.angles.map(v=>v.toFixed(1)+'°').join(' / ');
+  }
   setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ 0 – '+fmt(result.z.at(-1))+' nm':''),right);
  });
 }
@@ -2337,6 +2435,7 @@ async function render(){
   const res=await fetch('/view?key='+key+'&z='+z+'&x='+x+'&y='+y);
   if(!res.ok)throw Error('数据读取失败');
   const data=new Float32Array(await res.arrayBuffer());
+  const fits=key==='height'?await json('/profile?x='+x+'&y='+y):null;
   if(id!==requestId)return;
   const count=n*(volume?result.z.length:1);
   if(data.length!==n*n+2*count)throw Error('网格与结果不匹配，请重新计算');
@@ -2368,7 +2467,7 @@ async function render(){
   const url='/views.txt?key='+key+'&z='+z+'&x='+x+'&y='+y+'&part=';
   part.onchange=()=>{$('txt').href=url+part.value};part.onchange();
   $('allTxt').dataset.url='/views.zip?'+new URLSearchParams({key,x,y,z});$('txtTools').hidden=false;
-  slice={plane,parts,a,x,y,z,lo,hi,volume};drawCharts();
+  slice={plane,parts,a,x,y,z,lo,hi,volume,fits};drawCharts();
  }catch(e){alertError(e)}
 }
 $('plan').onclick=e=>{
@@ -2621,6 +2720,9 @@ class Handler(BaseHTTPRequestHandler):
             if exp.result is None:
                 return self.reply({"message": "请先运行模拟"}, 409)
             p, data = exp.result
+            if url.path == "/profile":
+                q = parse_qs(url.query)
+                return self.reply(cursor_profiles(data, int(q["x"][0]), int(q["y"][0])))
             if url.path == "/view":
                 query = parse_qs(url.query)
                 buf = view(
