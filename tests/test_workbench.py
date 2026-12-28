@@ -76,6 +76,17 @@ class Inputs(unittest.TestCase):
         exp.start(exp.initial)
         self.assertEqual(exp.status["state"], "done")
 
+    def test_air_sweep(self):
+        for kind in ("denseLines", "denseHoles", "isolatedHole"):
+            p = Settings(N=33, Ns=5, dx=60, dz=300, defocus=-110, mask_type=kind)
+            r = aerial_bulk(p)
+            assert_array_equal(r["air3d"][0], r["air"])
+            assert_array_equal(r["air_defocus"], p.defocus + r["z"])
+            for i in (1, -1):
+                ref = aerial_bulk(replace(p, defocus=float(p.defocus + r["z"][i])))
+                assert_allclose(r["air3d"][i], ref["air"], atol=1e-12)
+            self.assertGreater(np.ptp(r["air3d"], axis=0).max(), 1e-6)
+
     def test_large_settings_and_preview(self):
         p = Settings(
             N=9,
@@ -95,7 +106,7 @@ class Inputs(unittest.TestCase):
         live = preview(replace(p, defocus=250))
         self.assertEqual(live["slices"], len(r["z"]))
         self.assertGreater(live["wave_range"][1], 0.3)
-        self.assertAlmostEqual(live["volume_mib"], 9**2 * 176 * 41 / 1024**2)
+        self.assertAlmostEqual(live["volume_mib"], 9**2 * 176 * 49 / 1024**2)
         self.assertGreater(np.max(live["amplitude"]), 1)
 
     def test_source_grid_parity_and_size(self):
@@ -265,7 +276,7 @@ class Development(unittest.TestCase):
         buf = BytesIO()
         export_text(buf, p, data, "bulk", 4, 2, 3, "all")
         with zipfile.ZipFile(buf) as files:
-            self.assertEqual(len(files.namelist()), 80)
+            self.assertEqual(len(files.namelist()), 83)
             self.assertIsNone(files.testzip())
             info = json.loads(files.read("manifest.json"))
             self.assertEqual(info["cursor_xyz"], [3, 4, 5])
@@ -286,7 +297,7 @@ class Development(unittest.TestCase):
             f = loadmat(files.open("fields.mat"), simplify_cells=True)["fields"]
             self.assertEqual(f["z_index"], 5)
             self.assertEqual(f["weight"], data["source"].max())
-            self.assertEqual(sum(k.endswith(".txt") for k in files.namelist()), 72)
+            self.assertEqual(sum(k.endswith(".txt") for k in files.namelist()), 75)
             mat = loadmat(BytesIO(files.read("data.mat")), simplify_cells=True)["data"]
             assert_array_equal(mat["bulk"], data["bulk"].transpose(1, 2, 0))
             assert_array_equal(mat["arrival"], data["arrival"].transpose(1, 2, 0))

@@ -103,7 +103,7 @@ PUPIL_KEYS = (
 VIEW_KEYS = (
     SOURCE_KEYS
     + PUPIL_KEYS
-    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+    + ("mask", "air", "air3d", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
 )
 UNITS = {
     "pupil_angle": "rad",
@@ -111,6 +111,7 @@ UNITS = {
     "theta": "deg",
     "alpha": "1/nm",
     "air": "relative",
+    "air3d": "relative",
     "bulk": "relative",
     "rate": "nm/s",
     "arrival": "s",

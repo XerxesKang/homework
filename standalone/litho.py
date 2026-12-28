@@ -562,6 +562,12 @@ def _basis(p, fx, fy):
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
+def _focus_sweep(p, img, z):
+    """Extra pupil phase relative to the configured surface defocus."""
+    slope = p.films[0][0] * (1 - img[:, 2, 2]) / p.wavelength
+    return np.exp(2j * np.pi * np.outer(z, slope))
+
+
 def _order_image(p, rays, z, progress):
     # Reciprocal lattice expressed in lab coordinates at mask scale.
     a = np.deg2rad(p.rotation)
@@ -608,7 +614,7 @@ def _order_image(p, rays, z, progress):
     coeff = np.fft.fftn(np.fft.ifftshift(profile), norm="forward").ravel()
     dims = tuple(range(-len(shape), 0))
     m = p.m - 1
-    total = np.zeros((len(z) + 1, size))
+    total = np.zeros((2 * len(z), size))
     records = []
     for i, (sx, sy, weight, *incident) in enumerate(rays):
         fx, fy = (np.array([[sx], [sy]]) + delta) / p.mag
@@ -627,7 +633,8 @@ def _order_image(p, rays, z, progress):
         film = [s.theta[m], s.kz[m], s.t[m], t.t[m], s.r[m], t.r[m]]
         bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
         # Bound the FFT workspace for a large hole unit cell.
-        fields = np.concatenate((air[None], bulk))
+        sweep = air[None] * _focus_sweep(p, img, z)[:, None, :]
+        fields = np.concatenate((sweep, bulk))
         batch = max(1, 500000 // size)
         for start in range(0, len(fields), batch):
             block = fields[start : start + batch]
@@ -672,7 +679,7 @@ def _order_image(p, rays, z, progress):
     extra = {"hole_orders" if holes else "line_orders": np.vstack(records)}
     if holes:
         extra["cell_shape"] = shape
-    return out[0], out[1:], max(shape), extra
+    return out[:len(z)], out[len(z):], max(shape), extra
 
 
 def _order_fields(data, j, h, weight, z):
@@ -740,7 +747,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
         size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
         bulk = np.zeros((len(z), size, size))
-        air = np.zeros((size, size))
+        air = np.zeros_like(bulk)
+        focus = _focus_sweep(p, img, z)
         spectra = _spectra(mask, x, sx, sy, rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
@@ -748,12 +756,13 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
             spectrum = next(spectra)
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
             projected = np.einsum("fij,fj->if", img, field)
-            air += _intensity(projected, rows, cols, size, N)
             px, py = field[:, :2].T
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             # Bound memory of frequency and spatial arrays for large depth stacks.
             for start in range(0, len(z), batch):
                 block = slice(start, start + batch)
+                swept = projected[None] * focus[block, None, :]
+                air[block] += _intensity(swept, rows, cols, size, N)
                 xyz = np.einsum("zcpf,pf->zcf", transfer[block], sp)
                 bulk[block] += _intensity(xyz, rows, cols, size, N)
             progress(i + 1, len(sx))
@@ -824,7 +833,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "tp": grid(pp.t[m]),
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
-        "air": n[0] * air,
+        "air": n[0] * air[0],
+        "air3d": n[0] * air,
+        "air_defocus": p.defocus + z,
         "bulk": abs(n[m] + 1j * k[m]) * bulk,
         "z": z,
         "x": x * p.mag,
@@ -1167,7 +1178,7 @@ PUPIL_KEYS = (
 VIEW_KEYS = (
     SOURCE_KEYS
     + PUPIL_KEYS
-    + ("mask", "air", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
+    + ("mask", "air", "air3d", "bulk", "latent", "peb", "rate", "arrival", "remaining", "height")
 )
 UNITS = {
     "pupil_angle": "rad",
@@ -1175,6 +1186,7 @@ UNITS = {
     "theta": "deg",
     "alpha": "1/nm",
     "air": "relative",
+    "air3d": "relative",
     "bulk": "relative",
     "rate": "nm/s",
     "arrival": "s",
@@ -1551,7 +1563,7 @@ figcaption{margin-top:5px}
 <button id="saveMat" type="button" hidden>MAT 另存为…</button>
 <select id="txtPart" aria-label="导出截面"></select>
 <a id="txt" download>导出当前 TXT</a>
-<small class="summary">归档包含完整体数据、各层复系数、当前深度的最强光源点复电场、5 份 CSV、72 份 TXT 和清单。</small>
+<small class="summary">归档包含完整体数据、各层复系数、当前深度的最强光源点复电场、5 份 CSV、75 份 TXT 和清单。</small>
 <small id="matStatus" role="status"></small>
 </div>
 <div id="err" role="alert" hidden></div>
@@ -1588,7 +1600,7 @@ const stages=[
  ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
  ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
  ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。各层复数系数保留在完整归档、MAT 和 NPZ 中。'],
- ['空间像',{air:'空间像强度'},'三分量电场的模方相加，再对所有光源点做非相干平均。'],
+ ['空间像',{air3d:'3D 空间像 · 离焦扫描',air:'空间像 · 胶面'},'胶面为 z = 0，等效离焦量为设定离焦量 + z。空间像不含膜系反射与吸收。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
  ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
  ['烘烤',{peb:'PEB 后浓度'},'三维高斯扩散使用对称边界。扩散长度由烘烤参数控制。'],
@@ -2105,7 +2117,7 @@ function drawCharts(){
 }
 async function render(){
  const id=++requestId,key=$('metric').value,x=+$('x').value,y=+$('y').value,z=+$('z').value,a=axis(),n=a.n;
- const volume=stage>=5&&stage<=10;
+ const volume=key==='air3d'||(stage>=5&&stage<=10);
  try{
   const res=await fetch('/view?key='+key+'&z='+z+'&x='+x+'&y='+y);
   if(!res.ok)throw Error('数据读取失败');
@@ -2117,13 +2129,13 @@ async function render(){
   const limited=!result.settings.full_development;
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
-  $('hint').textContent=stages[stage][2]+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  $('hint').textContent=stages[stage][2]+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
   $('name').textContent=stages[stage][1][key]+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
   $('zControl').hidden=!volume;
   $('lo').textContent=fmt(lo);$('hi').textContent=fmt(hi);
-  $('unit').textContent=({rate:'nm/s',height:'nm',arrival:'s',theta:'°',alpha:'nm⁻¹',wavefront:'waves',pupil_angle:'rad',air:'相对强度',bulk:'相对强度',remaining:'0 清除　/　1 保留'})[key]||'无量纲';
+  $('unit').textContent=({rate:'nm/s',height:'nm',arrival:'s',theta:'°',alpha:'nm⁻¹',wavefront:'waves',pupil_angle:'rad',air:'相对强度',air3d:'相对强度',bulk:'相对强度',remaining:'0 清除　/　1 保留'})[key]||'无量纲';
   $('zval').textContent=fmt(result.z[z])+' nm';
   $('xval').textContent=fmt((x-a.mid)*a.step)+' '+a.unit;
   $('yval').textContent=fmt((y-a.mid)*a.step)+' '+a.unit;
@@ -2191,7 +2203,7 @@ def preview(p):
 
     slices = 1 + int(np.ceil(p.films[p.m - 1][2] / p.dz))
     # Five real double volumes and one logical volume, excluding workspace.
-    volume_mib = 41 * p.N**2 * slices / 1024**2
+    volume_mib = 49 * p.N**2 * slices / 1024**2
     return {
         "source": small(data["source"]),
         "mask": small(mask),
@@ -2269,6 +2281,7 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
+                            "defocus",
                             "seconds",
                             "full_development",
                         )

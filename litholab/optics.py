@@ -553,6 +553,12 @@ def _basis(p, fx, fy):
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
+def _focus_sweep(p, img, z):
+    """Extra pupil phase relative to the configured surface defocus."""
+    slope = p.films[0][0] * (1 - img[:, 2, 2]) / p.wavelength
+    return np.exp(2j * np.pi * np.outer(z, slope))
+
+
 def _order_image(p, rays, z, progress):
     # Reciprocal lattice expressed in lab coordinates at mask scale.
     a = np.deg2rad(p.rotation)
@@ -599,7 +605,7 @@ def _order_image(p, rays, z, progress):
     coeff = np.fft.fftn(np.fft.ifftshift(profile), norm="forward").ravel()
     dims = tuple(range(-len(shape), 0))
     m = p.m - 1
-    total = np.zeros((len(z) + 1, size))
+    total = np.zeros((2 * len(z), size))
     records = []
     for i, (sx, sy, weight, *incident) in enumerate(rays):
         fx, fy = (np.array([[sx], [sy]]) + delta) / p.mag
@@ -618,7 +624,8 @@ def _order_image(p, rays, z, progress):
         film = [s.theta[m], s.kz[m], s.t[m], t.t[m], s.r[m], t.r[m]]
         bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
         # Bound the FFT workspace for a large hole unit cell.
-        fields = np.concatenate((air[None], bulk))
+        sweep = air[None] * _focus_sweep(p, img, z)[:, None, :]
+        fields = np.concatenate((sweep, bulk))
         batch = max(1, 500000 // size)
         for start in range(0, len(fields), batch):
             block = fields[start : start + batch]
@@ -663,7 +670,7 @@ def _order_image(p, rays, z, progress):
     extra = {"hole_orders" if holes else "line_orders": np.vstack(records)}
     if holes:
         extra["cell_shape"] = shape
-    return out[0], out[1:], max(shape), extra
+    return out[:len(z)], out[len(z):], max(shape), extra
 
 
 def _order_fields(data, j, h, weight, z):
@@ -731,7 +738,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
         size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
         bulk = np.zeros((len(z), size, size))
-        air = np.zeros((size, size))
+        air = np.zeros_like(bulk)
+        focus = _focus_sweep(p, img, z)
         spectra = _spectra(mask, x, sx, sy, rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
@@ -739,12 +747,13 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
             spectrum = next(spectra)
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
             projected = np.einsum("fij,fj->if", img, field)
-            air += _intensity(projected, rows, cols, size, N)
             px, py = field[:, :2].T
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             # Bound memory of frequency and spatial arrays for large depth stacks.
             for start in range(0, len(z), batch):
                 block = slice(start, start + batch)
+                swept = projected[None] * focus[block, None, :]
+                air[block] += _intensity(swept, rows, cols, size, N)
                 xyz = np.einsum("zcpf,pf->zcf", transfer[block], sp)
                 bulk[block] += _intensity(xyz, rows, cols, size, N)
             progress(i + 1, len(sx))
@@ -815,7 +824,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "tp": grid(pp.t[m]),
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
-        "air": n[0] * air,
+        "air": n[0] * air[0],
+        "air3d": n[0] * air,
+        "air_defocus": p.defocus + z,
         "bulk": abs(n[m] + 1j * k[m]) * bulk,
         "z": z,
         "x": x * p.mag,

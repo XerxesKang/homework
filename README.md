@@ -59,14 +59,14 @@ uv run litho.py --full --until 60 --output limited.mat
 | [物镜](docs/python-surface.png) | 倍率、离焦量、Fringe Z1–Z37 像差。系数为波长数，未作 RMS 归一化，瞳函数乘以 exp(2πiW) |
 | Wafer 侧 | 像方 NA、采样网格、目标胶层、多层膜系、剂量、扩散长度及显影速率模型 |
 
-- 共 12 个环节、24 个显示量。点击 XY 图选取 X、Y 截线，点击 XZ、YZ 图切换深度，或拖动滑块。二维数据展示双向剖面。右上角可切换双角度曲面，绘制当前 XY 平面在 −42° 和 48° 方位下的形状。曲面最多每轴采样 73 点，数值比较请使用原始导出。
+- 共 12 个环节、25 个显示量。点击 XY 图选取 X、Y 截线，点击 XZ、YZ 图切换深度，或拖动滑块。二维数据展示双向剖面。右上角可切换双角度曲面，绘制当前 XY 平面在 −42° 和 48° 方位下的形状。曲面最多每轴采样 73 点，数值比较请使用原始导出。
 - 掩膜面尺寸以 nm 表示，其他实空间图使用晶圆面坐标。图的列是 X，行是 Y，Y 向下增大，深度 Z 也向下增大。
 - GUI 默认不勾选「计算全胶到达时间场」，脚本和命令行保留全量默认值。勾选后可复用到达时间场。未勾选时会按指定秒数限制快速行进法的传播范围。未到达位置显示为灰色，导出为正无穷。更改截止时间会重算显影。前沿插值使用已到达邻点估计，测量精确胶厚时建议使用全量模式。
 - 导出 NPZ 保留原始复数和双精度数组，体数据按 (z, y, x) 排列。导出 MAT 可在 MATLAB 中用 `load('litho.mat')` 打开，体数据在 `data` 中按 (y, x, z) 排列。参数保存在 `data.settings_json` 中，使用 `jsondecode` 读取。原始网格文件约 0.8 GB，建议预留数 GB 空闲内存及磁盘空间。
 
 ### 完整归档 ZIP
 
-Python 点击「下载完整归档 ZIP」，MATLAB 点击「完整 ZIP」。每个包有 80 份文件，包含完整仿真结构体 `data.mat`、一组可直接查看的复电场 `fields.mat`、5 张 CSV 表、72 份 TXT 与参数清单 `manifest.json`。Python 的「ZIP 另存为…」支持指定路径和流式写入。
+Python 点击「下载完整归档 ZIP」，MATLAB 点击「完整 ZIP」。每个包有 83 份文件，包含完整仿真结构体 `data.mat`、一组可直接查看的复电场 `fields.mat`、5 张 CSV 表、75 份 TXT 与参数清单 `manifest.json`。Python 的「ZIP 另存为…」支持指定路径和流式写入。
 
 解压后可先打开 `depth.csv` 检查各深度的驻波与保留比例。两版均保存每个界面的 Fresnel 系数、所有膜层的有效系数、完整偏振旋转矩阵、分项波前及原始输入矩阵。利用这些数据可以恢复任意有效光源点、任意已采样深度的 Ex、Ey、Ez 复数分量。详见[归档字段、单位与复电场恢复示例](docs/exports.md)。
 
@@ -120,7 +120,11 @@ path = export_mat("results/run01.mat", p, result)
 
 仿真时可点击「中止仿真」，上一次成功的结果会保留。程序在进度更新时检查中止请求，正在执行的 FFT 或显影求解可能需要先完成。
 
-胶层深度区间数、PEB 扩散长度与深度步长的比值、膜层数均无固定上限。深度步长大于胶厚时仍计算上下两个端面。界面按每个体素 41 字节估算五组双精度数据和一组逻辑数据的内存占用。实际峰值还取决于光源、缓存及中间数组。
+**3D 空间像** 在第 05 步选择离焦扫描，可查看 XY、XZ、YZ 截面。取目标胶层厚度 D 和深度步长 dz，按 `ceil(D/dz)` 个区间等分，包含胶面与胶底。每层等效离焦量 `air_defocus = defocus + z`（nm）。例如胶厚 700 nm、步长 10 nm、初始离焦 −350 nm 对应从 −350 到 +350 nm 的 71 层扫描。
+
+对每个光源点，给胶面光瞳乘以 `exp(2πi n₀ z (1−cosθ)/λ)`，再对三分量求光强并按光源权重累加。这里 n₀ 为入射介质折射率。完整体数据 `air3d` 在 Python 中按 Z、Y、X 排列，在 MATLAB 中按 Y、X、Z 排列。`air` 保留胶面二维值。曝光仍使用包含膜系效应的 `bulk`。
+
+胶层深度区间数、PEB 扩散长度与深度步长的比值、膜层数均无固定上限。深度步长大于胶厚时仍计算上下两个端面。界面按每个体素 49 字节估算六组双精度数据和一组逻辑数据的内存占用。实际峰值还取决于光源、缓存及中间数组。
 
 ![物镜实时预览](docs/objective-live.png) ![膜层表与折射率色带](docs/film-stack.png)
 
@@ -144,7 +148,7 @@ with np.load("preview.npz") as data:
     print(data["z"], data["height"].max())
 ```
 
-主要键包括 `source, jones, jx, jy, jz, mask, wavefront, pupil, jones_zx, theta, ts, tp, rs, rp, phase, alpha, air, bulk, latent, peb, rate, arrival, remaining, height`。频率轴 `frequency` 以 nm⁻¹ 表示，GUI 上换算成 μm⁻¹。长度单位 nm，显影速率 nm/s，时间 s，剂量按 mJ/cm² 输入，C 使用匹配的倒数单位。光强沿用原稿的相对标度。
+主要键包括 `source, jones, jx, jy, jz, mask, wavefront, pupil, jones_zx, theta, ts, tp, rs, rp, phase, alpha, air, air3d, air_defocus, bulk, latent, peb, rate, arrival, remaining, height`。频率轴 `frequency` 以 nm⁻¹ 表示，GUI 上换算成 μm⁻¹。长度单位 nm，显影速率 nm/s，时间 s，剂量按 mJ/cm² 输入，C 使用匹配的倒数单位。光强沿用原稿的相对标度。
 
 ## 光学和工艺约定
 

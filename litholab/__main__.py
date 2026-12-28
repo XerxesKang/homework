@@ -71,7 +71,7 @@ def preview(p):
 
     slices = 1 + int(np.ceil(p.films[p.m - 1][2] / p.dz))
     # Five real double volumes and one logical volume, excluding workspace.
-    volume_mib = 41 * p.N**2 * slices / 1024**2
+    volume_mib = 49 * p.N**2 * slices / 1024**2
     return {
         "source": small(data["source"]),
         "mask": small(mask),
@@ -149,6 +149,7 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
+                            "defocus",
                             "seconds",
                             "full_development",
                         )

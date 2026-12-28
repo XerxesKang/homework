@@ -470,6 +470,12 @@ else
 end
 end
 
+function phase=focusSweep(p,img,z)
+% The pupil already contains p.defocus at the top surface.
+ci=reshape(img(3,3,:),[],1);
+phase=exp((2i*pi*p.films(1,1)/p.wavelength)*(1-ci)*z);
+end
+
 function r = orderImage(p,r,progress)
 % The source shifts every order in both pupil coordinates.
 normal=[-sind(p.rotation),cosd(p.rotation)];
@@ -507,7 +513,7 @@ if p.invert, profile=1-profile; end
 if holes, coeff=fft2(ifftshift(profile))/L; else, coeff=fft(ifftshift(profile))/L; end
 coeff=coeff(:);
 m=p.m; nz=numel(r.z);
-total=zeros(L,nz+1);
+total=zeros(L,2*nz);
 nr=size(r.source_rays,1);
 records=cell(nr,1);
 for i=1:nr
@@ -524,10 +530,11 @@ for i=1:nr
     film=[fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m),fs.r(:,m),fp.r(:,m)];
     bulk=lineBulk(phi,sp,film,r.z,r.z(end));
     % Bound the FFT workspace for a large hole unit cell.
-    fields=[reshape(air,[],1,3) reshape(bulk,[],nz,3)];
+    sweep=reshape(air,[],1,3).*focusSweep(p,img,r.z);
+    fields=cat(2,sweep,reshape(bulk,[],nz,3));
     batch=max(1,floor(500000/L));
-    for start=1:batch:nz+1
-        b=start:min(nz+1,start+batch-1);
+    for start=1:batch:2*nz
+        b=start:min(2*nz,start+batch-1);
         freq=complex(zeros(L,3*numel(b)));
         freq(idx,:)=reshape(fields(:,b,:),numel(idx),[]);
         if holes
@@ -559,14 +566,15 @@ if ~holes && ~all(normal)
     if normal(1), out=permute(out,[2 1 3]); end
 else
     ex=exp(phase*delta(active,1).'); ey=exp(phase*delta(active,2).');
-    out=zeros(p.N,p.N,nz+1);
-    for h=1:nz+1
+    out=zeros(p.N,p.N,2*nz);
+    for h=1:2*nz
         out(:,:,h)=real((ey.*modes(:,h).')*ex.');
     end
 end
 r.fft_size=max(nx,ny); r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
-r.air=r.air_scale*max(out(:,:,1),0);
-r.bulk=r.bulk_scale*max(out(:,:,2:end),0);
+r.air3d=r.air_scale*max(out(:,:,1:nz),0);
+r.air=r.air3d(:,:,1);
+r.bulk=r.bulk_scale*max(out(:,:,nz+1:end),0);
 end
 
 function bulk=lineBulk(phi,sp,f,z,d)
@@ -593,6 +601,7 @@ function r = imageFields(p,progress)
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
 r.z = linspace(0,d,ceil(d/p.dz)+1);
+r.air_defocus=p.defocus+r.z;
 r.x = centeredBins(N)*p.dx;
 xm = r.x/p.mag;
 r.mask = makeMask(p);
@@ -674,7 +683,8 @@ fftIdx = 1+mod(iy,L)+L*mod(ix,L);
 rows = 1+mod(iy,N); cols = 1+mod(ix,N);
 nz = numel(r.z);
 batch = max(1,floor(500000/L^2));
-air = zeros(L,L); bulk = zeros(L,L,nz);
+focus=focusSweep(p,img,r.z);
+air = zeros(L,L,nz); bulk = zeros(L,L,nz);
 for i = 1:numel(sx)
     if separable
         spec = (tx(sourceCol(i),cols).*ty(sourceRow(i),rows)).';
@@ -685,11 +695,12 @@ for i = 1:numel(sx)
     spec = spec*sqrt(weight(i));
     field = rotateRays(obj,js(i,:),true).*(pupil.*spec);
     projected = rotateRays(img,field,false);
-    air = air + intensity(projected,fftIdx,L,1);
     ps = -sn.*field(:,1)+c.*field(:,2);
     pp = -c.*field(:,1)-sn.*field(:,2);
     for start = 1:batch:nz
         b = start:min(nz,start+batch-1);
+        swept=reshape(reshape(projected,[],1,3).*focus(:,b),[],3*numel(b));
+        air(:,:,b)=air(:,:,b)+intensity(swept,fftIdx,L,numel(b));
         sField = es(:,b).*ps;
         radial = er(:,b).*pp;
         fields = [-sn.*sField+c.*radial c.*sField+sn.*radial ez(:,b).*pp];
@@ -701,7 +712,8 @@ for i = 1:numel(sx)
 end
 scale = (L/N)^4;
 r.fft_size=L; r.air_scale=n0; r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
-r.air = r.air_scale*scale*interpolateIntensity(air,N);
+r.air3d = r.air_scale*scale*interpolateIntensity(air,N);
+r.air = r.air3d(:,:,1);
 r.bulk = r.bulk_scale*scale*interpolateIntensity(bulk,N);
 end
 
@@ -871,7 +883,8 @@ items = {
     'tp',      '04   膜系 · p 透射振幅',  '|tp|'
     'rs',      '04   膜系 · s 反射振幅',  '|rs|'
     'rp',      '04   膜系 · p 反射振幅',  '|rp|'
-    'air',     '05   空间像',             '相对光强'
+    'air3d',   '05   3D 空间像 · 离焦扫描', '相对光强'
+    'air',     '05   空间像 · 胶面',             '相对光强'
     'bulk',    '06   胶内光强',           '相对光强'
     'latent',  '07   曝光潜像',           '浓度'
     'peb',     '08   曝光后烘烤',         '浓度'
@@ -1110,7 +1123,7 @@ planes={v.xy,v.xz,v.yz}; a=planes{part};
 % NaN is only a display mask. Keep the simulation sentinel in TXT.
 if strcmp(key,'arrival'), a(isnan(a))=Inf; end
 switch key
-    case {'air','bulk'}, unit='relative';
+    case {'air','air3d','bulk'}, unit='relative';
     case {'pupil_angle','alpha','theta','rate','arrival','height','wavefront'}
         % Physical units already supplied by stages().
     otherwise, unit='1';
@@ -1278,7 +1291,7 @@ selector = control(fig,'popupmenu',[.458 .925 .285 .052],items(:,2), ...
 mode = control(fig,'popupmenu',[.76 .925 .226 .052],{'正交切片 / 双向剖面','俯视图 / 双角度曲面'}, ...
     'Tag','mode','Callback',@redraw);
 control(fig,'pushbutton',[.737 .871 .12 .047],'当前 TXT','Callback',@(~,~) saveText(false));
-control(fig,'pushbutton',[.864 .871 .122 .047],'完整 ZIP','TooltipString','仿真结构体、单点复电场、72 份 TXT、5 份 CSV 和清单','Callback',@(~,~) saveText(true));
+control(fig,'pushbutton',[.864 .871 .122 .047],'完整 ZIP','TooltipString','仿真结构体、单点复电场、75 份 TXT、5 份 CSV 和清单','Callback',@(~,~) saveText(true));
 status = control(fig,'text',[.309 .868 .425 .047],'准备就绪','HorizontalAlignment','left', ...
     'BackgroundColor',bg,'ForegroundColor',blue,'Tag','status');
 card = uipanel('Parent',fig,'BorderType','none','BackgroundColor','white', ...
@@ -1452,7 +1465,7 @@ runModel();
     function updateSize(config)
         try
             layers=1+ceil(config.films(config.m,3)/config.dz);
-            mib=41*config.N^2*layers/1024^2;
+            mib=49*config.N^2*layers/1024^2;
             assert(isfinite(mib) && mib>0);
             color=muted;
             if mib>=1024, color=[.72 .33 .05]; end
@@ -1764,6 +1777,9 @@ runModel();
         xlabel(mainAx,['X / ' v.unit]); ylabel(mainAx,['Y / ' v.unit]);
         if strcmp(key,'arrival') && isfinite(result.timeLimit)
             unit='s · 灰色为未到达';
+        end
+        if strcmp(key,'air3d')
+            unit=sprintf('%s · 离焦 %.5g nm',unit,result.air_defocus(cursor(3)));
         end
         title(mainAx,['XY    ' items{j,2} '   (' unit ')'],'Interpreter','none');
         imagesc(scaleAx,linspace(0,1,256));
