@@ -83,6 +83,17 @@ input::file-selector-button{color:var(--blue);background:#edf1ff;border:none;pad
 figure{margin:0;text-align:center;color:var(--sub);font-size:12px}
 figcaption{margin-top:5px}
 .minis canvas{aspect-ratio:1;background:#0b1630;border-radius:7px;image-rendering:pixelated}
+#filmGrid{max-height:260px;overflow:auto;margin:7px 0;border:1px solid var(--line);border-radius:7px}
+.filmRow{display:grid;grid-template-columns:1fr 1fr 1.1fr 1.2fr;align-items:stretch;text-align:center;font:11px/26px sans-serif}
+.filmRow:first-child{background:#edf2fb;position:sticky;top:0}
+.filmRow input[type=number]{font:12px monospace;min-width:0;padding:4px 2px;margin:0;border:0;border-radius:0;appearance:textfield}
+.filmRow input::-webkit-inner-spin-button{appearance:none}
+.filmRow+.filmRow{border-top:1px solid #e1e7ef}
+.filmRow b{font-size:11px;overflow:hidden;white-space:nowrap}
+.filmRow.target{box-shadow:inset 0 0 0 2px #e88324}
+.filmRow.target b{outline:2px solid #e88324;outline-offset:-2px}
+#resources{font-size:12px;color:var(--sub);margin-top:8px;line-height:1.6}
+#resources.warn{color:#a1450a}
 #previewError{color:#9d2828;font-size:12px;margin-top:5px}
 .time{display:flex;align-items:center;justify-content:space-between;margin:8px 0}
 .time input{width:45%;margin:0}
@@ -139,6 +150,7 @@ figcaption{margin-top:5px}
 </div>
 <div id="previewError" hidden></div>
 </div>
+<div id="resources" role="status"></div>
 <div class="dev">
 <div class="row"><h3>显影条件</h3><small id="scope"></small></div>
 <label class="time">显影时间 / s<input id="p_seconds" type="number" step="any" min="0"></label>
@@ -230,6 +242,7 @@ function group(i){
  [...$('groups').children].forEach((v,j)=>v.classList.toggle('active',i===j));
  [...$('pages').children].forEach((v,j)=>v.hidden=i!==j);
  $('live').hidden=i>1;
+ $('pages').children[i].prepend($('previewError'));
 }
 function buildControls(){
  pages.forEach(([title,items],i)=>{
@@ -253,7 +266,7 @@ function buildControls(){
      upload.onchange=async()=>{
       if(!upload.files.length)return;
       const f=upload.files[0];
-      if(f.size>12*1024*1024){alertError(Error('文件过大，请限制在 12 MiB 内'));return;}
+      if(f.size>128*1024*1024){alertError(Error('文件过大，请限制在 128 MiB 内'));return;}
       try{
        const text=await f.text();
        let rows=0,cols=0,lo=Infinity,hi=-Infinity;
@@ -289,7 +302,16 @@ function buildControls(){
     input.type='checkbox';caption.className='check';caption.prepend(input);
     label.className='wide';
    }else{input.type='number';input.step='any';}
-   if(input.type!=='checkbox')label.append(input);
+   if(key==='films'){
+    const table=document.createElement('div');
+    table.innerHTML='<div id="filmGrid"></div><div class="row"><button type="button" id="addLayer">+ 插层</button><button type="button" id="dropLayer">删除末层</button></div><small class="muted">按 n 由浅到深 · 橙框为胶层 · 等高示意</small>';
+    label.append(table);
+    const raw=document.createElement('details');
+    raw.innerHTML='<summary>批量编辑膜系</summary>';raw.append(input);label.append(raw);
+    input.oninput=()=>buildLayers(input.value);
+    table.querySelector('#addLayer').onclick=()=>editLayer(true);
+    table.querySelector('#dropLayer').onclick=()=>editLayer(false);
+   }else if(input.type!=='checkbox')label.append(input);
    page.append(label);
    if(key==='rotation'){
     const box=document.createElement('div');box.id='wrap_lineDirection';
@@ -299,6 +321,10 @@ function buildControls(){
    }
   }
   if(i===2){
+   const optics=document.createElement('div');optics.className='wide minis';
+   optics.innerHTML='<figure><canvas id="miniWave"></canvas><figcaption id="waveLabel">波前含离焦</figcaption></figure><figure><canvas id="miniAmp"></canvas><figcaption id="ampLabel">光瞳振幅</figcaption></figure>';
+   page.insertBefore(optics,$('wrap_wave_data'));
+
    const block=document.createElement('div');block.className='wide';
    block.innerHTML='<div class="row"><h3>Fringe 37 · 波长</h3><button id="clearZ" type="button">清零</button></div><p class="muted">编号与 (n, m)　·　未作 RMS 归一化</p><div id="zlist"></div>';
    page.append(block);
@@ -310,6 +336,42 @@ function buildControls(){
   }
  });
  group(0);
+}
+function buildLayers(text){
+ const grid=$('filmGrid');
+ grid.innerHTML='<div class="filmRow"><span>n</span><span>κ</span><span>厚 nm</span><span>折射率</span></div>';
+ for(const line of text.split(/\r?\n/)){
+  const values=line.replace(/[#%].*/,'').trim();
+  if(!values)continue;
+  const row=document.createElement('div');row.className='filmRow';
+  const parts=values.split(/[\s,;]+/);
+  for(let j=0;j<3;j++){
+   const field=document.createElement('input');field.type='number';field.step='any';field.value=parts[j]??'';
+   field.setAttribute('aria-label','膜层 '+grid.children.length+' '+['n','κ','厚度'][j]);
+   field.oninput=()=>{entry('films').value=layerText().join('\n')};row.append(field);
+  }
+  row.append(document.createElement('b'));grid.append(row);
+ }
+}
+function layerText(){
+ return [...$('filmGrid').children].slice(1).map(row=>[...row.querySelectorAll('input')].map(el=>el.value).join(', '));
+}
+function editLayer(add){
+ const rows=layerText();if(!add&&rows.length<=3)return;
+ if(add)rows.splice(-1,0,'1.5, 0, 100');else rows.splice(-2,1);
+ entry('films').value=rows.join('\n');buildLayers(entry('films').value);markChanged();
+}
+function paintLayers(){
+ const rows=[...$('filmGrid').children].slice(1);
+ const ns=rows.map(r=>+r.firstChild.value);
+ const [lo,hi]=limits(ns);
+ rows.forEach((r,i)=>{
+  const t=(ns[i]-lo)/(hi-lo||1),bar=r.lastChild;
+  bar.style.backgroundColor='hsl(205 61% '+(93-63*t)+'%)';
+  bar.style.color=t>.55?'white':'#123550';bar.textContent=ns[i];
+  bar.title='第 '+(i+1)+' 层 · n = '+ns[i];
+  r.classList.toggle('target',i+1===+entry('m').value);
+ });
 }
 function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
@@ -334,6 +396,7 @@ function setForm(p,sampling=false){
   else el.value=p[k];
  }
  if(!sampling){
+  buildLayers(entry("films").value);
   p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
   for(const key of ['source_data','mask_data','wave_data'])entry(key).oninput();
   if(p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
@@ -357,7 +420,7 @@ function parameters(){
 }
 const postBody=()=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(parameters())});
 function markChanged(){
- changed=true;adapt();
+ changed=true;adapt();paintLayers();
  for(const k of ['preview','full']){
   $(k).classList.toggle('active',['N','Ns','dx','dz'].every(key=>+entry(key).value===presets[k][key]));
  }
@@ -370,10 +433,21 @@ function markChanged(){
    $('previewError').hidden=true;
    mini('miniSource',s.source,s);mini('miniMask',s.mask);
    $('sourceCount').textContent='光源 · '+s.count+' 点';
+   for(const [id,map,title] of [['miniWave',s.wave,'waveLabel'],['miniAmp',s.amplitude,'ampLabel']]){
+    const arr=map.flat(),n=map.length;
+    const [lo,hi]=id==='miniWave'?s.wave_range:limits(arr);
+    heat($(id),arr,n,n,lo,hi);
+    const g=$(id).getContext('2d'),side=$(id).width;
+    g.globalCompositeOperation='destination-in';g.beginPath();g.arc(side/2,side/2,side*.495,0,2*Math.PI);g.fill();
+    $(title).textContent=id==='miniWave'?'含离焦 · PV '+(hi-lo).toPrecision(3)+' λ':'光瞳振幅 · 峰值 '+hi.toFixed(3);
+   }
+   $('resources').textContent=s.slices+' 层采样 · 主要体数据约 '+s.volume_mib.toFixed(1)+' MiB，另需计算缓存';
+   $('resources').classList.toggle('warn',s.volume_mib>=1024);
   }catch(e){
    if(id!==previewId)return;
    $('previewError').textContent=e.message;$('previewError').hidden=false;
-   for(const k of ['miniMask','miniSource'])$(k).width=1;
+   $('resources').textContent='';
+   for(const k of ['miniMask','miniSource','miniWave','miniAmp'])$(k).width=1;
    $('sourceCount').textContent='光源';
   }
  },170);

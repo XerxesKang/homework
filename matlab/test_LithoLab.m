@@ -134,6 +134,7 @@ assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testFeatures();
+testLargeSettings();
 testSourceGrid();
 testSharedGrid();
 testLines();
@@ -167,6 +168,17 @@ assert(isequal(getappdata(fig,'cursor'),[3 4 5]));
 for tab=1:4
     choose(control(sprintf('tab%d',tab)),1);
 end
+choose(control('tab3'),1);
+set(control('defocus'),'String','250');
+feval(get(control('defocus'),'Callback'),[],[]);
+wave=get(findobj(control('previewWave'),'Type','image'),'CData');
+assert(~isempty(wave) && max(wave(:))>.1);
+choose(control('tab4'),1);
+layers=get(control('films'),'Data');
+layers(2,1)=2.75; set(control('films'),'Data',layers);
+feval(get(control('films'),'CellEditCallback'),[],[]);
+colors=get(findobj(control('filmStack'),'Type','image'),'CData');
+assert(colors(2,1,1)<colors(3,1,1));
 choose(control('waferMode'),3); choose(control('model'),4);
 choose(control('sourceType'),1);
 choose(control('polarization'),3);
@@ -214,6 +226,18 @@ end
 near(air*r.air_scale,r.air,1e-12);
 near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
+end
+
+function testLargeSettings()
+p=LithoLab('defaults'); p.N=9; p.Ns=1; p.sigma_i=0; p.dz=4;
+p.diffusion=405; p.fullDevelopment=false; p.seconds=0;
+p.films=[p.films(1:end-1,:);repmat([1.5 0 20],30,1);p.films(end,:)];
+r=LithoLab('simulate',p);
+assert(size(r.layer_theta,2)==34 && numel(r.z)==176 && all(isfinite(r.peb(:))));
+p.dz=800;
+r=LithoLab('simulate',p);
+assert(numel(r.z)==2);
+disp('PASS   large depth, diffusion and film count');
 end
 
 function testSourceGrid()

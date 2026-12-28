@@ -28,6 +28,7 @@ if __package__:
         Settings,
         fringe_modes,
         make_mask,
+        objective,
         read_matrix,
         source_fields,
     )
@@ -55,9 +56,32 @@ def preview(p):
             np.maximum.reduceat(a, idx, axis=0), idx, axis=1
         ).tolist()
 
+    u, v = np.meshgrid(*([np.linspace(-1, 1, 101)] * 2))
+    disk = np.hypot(u, v) <= 1
+    fc = p.NA / p.wavelength
+    _, _, _, fringe, imported, focus, amplitude = objective(
+        p, u[disk] * fc, v[disk] * fc
+    )
+    wave = fringe + imported + focus
+
+    def pupil_map(values):
+        image = np.zeros_like(u)
+        image[disk] = values
+        return image.tolist()
+
+    slices = 1 + int(np.ceil(p.films[p.m - 1][2] / p.dz))
+    # Five real double volumes and one logical volume, excluding workspace.
+    volume_mib = 41 * p.N**2 * slices / 1024**2
     return {
         "source": small(data["source"]),
         "mask": small(mask),
+        "wave": pupil_map(wave),
+        "wave_range": [float(wave.min()), float(wave.max())],
+        "amplitude": pupil_map(amplitude),
+        "slices": slices,
+        "volume_mib": volume_mib,
+        "films": p.films,
+        "target": p.m,
         "arrows": arrows(data),
         "ns": len(data["source"]),
         "count": int(np.count_nonzero(data["source"])),
@@ -159,11 +183,11 @@ class Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
                     url.path not in ("/run", "/preview")
-                    or not 0 < size <= 16 * 1024**2
+                    or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.reply(
-                        {"message": "请提交不超过 16 MiB 的参数及矩阵"}, 400
+                        {"message": "请提交不超过 512 MiB 的参数及矩阵"}, 400
                     )
                 p = parse_settings(json.loads(self.rfile.read(size)))
                 if url.path == "/preview":
@@ -237,7 +261,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             return
         except OSError as exc:
-            return self.reply({"message": f"读写失败，请检查可用磁盘空间和权限 · {exc}"}, 500)
+            return self.reply(
+                {"message": f"读写失败，请检查可用磁盘空间和权限 · {exc}"}, 500
+            )
 
     def do_GET(self):
         self.dispatch()

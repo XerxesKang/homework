@@ -147,11 +147,7 @@ class Settings:
         if self.source_type != "txt" and not 0 <= inner <= self.sigma_o <= 1:
             raise ValueError("需要 0 ≤ σ 内 ≤ σ 外 ≤ 1")
         films = np.asarray(self.films, float)
-        if (
-            films.ndim != 2
-            or films.shape[1] != 3
-            or not (1 < self.m < len(films) <= 32)
-        ):
+        if films.ndim != 2 or films.shape[1] != 3 or not (1 < self.m < len(films)):
             raise ValueError("膜系每行需为 n, k, d，目标胶层须为中间层")
         if (
             not np.isfinite(films).all()
@@ -165,11 +161,6 @@ class Settings:
             raise ValueError("NA 须小于像方折射率且物方 NA < 1")
         if self.dx * self.NA / self.wavelength >= 0.25:
             raise ValueError("强度采样不足，请减小 dx 至 λ/(4 NA) 以下")
-        if (
-            not 1 <= films[self.m - 1, 2] / self.dz <= 160
-            or self.diffusion / min(self.dx, self.dz) > 100
-        ):
-            raise ValueError("胶层需分成 1–160 个区间，扩散长度须 ≤ 100 个采样步长")
 
 
 FULL = Settings(N=512, Ns=41, dx=20, dz=10)
@@ -533,11 +524,12 @@ def _intensity(fields, rows, cols, size, N):
     return (np.abs(e) ** 2).sum(axis=-3) * (size / N) ** 4
 
 
-def _basis(p, fx, fy):
-    n, k, d = np.asarray(p.films, float).T
+def objective(p, fx, fy):
+    """Sample the objective without computing film or exposure fields."""
+    n0 = p.films[0][0]
     w = p.wavelength
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
-    img = Jones_Polar_ex(fx, fy, w, n[0])
+    img = Jones_Polar_ex(fx, fy, w, n0)
     # Inverse-map the pupil into the unrotated aberration coordinates.
     a = np.deg2rad(p.wave_rotation % 360)
     c, sn = np.cos(a), np.sin(a)
@@ -555,8 +547,15 @@ def _basis(p, fx, fy):
         )
     wave = zernike + imported
     apodization = np.sqrt(obj[:, 2, 2] / img[:, 2, 2])
-    defocus = n[0] * p.defocus * (1 - img[:, 2, 2]) / w
+    defocus = n0 * p.defocus * (1 - img[:, 2, 2]) / w
     pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
+    return obj, img, pupil, zernike, imported, defocus, apodization
+
+
+def _basis(p, fx, fy):
+    n, k, d = np.asarray(p.films, float).T
+    w = p.wavelength
+    obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s, pp = [film_stack(pol, angle, n, k, d, w) for pol in ("s", "p")]
@@ -1467,6 +1466,17 @@ input::file-selector-button{color:var(--blue);background:#edf1ff;border:none;pad
 figure{margin:0;text-align:center;color:var(--sub);font-size:12px}
 figcaption{margin-top:5px}
 .minis canvas{aspect-ratio:1;background:#0b1630;border-radius:7px;image-rendering:pixelated}
+#filmGrid{max-height:260px;overflow:auto;margin:7px 0;border:1px solid var(--line);border-radius:7px}
+.filmRow{display:grid;grid-template-columns:1fr 1fr 1.1fr 1.2fr;align-items:stretch;text-align:center;font:11px/26px sans-serif}
+.filmRow:first-child{background:#edf2fb;position:sticky;top:0}
+.filmRow input[type=number]{font:12px monospace;min-width:0;padding:4px 2px;margin:0;border:0;border-radius:0;appearance:textfield}
+.filmRow input::-webkit-inner-spin-button{appearance:none}
+.filmRow+.filmRow{border-top:1px solid #e1e7ef}
+.filmRow b{font-size:11px;overflow:hidden;white-space:nowrap}
+.filmRow.target{box-shadow:inset 0 0 0 2px #e88324}
+.filmRow.target b{outline:2px solid #e88324;outline-offset:-2px}
+#resources{font-size:12px;color:var(--sub);margin-top:8px;line-height:1.6}
+#resources.warn{color:#a1450a}
 #previewError{color:#9d2828;font-size:12px;margin-top:5px}
 .time{display:flex;align-items:center;justify-content:space-between;margin:8px 0}
 .time input{width:45%;margin:0}
@@ -1523,6 +1533,7 @@ figcaption{margin-top:5px}
 </div>
 <div id="previewError" hidden></div>
 </div>
+<div id="resources" role="status"></div>
 <div class="dev">
 <div class="row"><h3>显影条件</h3><small id="scope"></small></div>
 <label class="time">显影时间 / s<input id="p_seconds" type="number" step="any" min="0"></label>
@@ -1614,6 +1625,7 @@ function group(i){
  [...$('groups').children].forEach((v,j)=>v.classList.toggle('active',i===j));
  [...$('pages').children].forEach((v,j)=>v.hidden=i!==j);
  $('live').hidden=i>1;
+ $('pages').children[i].prepend($('previewError'));
 }
 function buildControls(){
  pages.forEach(([title,items],i)=>{
@@ -1637,7 +1649,7 @@ function buildControls(){
      upload.onchange=async()=>{
       if(!upload.files.length)return;
       const f=upload.files[0];
-      if(f.size>12*1024*1024){alertError(Error('文件过大，请限制在 12 MiB 内'));return;}
+      if(f.size>128*1024*1024){alertError(Error('文件过大，请限制在 128 MiB 内'));return;}
       try{
        const text=await f.text();
        let rows=0,cols=0,lo=Infinity,hi=-Infinity;
@@ -1673,7 +1685,16 @@ function buildControls(){
     input.type='checkbox';caption.className='check';caption.prepend(input);
     label.className='wide';
    }else{input.type='number';input.step='any';}
-   if(input.type!=='checkbox')label.append(input);
+   if(key==='films'){
+    const table=document.createElement('div');
+    table.innerHTML='<div id="filmGrid"></div><div class="row"><button type="button" id="addLayer">+ 插层</button><button type="button" id="dropLayer">删除末层</button></div><small class="muted">按 n 由浅到深 · 橙框为胶层 · 等高示意</small>';
+    label.append(table);
+    const raw=document.createElement('details');
+    raw.innerHTML='<summary>批量编辑膜系</summary>';raw.append(input);label.append(raw);
+    input.oninput=()=>buildLayers(input.value);
+    table.querySelector('#addLayer').onclick=()=>editLayer(true);
+    table.querySelector('#dropLayer').onclick=()=>editLayer(false);
+   }else if(input.type!=='checkbox')label.append(input);
    page.append(label);
    if(key==='rotation'){
     const box=document.createElement('div');box.id='wrap_lineDirection';
@@ -1683,6 +1704,10 @@ function buildControls(){
    }
   }
   if(i===2){
+   const optics=document.createElement('div');optics.className='wide minis';
+   optics.innerHTML='<figure><canvas id="miniWave"></canvas><figcaption id="waveLabel">波前含离焦</figcaption></figure><figure><canvas id="miniAmp"></canvas><figcaption id="ampLabel">光瞳振幅</figcaption></figure>';
+   page.insertBefore(optics,$('wrap_wave_data'));
+
    const block=document.createElement('div');block.className='wide';
    block.innerHTML='<div class="row"><h3>Fringe 37 · 波长</h3><button id="clearZ" type="button">清零</button></div><p class="muted">编号与 (n, m)　·　未作 RMS 归一化</p><div id="zlist"></div>';
    page.append(block);
@@ -1694,6 +1719,42 @@ function buildControls(){
   }
  });
  group(0);
+}
+function buildLayers(text){
+ const grid=$('filmGrid');
+ grid.innerHTML='<div class="filmRow"><span>n</span><span>κ</span><span>厚 nm</span><span>折射率</span></div>';
+ for(const line of text.split(/\r?\n/)){
+  const values=line.replace(/[#%].*/,'').trim();
+  if(!values)continue;
+  const row=document.createElement('div');row.className='filmRow';
+  const parts=values.split(/[\s,;]+/);
+  for(let j=0;j<3;j++){
+   const field=document.createElement('input');field.type='number';field.step='any';field.value=parts[j]??'';
+   field.setAttribute('aria-label','膜层 '+grid.children.length+' '+['n','κ','厚度'][j]);
+   field.oninput=()=>{entry('films').value=layerText().join('\n')};row.append(field);
+  }
+  row.append(document.createElement('b'));grid.append(row);
+ }
+}
+function layerText(){
+ return [...$('filmGrid').children].slice(1).map(row=>[...row.querySelectorAll('input')].map(el=>el.value).join(', '));
+}
+function editLayer(add){
+ const rows=layerText();if(!add&&rows.length<=3)return;
+ if(add)rows.splice(-1,0,'1.5, 0, 100');else rows.splice(-2,1);
+ entry('films').value=rows.join('\n');buildLayers(entry('films').value);markChanged();
+}
+function paintLayers(){
+ const rows=[...$('filmGrid').children].slice(1);
+ const ns=rows.map(r=>+r.firstChild.value);
+ const [lo,hi]=limits(ns);
+ rows.forEach((r,i)=>{
+  const t=(ns[i]-lo)/(hi-lo||1),bar=r.lastChild;
+  bar.style.backgroundColor='hsl(205 61% '+(93-63*t)+'%)';
+  bar.style.color=t>.55?'white':'#123550';bar.textContent=ns[i];
+  bar.title='第 '+(i+1)+' 层 · n = '+ns[i];
+  r.classList.toggle('target',i+1===+entry('m').value);
+ });
 }
 function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
@@ -1718,6 +1779,7 @@ function setForm(p,sampling=false){
   else el.value=p[k];
  }
  if(!sampling){
+  buildLayers(entry("films").value);
   p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
   for(const key of ['source_data','mask_data','wave_data'])entry(key).oninput();
   if(p.polarization==='linear'&&!p.pol_deg)entry('polarization').value='x';
@@ -1741,7 +1803,7 @@ function parameters(){
 }
 const postBody=()=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(parameters())});
 function markChanged(){
- changed=true;adapt();
+ changed=true;adapt();paintLayers();
  for(const k of ['preview','full']){
   $(k).classList.toggle('active',['N','Ns','dx','dz'].every(key=>+entry(key).value===presets[k][key]));
  }
@@ -1754,10 +1816,21 @@ function markChanged(){
    $('previewError').hidden=true;
    mini('miniSource',s.source,s);mini('miniMask',s.mask);
    $('sourceCount').textContent='光源 · '+s.count+' 点';
+   for(const [id,map,title] of [['miniWave',s.wave,'waveLabel'],['miniAmp',s.amplitude,'ampLabel']]){
+    const arr=map.flat(),n=map.length;
+    const [lo,hi]=id==='miniWave'?s.wave_range:limits(arr);
+    heat($(id),arr,n,n,lo,hi);
+    const g=$(id).getContext('2d'),side=$(id).width;
+    g.globalCompositeOperation='destination-in';g.beginPath();g.arc(side/2,side/2,side*.495,0,2*Math.PI);g.fill();
+    $(title).textContent=id==='miniWave'?'含离焦 · PV '+(hi-lo).toPrecision(3)+' λ':'光瞳振幅 · 峰值 '+hi.toFixed(3);
+   }
+   $('resources').textContent=s.slices+' 层采样 · 主要体数据约 '+s.volume_mib.toFixed(1)+' MiB，另需计算缓存';
+   $('resources').classList.toggle('warn',s.volume_mib>=1024);
   }catch(e){
    if(id!==previewId)return;
    $('previewError').textContent=e.message;$('previewError').hidden=false;
-   for(const k of ['miniMask','miniSource'])$(k).width=1;
+   $('resources').textContent='';
+   for(const k of ['miniMask','miniSource','miniWave','miniAmp'])$(k).width=1;
    $('sourceCount').textContent='光源';
   }
  },170);
@@ -2085,9 +2158,32 @@ def preview(p):
             np.maximum.reduceat(a, idx, axis=0), idx, axis=1
         ).tolist()
 
+    u, v = np.meshgrid(*([np.linspace(-1, 1, 101)] * 2))
+    disk = np.hypot(u, v) <= 1
+    fc = p.NA / p.wavelength
+    _, _, _, fringe, imported, focus, amplitude = objective(
+        p, u[disk] * fc, v[disk] * fc
+    )
+    wave = fringe + imported + focus
+
+    def pupil_map(values):
+        image = np.zeros_like(u)
+        image[disk] = values
+        return image.tolist()
+
+    slices = 1 + int(np.ceil(p.films[p.m - 1][2] / p.dz))
+    # Five real double volumes and one logical volume, excluding workspace.
+    volume_mib = 41 * p.N**2 * slices / 1024**2
     return {
         "source": small(data["source"]),
         "mask": small(mask),
+        "wave": pupil_map(wave),
+        "wave_range": [float(wave.min()), float(wave.max())],
+        "amplitude": pupil_map(amplitude),
+        "slices": slices,
+        "volume_mib": volume_mib,
+        "films": p.films,
+        "target": p.m,
         "arrows": arrows(data),
         "ns": len(data["source"]),
         "count": int(np.count_nonzero(data["source"])),
@@ -2189,11 +2285,11 @@ class Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
                     url.path not in ("/run", "/preview")
-                    or not 0 < size <= 16 * 1024**2
+                    or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.reply(
-                        {"message": "请提交不超过 16 MiB 的参数及矩阵"}, 400
+                        {"message": "请提交不超过 512 MiB 的参数及矩阵"}, 400
                     )
                 p = parse_settings(json.loads(self.rfile.read(size)))
                 if url.path == "/preview":
@@ -2267,7 +2363,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             return
         except OSError as exc:
-            return self.reply({"message": f"读写失败，请检查可用磁盘空间和权限 · {exc}"}, 500)
+            return self.reply(
+                {"message": f"读写失败，请检查可用磁盘空间和权限 · {exc}"}, 500
+            )
 
     def do_GET(self):
         self.dispatch()

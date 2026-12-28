@@ -138,11 +138,7 @@ class Settings:
         if self.source_type != "txt" and not 0 <= inner <= self.sigma_o <= 1:
             raise ValueError("需要 0 ≤ σ 内 ≤ σ 外 ≤ 1")
         films = np.asarray(self.films, float)
-        if (
-            films.ndim != 2
-            or films.shape[1] != 3
-            or not (1 < self.m < len(films) <= 32)
-        ):
+        if films.ndim != 2 or films.shape[1] != 3 or not (1 < self.m < len(films)):
             raise ValueError("膜系每行需为 n, k, d，目标胶层须为中间层")
         if (
             not np.isfinite(films).all()
@@ -156,11 +152,6 @@ class Settings:
             raise ValueError("NA 须小于像方折射率且物方 NA < 1")
         if self.dx * self.NA / self.wavelength >= 0.25:
             raise ValueError("强度采样不足，请减小 dx 至 λ/(4 NA) 以下")
-        if (
-            not 1 <= films[self.m - 1, 2] / self.dz <= 160
-            or self.diffusion / min(self.dx, self.dz) > 100
-        ):
-            raise ValueError("胶层需分成 1–160 个区间，扩散长度须 ≤ 100 个采样步长")
 
 
 FULL = Settings(N=512, Ns=41, dx=20, dz=10)
@@ -524,11 +515,12 @@ def _intensity(fields, rows, cols, size, N):
     return (np.abs(e) ** 2).sum(axis=-3) * (size / N) ** 4
 
 
-def _basis(p, fx, fy):
-    n, k, d = np.asarray(p.films, float).T
+def objective(p, fx, fy):
+    """Sample the objective without computing film or exposure fields."""
+    n0 = p.films[0][0]
     w = p.wavelength
     obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
-    img = Jones_Polar_ex(fx, fy, w, n[0])
+    img = Jones_Polar_ex(fx, fy, w, n0)
     # Inverse-map the pupil into the unrotated aberration coordinates.
     a = np.deg2rad(p.wave_rotation % 360)
     c, sn = np.cos(a), np.sin(a)
@@ -546,8 +538,15 @@ def _basis(p, fx, fy):
         )
     wave = zernike + imported
     apodization = np.sqrt(obj[:, 2, 2] / img[:, 2, 2])
-    defocus = n[0] * p.defocus * (1 - img[:, 2, 2]) / w
+    defocus = n0 * p.defocus * (1 - img[:, 2, 2]) / w
     pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
+    return obj, img, pupil, zernike, imported, defocus, apodization
+
+
+def _basis(p, fx, fy):
+    n, k, d = np.asarray(p.films, float).T
+    w = p.wavelength
+    obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s, pp = [film_stack(pol, angle, n, k, d, w) for pol in ("s", "p")]

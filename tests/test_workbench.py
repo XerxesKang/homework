@@ -51,6 +51,28 @@ def example():
 
 
 class Inputs(unittest.TestCase):
+    def test_large_settings_and_preview(self):
+        p = Settings(
+            N=9,
+            Ns=1,
+            sigma_i=0,
+            dz=4,
+            diffusion=405,
+            full_development=False,
+            seconds=0,
+        )
+        p = replace(p, films=p.films[:-1] + ((1.5, 0, 20),) * 30 + p.films[-1:])
+        r = simulate(p)
+        self.assertEqual(r["layer_theta"].shape[1], 34)
+        self.assertTrue(np.isfinite(r["peb"]).all())
+        self.assertEqual(len(r["z"]), 176)
+        self.assertEqual(len(simulate(replace(p, dz=800))["z"]), 2)
+        live = preview(replace(p, defocus=250))
+        self.assertEqual(live["slices"], len(r["z"]))
+        self.assertGreater(live["wave_range"][1], 0.3)
+        self.assertAlmostEqual(live["volume_mib"], 9**2 * 176 * 41 / 1024**2)
+        self.assertGreater(np.max(live["amplitude"]), 1)
+
     def test_source_grid_parity_and_size(self):
         for ns in (8, 513, 514):
             p = Settings(N=17, Ns=ns, dz=700)

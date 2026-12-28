@@ -102,8 +102,6 @@ checkFilms(p.films);
 assert(p.m==fix(p.m) && p.m>1 && p.m<size(p.films,1),'胶层序号须为中间层编号');
 assert(p.NA>0 && p.NA<min(p.films(1,1),1/p.mag),'NA 超出传播范围');
 assert(4*p.dx*p.NA < p.wavelength, '防止强度混叠需要 dx < 波长/(4 NA)');
-nz = p.films(p.m,3)/p.dz;
-assert(nz>=1 && nz<=160 && p.diffusion/min(p.dx,p.dz)<=100,'请检查胶厚、扩散长度和采样步长');
 end
 
 function checkFilms(f)
@@ -427,7 +425,7 @@ else
 end
 end
 
-function [obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis(p,fx,fy)
+function [obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy)
 w=p.wavelength; n0=p.films(1,1);
 obj = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1);
 img = Jones_Polar_ex(fx,fy,w,n0);
@@ -454,6 +452,11 @@ wave=zernike+imported;
 defocus=n0*p.defocus*(1-ci)/w;
 apodization=sqrt(co./ci);
 pupil = apodization.*exp(2i*pi*(defocus+wave));
+end
+
+function [obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis(p,fx,fy)
+w=p.wavelength; n0=p.films(1,1);
+[obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy);
 angle = asin(w*hypot(fx,fy)/n0);
 fs = E_trans_coeff_eff('s',angle,p.films,w);
 fp = E_trans_coeff_eff('p',angle,p.films,w);
@@ -1215,13 +1218,14 @@ znames=cell(37,1);
 for k=1:37
     znames{k}=sprintf('Z%02d    (%d, %+d)',k,modes(k,1),modes(k,2));
 end
-zTable=uitable('Parent',page,'Units','normalized','Position',[0 .105 1 .345], ...
+zTable=uitable('Parent',page,'Units','normalized','Position',[0 .01 .60 .43], ...
     'Data',initial.zernike,'RowName',znames,'ColumnName',{'系数   / waves'}, ...
-    'ColumnEditable',true,'ColumnWidth',{135},'CellEditCallback',@dirty,'Tag','zernike');
+    'ColumnEditable',true,'ColumnWidth',{68},'CellEditCallback',@dirty,'Tag','zernike');
 control(page,'pushbutton',[0 .52 .6 .075],'导入像差 TXT', 'Callback',@(~,~) waveFile(true));
 control(page,'pushbutton',[.62 .52 .38 .075],'移除方阵','Callback',@(~,~) waveFile(false));
 waveInfo=label(page,[0 .453 1 .059],'方阵 / waves · 叠加 Z1–Z37',9,muted);
-label(page,[0 .003 1 .08],'Z1 活塞   ·   Z2 / Z3 倾斜   ·   Z4 离焦',9,muted);
+waveAx=axes('Parent',page,'Units','normalized','Position',[.63 .23 .36 .16],'Tag','previewWave');
+ampAx=axes('Parent',page,'Units','normalized','Position',[.63 .01 .36 .16],'Tag','previewAmp');
 
 % Wafer: avoid mixing mask coordinates and image-side sampling.
 page=pages{4};
@@ -1233,9 +1237,12 @@ fieldBox(page,'m','胶层序号  m',0,.504);
 fieldBox(page,'dx','横向步长  / nm',0,.636);
 fieldBox(page,'dz','深度步长  / nm',1,.636);
 filmLabel=label(page,[.52 .505 .48 .08],'入射介质 → 基底',9,ink);
-films = uitable('Parent',page,'Units','normalized','Position',[0 .268 1 .22], ...
+films = uitable('Parent',page,'Units','normalized','Position',[0 .268 .71 .22], ...
     'Data',initial.films,'ColumnName',{'n','k','厚度 / nm'},'ColumnEditable',true(1,3), ...
-    'ColumnWidth',{78 78 90},'CellEditCallback',@dirty,'Tag','films');
+    'ColumnWidth',{49 49 65},'CellEditCallback',@dirty,'Tag','films');
+stackPanel=uipanel('Parent',page,'Units','normalized','Position',[.72 .268 .28 .22], ...
+    'BorderType','none','BackgroundColor','white');
+stackAx=axes('Parent',stackPanel,'Units','normalized','Position',[0 0 1 1],'Tag','filmStack');
 addFilm=control(page,'pushbutton',[0 .184 .48 .07],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
 delFilm=control(page,'pushbutton',[.52 .184 .48 .07],'移除底层膜','Callback',@(~,~) editFilm(-1));
 fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
@@ -1287,9 +1294,9 @@ for k=1:3
     bars{k} = control(fig,'slider',[pos .063 .213 .033],'','Callback',@sliderMove, ...
         'Tag',sprintf('slider%d',k));
 end
-control(fig,'text',[.31 .007 .675 .043], ...
-    '点击图像定位截线，拖动滑块切换切片。修改参数后重新运行。', ...
+resources=control(fig,'text',[.31 .007 .675 .043],'','Tag','resources', ...
     'BackgroundColor',bg,'HorizontalAlignment','left','ForegroundColor',ink);
+if isprop(fig,'WindowKeyReleaseFcn'), set(fig,'WindowKeyReleaseFcn',@dirty); end
 selectPage(1);
 runModel();
 
@@ -1361,7 +1368,7 @@ runModel();
     function waferPage(varargin)
         num=get(waferMode,'Value');
         toggleFields({'N','NA','m','dx','dz'},num==1);
-        show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
+        show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
         toggleFields({'dose','C','diffusion'},num==2);
         show(modelBox,num==3);
         model=get(modelBox,'Value');
@@ -1407,7 +1414,14 @@ runModel();
         else
             set(fullDev,'String',sprintf('仅计算至 %.5g s    ·    勾选恢复全量',config.seconds));
         end
-        if activePage>2, return; end
+        updateSize(config);
+        if activePage==4
+            drawStack(config);
+            return
+        elseif activePage==3
+            drawObjective(config);
+            return
+        end
         sa=thumb{activePage,1}; ma=thumb{activePage,2};
         try
             src=illumination(config);
@@ -1430,6 +1444,61 @@ runModel();
             title(ma,'掩膜 · 振幅','FontSize',9);
         catch
             cla(ma); axis(ma,'off'); title(ma,'请检查掩膜','FontSize',9);
+        end
+    end
+
+    function updateSize(config)
+        try
+            layers=1+ceil(config.films(config.m,3)/config.dz);
+            mib=41*config.N^2*layers/1024^2;
+            assert(isfinite(mib) && mib>0);
+            color=muted;
+            if mib>=1024, color=[.72 .33 .05]; end
+            set(resources,'String',sprintf('%d 层采样 · 主要体数据约 %.1f MiB，另需计算缓存 · 修改条件后请重新运行',layers,mib), ...
+                'ForegroundColor',color);
+        catch
+            set(resources,'String','请检查膜层和采样参数');
+        end
+    end
+
+    function drawObjective(config)
+        try
+            [u,v]=meshgrid(linspace(-1,1,101));
+            disk=hypot(u,v)<=1;
+            fc=config.NA/config.wavelength;
+            [~,~,~,fringe,imported,focus,amp]=objective(config,u(disk)*fc,v(disk)*fc);
+            wave=fringe+imported+focus;
+            assert(all(isfinite(wave)) && all(isfinite(amp)));
+            maps={wave,amp}; axs={waveAx,ampAx};
+            names={sprintf('含离焦 PV %.3g λ',max(wave)-min(wave)),sprintf('振幅峰 %.3g',max(amp))};
+            for j=1:2
+                ax=axs{j}; values=maps{j};
+                img=nan(size(u)); img(disk)=values;
+                imagesc(ax,img,'AlphaData',double(disk)); axis(ax,'image'); axis(ax,'off');
+                title(ax,names{j},'FontSize',8);
+            end
+        catch
+            cla(waveAx); cla(ampAx); title(waveAx,'检查物镜参数','FontSize',8);
+        end
+    end
+
+    function drawStack(config)
+        n=config.films(:,1); count=numel(n);
+        cla(stackAx); axis(stackAx,'off');
+        if isempty(n) || any(~isfinite(n) | n<=0), return; end
+        t=(n-min(n))/max(eps,max(n)-min(n));
+        colors=(1-t)*[.89 .94 1]+t*[.1 .32 .55];
+        image(stackAx,reshape(colors,count,1,3));
+        axis(stackAx,'off');
+        set(stackAx,'YDir','reverse','XLim',[.5 1.5],'YLim',[.5 count+.5]);
+        for j=1:count
+            if j==config.m
+                rectangle('Parent',stackAx,'Position',[.52 j-.48 .96 .96],'EdgeColor',[1 .5 .1],'LineWidth',2);
+            end
+            if count<=7 || j==config.m
+                color=ink; if t(j)>.55, color=[1 1 1]; end
+                text(stackAx,1,j,sprintf('n %.4g',n(j)),'HorizontalAlignment','center','Color',color,'FontSize',8);
+            end
         end
     end
 
