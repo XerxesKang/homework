@@ -559,15 +559,22 @@ def _focus_sweep(p, img, z):
     return np.exp(2j * np.pi * np.outer(z, slope))
 
 
-def _order_image(p, rays, z, progress):
+def _order_image(p, rays, z, progress, uniform=None):
     # Reciprocal lattice expressed in lab coordinates at mask scale.
     a = np.deg2rad(p.rotation)
     normal = np.array([-np.sin(a), np.cos(a)])
     if p.rotation % 90 == 0:
         normal = np.rint(normal)
     dx = p.dx / p.mag
-    holes = p.mask_type == "denseHoles"
-    if holes:
+    holes = uniform is None and p.mask_type == "denseHoles"
+    if uniform is not None:
+        # A constant raster has a single order at the exact source frequency.
+        profile = np.array([uniform])
+        shape = (1,)
+        normal = np.array([0, 1])
+        delta = np.zeros((2, 1))
+        idx = axis = np.array([0])
+    elif holes:
         tangent = np.array([normal[1], -normal[0]])
         ny, nx = [
             max(4, 2 * int(np.ceil(d / (2 * dx) - 1e-12))) for d in (p.pitch, p.pitch_x)
@@ -599,7 +606,7 @@ def _order_image(p, rays, z, progress):
         shape = (size,)
         delta = normal[:, None] * axis / span
         idx = axis % size
-    if p.invert:
+    if uniform is None and p.invert:
         profile = 1 - profile
     size = profile.size
     coeff = np.fft.fftn(np.fft.ifftshift(profile), norm="forward").ravel()
@@ -667,14 +674,16 @@ def _order_image(p, rays, z, progress):
     else:
         out = np.array([((ey * row) @ ex.T).real for row in modes])
     out = np.maximum(out, 0)
-    extra = {"hole_orders" if holes else "line_orders": np.vstack(records)}
+    key = "hole_orders" if holes else "line_orders"
+    extra = {"uniform_orders" if uniform is not None else key: np.vstack(records)}
     if holes:
         extra["cell_shape"] = shape
     return out[:len(z)], out[len(z):], max(shape), extra
 
 
 def _order_fields(data, j, h, weight, z):
-    orders = np.reshape(data.get("line_orders", data.get("hole_orders")), (-1, 16))
+    key = next(k for k in ("uniform_orders", "line_orders", "hole_orders") if k in data)
+    orders = np.reshape(data[key], (-1, 16))
     r = orders[orders[:, 0].real == j]
     fx, fy = r[:, 2:4].real.T
     x = np.ravel(data["x"])
@@ -729,8 +738,11 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         and p.count_x == p.periods == 0
         and max(p.pitch, p.pitch_x) <= N * p.dx / p.mag
     )
-    if line or lattice:
-        air, bulk, size, extra = _order_image(p, source_rays, z, progress)
+    uniform = None
+    if not (line or lattice) and np.all(mask == mask[0, 0]):
+        uniform = mask[0, 0]
+    if line or lattice or uniform is not None:
+        air, bulk, size, extra = _order_image(p, source_rays, z, progress, uniform)
     else:
         transfer = _film_transfer(
             s.theta[m], s.kz[m], s.t[m], pp.t[m], s.r[m], pp.r[m], z, d[m], phi
@@ -856,7 +868,7 @@ def ray_fields(data, source_index=None, z_index=None):
     sx, sy, weight, *incident = rays[source_index - 1]
     coord = np.ravel(data["mask_axis"])
     mask = data["mask"]
-    if "line_orders" in data or "hole_orders" in data:
+    if "line_orders" in data or "hole_orders" in data or "uniform_orders" in data:
         return _order_fields(data, source_index, z_index, weight, z)
     illumination_phase = sx * coord[None, :] + sy * coord[:, None]
     spectrum = np.fft.fftshift(fft2(mask * np.exp(2j * np.pi * illumination_phase)))

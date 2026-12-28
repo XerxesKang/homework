@@ -491,12 +491,16 @@ ci=reshape(img(3,3,:),[],1);
 phase=exp((2i*pi*p.films(1,1)/p.wavelength)*(1-ci)*z);
 end
 
-function r = orderImage(p,r,progress)
+function r = orderImage(p,r,progress,uniform)
 % The source shifts every order in both pupil coordinates.
 normal=[-sind(p.rotation),cosd(p.rotation)];
 dx=p.dx/p.mag;
-holes=strcmp(p.maskType,'denseHoles');
-if holes
+holes=~uniform && strcmp(p.maskType,'denseHoles');
+if uniform
+    % A uniform raster has only the zero order, even for off-grid illumination.
+    normal=[0 1]; L=1; ny=1; nx=1;
+    profile=r.mask(1); delta=[0 0]; orders=0; bins=1;
+elseif holes
     tangent=[normal(2),-normal(1)];
     ny=max(4,2*ceil(p.pitch/(2*dx)-1e-12));
     nx=max(4,2*ceil(p.pitchX/(2*dx)-1e-12));
@@ -524,7 +528,7 @@ else
     delta=orders*normal/span;
     bins=1+mod(orders,L);
 end
-if p.invert, profile=1-profile; end
+if ~uniform && p.invert, profile=1-profile; end
 if holes, coeff=fft2(ifftshift(profile))/L; else, coeff=fft(ifftshift(profile))/L; end
 coeff=coeff(:);
 m=p.m; nz=numel(r.z);
@@ -570,7 +574,7 @@ if holes
     r.hole_orders=vertcat(records{:});
 else
     modes=fft(total,[],1)/L;
-    r.line_orders=vertcat(records{:});
+    if uniform, r.uniform_orders=vertcat(records{:}); else, r.line_orders=vertcat(records{:}); end
 end
 active=hypot(delta(:,1),delta(:,2))<=2*p.NA*p.mag/p.wavelength+1e-12;
 modes=modes(bins(active),:);
@@ -599,7 +603,9 @@ bulk=[-sin(phi).*s+cos(phi).*radial cos(phi).*s+sin(phi).*radial ez.*sp(:,2)];
 end
 
 function fields=orderFields(r,fields)
-if isfield(r,'hole_orders'), orders=r.hole_orders; else, orders=r.line_orders; end
+if isfield(r,'uniform_orders'), orders=r.uniform_orders;
+elseif isfield(r,'hole_orders'), orders=r.hole_orders;
+else, orders=r.line_orders; end
 rows=orders(real(orders(:,1))==fields.source_index,:);
 f=real(rows(:,3:4));
 fields.frequencies=f;
@@ -670,8 +676,9 @@ r.layer_ts=fs.t; r.layer_tp=fp.t; r.layer_rs=fs.r; r.layer_rp=fp.r;
 r.kz=toGrid(ap,fs.kz(:,m));
 isLattice=strcmp(p.maskType,'denseHoles') && p.countX==0 && p.periods==0 && ...
     max(p.pitch,p.pitchX)<=N*p.dx/p.mag;
-if isLine || isLattice
-    r=orderImage(p,r,progress);
+uniform=~(isLine || isLattice) && all(r.mask(:)==r.mask(1));
+if isLine || isLattice || uniform
+    r=orderImage(p,r,progress,uniform);
     return
 end
 % Reuse 1D FFTs whenever the sampled mask actually has rank one.
@@ -743,7 +750,7 @@ assert(isscalar(sourceIndex) && sourceIndex==fix(sourceIndex) && sourceIndex>=1 
 ray=rays(sourceIndex,:);
 fields.source_index=sourceIndex; fields.z_index=zIndex;
 fields.z_nm=r.z(zIndex); fields.weight=ray(3);
-if isfield(r,'line_orders') || isfield(r,'hole_orders')
+if isfield(r,'line_orders') || isfield(r,'hole_orders') || isfield(r,'uniform_orders')
     fields=orderFields(r,fields);
     return
 end

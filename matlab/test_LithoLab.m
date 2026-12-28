@@ -139,6 +139,7 @@ assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testRepeatedSections();
+testClearField();
 testFeatures();
 testLargeSettings();
 testSourceGrid();
@@ -248,6 +249,23 @@ end
 near(air*r.air_scale,r.air,1e-12);
 near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
+end
+
+function testClearField()
+p=LithoLab('defaults'); p.maskType='txt'; p.maskData=ones(2);
+r=LithoLab('simulate',p);
+near(r.bulk(:,:,1),1.021274361789677*ones(p.N),1e-12);
+total=zeros(p.N);
+for i=1:size(r.source_rays,1)
+    f=LithoLab('fields',r,i,1);
+    total=total+r.bulk_scale*sum(abs(f.bulk).^2,3);
+end
+near(total,r.bulk(:,:,1),1e-12);
+p.Ns=1; p.sigma_i=0; p.dz=365/6;
+p.films=[1 0 0;1.5 0 365/3;1 0 0];
+r=LithoLab('simulate',p);
+near(reshape(r.bulk(1,1,:),1,[]),[1.5 2/3 1.5],1e-12);
+disp('PASS   off-grid illumination and unscaled standing-wave peaks');
 end
 
 function testRepeatedSections()
