@@ -595,6 +595,7 @@ def _basis(p, fx, fy):
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s = film_stack("s", angle, n, k, d, w)
+    # Scalar boundary conditions give the TE response. pp preserves the export layout.
     pp = s if p.imaging == "scalar" else film_stack("p", angle, n, k, d, w)
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 

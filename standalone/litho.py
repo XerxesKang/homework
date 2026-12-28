@@ -604,6 +604,7 @@ def _basis(p, fx, fy):
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s = film_stack("s", angle, n, k, d, w)
+    # Scalar boundary conditions give the TE response. pp preserves the export layout.
     pp = s if p.imaging == "scalar" else film_stack("p", angle, n, k, d, w)
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
@@ -2068,7 +2069,7 @@ stages.forEach(([label],i)=>{
 });
 const scalarMetrics=[
  {source:'光源权重'},null,{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前'},
- {ts:'标量透射振幅',rs:'标量反射振幅',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'}
+ {ts:'标量透射振幅（TE 近似）',rs:'标量反射振幅（TE 近似）',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'}
 ];
 function metrics(i){
  if(i===0&&result?.settings.imaging==='vector'&&result.settings.polarization==='unpolarized')

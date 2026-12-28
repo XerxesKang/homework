@@ -607,6 +607,7 @@ function [obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis
 w=p.wavelength; n0=p.films(1,1);
 [obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy);
 angle = asin(w*hypot(fx,fy)/n0);
+% Scalar boundary conditions give the TE response. fp only preserves the export layout.
 fs = E_trans_coeff_eff('s',angle,p.films,w);
 if strcmp(p.imaging,'scalar'), fp=fs; else, fp=E_trans_coeff_eff('p',angle,p.films,w); end
 end
@@ -2001,8 +2002,8 @@ restorePlotTarget(fig,priorFigure);
         items=stages();
         if strcmp(config.imaging,'scalar')
             items(ismember(items(:,1),{'jx','jy','jz','jones_zx','tp','rp'}),:)=[];
-            items{strcmp(items(:,1),'ts'),2}='04   标量透射振幅';
-            items{strcmp(items(:,1),'rs'),2}='04   标量反射振幅';
+            items{strcmp(items(:,1),'ts'),2}='04   标量透射振幅（TE 近似）';
+            items{strcmp(items(:,1),'rs'),2}='04   标量反射振幅（TE 近似）';
         elseif strcmp(config.polarization,'unpolarized')
             items(2:4,2)={'01   Ex 均方根';'01   Ey 均方根';'01   Ez 均方根'};
         end
