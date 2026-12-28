@@ -76,6 +76,7 @@ class Settings:
     wave_data: tuple = ()
     zernike: tuple = (0.0,) * 37
     ez_mode: str = "A"
+    imaging: str = "vector"
 
     def __post_init__(self):
         # Freeze imported arrays so equality-based cache keys remain stable.
@@ -86,6 +87,8 @@ class Settings:
         object.__setattr__(self, "zernike", tuple(map(float, self.zernike)))
 
     def validate(self):
+        if self.imaging not in ("vector", "scalar"):
+            raise ValueError("请选择矢量或 Abbe 标量")
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
@@ -99,6 +102,7 @@ class Settings:
                 "source_type",
                 "model",
                 "ez_mode",
+                "imaging",
                 "mask_data",
                 "wave_data",
                 "mask_type",
@@ -365,7 +369,7 @@ def _hole_profile(p, x, y):
 
 def make_mask(p):
     """Sample a mask at mask scale. Rows increase downwards, as in All.m."""
-    axis = (np.arange(p.N) - p.N // 2) * p.dx / p.mag
+    axis = (np.arange(p.N) - (p.N - 1) / 2) * p.dx / p.mag
     X, Y = np.meshgrid(axis - p.offset_x, axis - p.offset_y)
     rad = np.deg2rad(p.rotation)
     c, s = np.cos(rad), np.sin(rad)
@@ -451,6 +455,19 @@ def illumination(p):
 
 def source_fields(p):
     weights, sx, sy = illumination(p)
+    if p.imaging == "scalar":
+        return (
+            {
+                "source": weights,
+                "imaging": p.imaging,
+                "jones": np.broadcast_to(np.eye(2), (len(sx), 2, 2)),
+                "jones_ill": np.broadcast_to(np.eye(3), (len(sx), 3, 3)),
+                **{key: np.zeros_like(weights) for key in ("jx", "jy", "jz")},
+            },
+            sx,
+            sy,
+            np.tile([1.0, 0.0, 0.0], (len(sx), 1)),
+        )
     phi = np.arctan2(sy, sx)
     angles = {
         "x": 0,
@@ -504,14 +521,17 @@ def _spectra(mask, x, sx, sy, rows, cols):
 
 def _film_transfer(angle, kz, ts, tp, rs, rp, z, d, phi):
     """Return xyz response to s,p at each depth and active frequency."""
-    c, sn = np.cos(phi), np.sin(phi)
     down = np.exp(1j * z[:, None] * kz)
     up = np.exp(
         1j * (2 * d - z[:, None]) * kz
     )  # avoids multiplying zero by exp(+large)
     es = ts * (down + rs * up)
+    if phi is None:
+        # Scalar field continuity and normal derivative continuity (kz admittance).
+        return es
     ep = tp * (down + rp * up)
     ez = tp * (down - rp * up)
+    c, sn = np.cos(phi), np.sin(phi)
     radial = -np.cos(angle) * ep
     return np.stack(
         (
@@ -538,8 +558,15 @@ def objective(p, fx, fy):
     """Sample the objective without computing film or exposure fields."""
     n0 = p.films[0][0]
     w = p.wavelength
-    obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w, mode=p.ez_mode)
-    img = Jones_Polar_ex(fx, fy, w, n0, p.ez_mode)
+    if p.imaging == "scalar":
+        obj = img = np.broadcast_to(np.eye(3), (len(fx), 3, 3))
+        ci = np.sqrt(np.maximum(0, 1 - (w * np.hypot(fx, fy) / n0) ** 2))
+        apodization = np.ones_like(ci)
+    else:
+        obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w, mode=p.ez_mode)
+        img = Jones_Polar_ex(fx, fy, w, n0, p.ez_mode)
+        ci = _pupil_cosine(img)
+        apodization = np.sqrt(_pupil_cosine(obj) / ci)
     # Inverse-map the pupil into the unrotated aberration coordinates.
     a = np.deg2rad(p.wave_rotation % 360)
     c, sn = np.cos(a), np.sin(a)
@@ -556,8 +583,6 @@ def objective(p, fx, fy):
             np.asarray(p.wave_data), coords, order=1, mode="nearest"
         )
     wave = zernike + imported
-    ci = _pupil_cosine(img)
-    apodization = np.sqrt(_pupil_cosine(obj) / ci)
     defocus = n0 * p.defocus * (1 - ci) / w
     pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
     return obj, img, pupil, zernike, imported, defocus, apodization
@@ -569,7 +594,8 @@ def _basis(p, fx, fy):
     obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
     phi = np.arctan2(fy, fx)
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
-    s, pp = [film_stack(pol, angle, n, k, d, w) for pol in ("s", "p")]
+    s = film_stack("s", angle, n, k, d, w)
+    pp = s if p.imaging == "scalar" else film_stack("p", angle, n, k, d, w)
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
@@ -578,9 +604,15 @@ def _pupil_cosine(matrix):
     return np.sqrt(np.maximum(0, 1 - np.sum(matrix[:, 2, :2] ** 2, axis=1)))
 
 
-def _focus_sweep(p, img, z):
+def _focus_sweep(p, fx, fy, z):
     """Extra pupil phase relative to the configured surface defocus."""
-    slope = p.films[0][0] * (1 - _pupil_cosine(img)) / p.wavelength
+    n0 = p.films[0][0]
+    ci = np.sqrt(
+        np.maximum(
+            0, 1 - ((fx * p.wavelength / n0) ** 2 + (fy * p.wavelength / n0) ** 2)
+        )
+    )
+    slope = n0 * (1 - ci) / p.wavelength
     return np.exp(2j * np.pi * np.outer(z, slope))
 
 
@@ -607,8 +639,8 @@ def _order_image(p, rays, z, progress, uniform=None):
         shape = (ny, nx)
         kx, ky = np.meshgrid(np.arange(nx) - nx // 2, np.arange(ny) - ny // 2)
         offset = [p.offset_x, p.offset_y]
-        x = _distance(kx * p.pitch_x / nx - tangent @ offset, p.pitch_x, 0)
-        y = _distance(ky * p.pitch / ny - normal @ offset, p.pitch, 0)
+        x = _distance((kx + 0.5) * p.pitch_x / nx - tangent @ offset, p.pitch_x, 0)
+        y = _distance((ky + 0.5) * p.pitch / ny - normal @ offset, p.pitch, 0)
         profile = _hole_profile(p, x, y)
         delta = (
             tangent[:, None] * kx.ravel() / p.pitch_x
@@ -627,7 +659,9 @@ def _order_image(p, rays, z, progress, uniform=None):
             size *= 2
         axis = np.arange(size) - size // 2
         offset = normal @ [p.offset_x, p.offset_y]
-        profile = _line_profile(p, axis * span / size - offset).astype(float)
+        profile = _line_profile(
+            p, (axis + 0.5 * (size % 2 == 0)) * span / size - offset
+        ).astype(float)
         shape = (size,)
         delta = normal[:, None] * axis / span
         idx = axis % size
@@ -635,6 +669,12 @@ def _order_image(p, rays, z, progress, uniform=None):
         profile = 1 - profile
     size = profile.size
     coeff = np.fft.fftn(np.fft.ifftshift(profile), norm="forward").ravel()
+    # Cell centres shift even grids by half a sample relative to ifftshift.
+    # Convert their Fourier coefficients back to the physical origin.
+    if holes:
+        coeff[idx] *= np.exp(-1j * np.pi * (kx.ravel() / nx + ky.ravel() / ny))
+    elif size % 2 == 0:
+        coeff[idx] *= np.exp(-1j * np.pi * axis / size)
     dims = tuple(range(-len(shape), 0))
     m = p.m - 1
     total = np.zeros((2 * len(z), size))
@@ -645,26 +685,32 @@ def _order_image(p, rays, z, progress, uniform=None):
         k = idx[keep]
         fx, fy = fx[keep], fy[keep]
         obj, img, pupil, phi, s, t, *_ = _basis(p, fx, fy)
-        field = (
-            np.einsum("fji,j->fi", obj, incident)
-            * (pupil * coeff[k] * np.sqrt(weight))[:, None]
-        )
-        air = np.einsum("fij,fj->if", img, field)
-        px, py = field[:, :2].T
-        sn, c = np.sin(phi), np.cos(phi)
-        sp = np.array([-sn * px + c * py, -c * px - sn * py])
         film = [s.theta[m], s.kz[m], s.t[m], t.t[m], s.r[m], t.r[m]]
-        bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
-        # Bound the FFT workspace for a large hole unit cell.
-        sweep = air[None] * _focus_sweep(p, img, z)[:, None, :]
+        amplitude = pupil * coeff[k] * np.sqrt(weight)
+        if p.imaging == "scalar":
+            air = np.zeros((3, len(k)), complex)
+            air[0] = amplitude
+            sp = air[:2]
+            bulk = _film_transfer(*film, z, z[-1], None)[:, None, :] * amplitude
+        else:
+            field = np.einsum("fji,j->fi", obj, incident) * amplitude[:, None]
+            air = np.einsum("fij,fj->if", img, field)
+            px, py = field[:, :2].T
+            sn, c = np.sin(phi), np.cos(phi)
+            sp = np.array([-sn * px + c * py, -c * px - sn * py])
+            bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
+        channels = bulk.shape[1]
+        sweep = air[None, :channels] * _focus_sweep(p, fx, fy, z)[:, None, :]
         fields = np.concatenate((sweep, bulk))
         batch = max(1, 500000 // size)
         for start in range(0, len(fields), batch):
             block = fields[start : start + batch]
-            spectrum = np.zeros((len(block), 3, size), complex)
+            spectrum = np.zeros((len(block), channels, size), complex)
             spectrum[:, :, k] = block
             values = np.fft.ifftn(
-                spectrum.reshape(len(block), 3, *shape), axes=dims, norm="forward"
+                spectrum.reshape(len(block), channels, *shape),
+                axes=dims,
+                norm="forward",
             )
             total[start : start + len(block)] += np.sum(
                 abs(values) ** 2, axis=1
@@ -685,7 +731,7 @@ def _order_image(p, rays, z, progress, uniform=None):
         )
         progress(i + 1, len(rays))
     # Synthesize the periodic intensity at the actual wafer coordinates.
-    x = (np.arange(p.N) - p.N // 2) * dx
+    x = (np.arange(p.N) - (p.N - 1) / 2) * dx
     # Intensity differences never exceed twice the pupil radius.
     use = np.hypot(*delta) <= 2 * p.NA * p.mag / p.wavelength + 1e-12
     modes = np.fft.fftn(
@@ -703,7 +749,7 @@ def _order_image(p, rays, z, progress, uniform=None):
     extra = {"uniform_orders" if uniform is not None else key: np.vstack(records)}
     if holes:
         extra["cell_shape"] = shape
-    return out[:len(z)], out[len(z):], max(shape), extra
+    return out[: len(z)], out[len(z) :], max(shape), extra
 
 
 def _order_fields(data, j, h, weight, z):
@@ -718,8 +764,12 @@ def _order_fields(data, j, h, weight, z):
         return np.stack([(ey * col) @ ex.T for col in values.T], axis=-1)
 
     sp = r[:, 8:10]
-    transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], np.arctan2(fy, fx))
-    bulk = np.einsum("cpf,fp->fc", transfer[0], sp)
+    if data.get("imaging") == "scalar":
+        scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], None)
+        bulk = scalar.T * r[:, 5:8]
+    else:
+        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], z[-1], np.arctan2(fy, fx))
+        bulk = np.einsum("cpf,fp->fc", transfer[0], sp)
     return {
         "source_index": j,
         "z_index": h,
@@ -770,18 +820,35 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         air, bulk, size, extra = _order_image(p, source_rays, z, progress, uniform)
     else:
         transfer = _film_transfer(
-            s.theta[m], s.kz[m], s.t[m], pp.t[m], s.r[m], pp.r[m], z, d[m], phi
+            s.theta[m],
+            s.kz[m],
+            s.t[m],
+            pp.t[m],
+            s.r[m],
+            pp.r[m],
+            z,
+            d[m],
+            None if p.imaging == "scalar" else phi,
         )
         # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
         size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
         bulk = np.zeros((len(z), size, size))
         air = np.zeros_like(bulk)
-        focus = _focus_sweep(p, img, z)
+        focus = _focus_sweep(p, fx, fy, z)
         spectra = _spectra(mask, x, sx, sy, rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
         for i, incident in enumerate(js):
             spectrum = next(spectra)
+            if p.imaging == "scalar":
+                amplitude = pupil * spectrum * incident[0]
+                for start in range(0, len(z), batch):
+                    block = slice(start, start + batch)
+                    for dest, factors in ((air, focus), (bulk, transfer)):
+                        field = (amplitude * factors[block])[:, None, :]
+                        dest[block] += _intensity(field, rows, cols, size, N)
+                progress(i + 1, len(sx))
+                continue
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
             projected = np.einsum("fij,fj->if", img, field)
             px, py = field[:, :2].T
@@ -837,6 +904,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "wave_defocus": grid(defocus),
         "apodization": grid(apodization),
         "ez_mode": p.ez_mode,
+        "imaging": p.imaging,
         "air_scale": n[0],
         "bulk_scale": abs(n[m] + 1j * k[m]),
         "interface_rs": s.interface_r.T[order],
@@ -916,13 +984,18 @@ def ray_fields(data, source_index=None, z_index=None):
     c, sn = np.cos(phi), np.sin(phi)
     px, py = field[:2]
     sp = np.array([-sn * px + c * py, -c * px - sn * py])
+    scalar = data.get("imaging") == "scalar"
     transfer = _film_transfer(
         *(data[key][idx] for key in ("theta", "kz", "ts", "tp", "rs", "rp")),
         z[z_index - 1 : z_index],
         z[-1],
-        phi,
+        None if scalar else phi,
     )
-    xyz = np.einsum("cpf,pf->cf", transfer[0], sp)
+    if scalar:
+        sp = projected[:2]
+        xyz = projected * transfer[0]
+    else:
+        xyz = np.einsum("cpf,pf->cf", transfer[0], sp)
 
     def spatial(values):
         grid = np.zeros((*mask.shape, 3), complex)
@@ -1084,9 +1157,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         old, results = previous
         changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
     if previous is None or not changed.issubset(PROCESS_FIELDS):
-        data = aerial_bulk(
-            p, lambda i, total: progress("矢量成像", i, total), dense=dense
-        )
+        stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
+        data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
     else:
         data = results.copy()
     spacing = (data["z"][1], p.dx, p.dx)
@@ -1665,12 +1737,13 @@ const lut=Array.from({length:256},(_,j)=>{
 let presets, result, stage=5, requestId=0, slice, busy=false, changed=false;
 const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
- ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
+ ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
+ imaging:{vector:'矢量模型',scalar:'Abbe 标量'},
  ez_mode:{A:'A · SPK',B:'B · SP'},
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
@@ -1829,11 +1902,12 @@ function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
  const lines=m.endsWith('Line')||m==='denseLines',holes=m.includes('Hole'),repeat=m.startsWith('dense');
  const model=entry('model').value,enh=model==='ENHANCED MACK';
- const show={r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
+ const vector=entry('imaging').value==='vector';
+ const show={polarization:vector,ez_mode:vector,r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
   threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat||lines,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
   offset_x:m!=='txt',offset_y:m!=='txt',lineDirection:lines,rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
-  source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:entry('polarization').value==='linear'};
+  source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:vector&&entry('polarization').value==='linear'};
  for(const [k,visible] of Object.entries(show))$('wrap_'+k).hidden=!visible;
  const full=entry('full_development').checked;
  $('scope').textContent=full?'全量计算':'限时计算';
@@ -1914,11 +1988,23 @@ stages.forEach(([label],i)=>{
  b.innerHTML='<span>'+String(i+1).padStart(2,'0')+'</span>'+label;
  b.onclick=()=>choose(i);$('tabs').append(b);
 });
+const scalarMetrics=[
+ {source:'光源权重'},null,{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前'},
+ {ts:'标量透射振幅',rs:'标量反射振幅',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'}
+];
+function metrics(i){
+ return (result?.settings.imaging==='scalar'&&scalarMetrics[i])||stages[i][1];
+}
+function updateMetrics(i){
+ const old=$('metric').value;
+ $('metric').replaceChildren(...Object.entries(metrics(i)).map(([k,v])=>new Option(v,k)));
+ if(old in metrics(i))$('metric').value=old;
+ $('metric').hidden=$('metric').length<2;
+}
 function choose(i){
  stage=i;
  [...$('tabs').children].forEach((b,j)=>b.classList.toggle('active',i===j));
- $('metric').replaceChildren(...Object.entries(stages[i][1]).map(([k,v])=>new Option(v,k)));
- $('metric').hidden=$('metric').length<2;
+ updateMetrics(i);
  $('hint').textContent=stages[i][2];
  if(result){center();render();}
 }
@@ -1929,7 +2015,7 @@ function axis(){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
  }
- return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:Math.floor(p.N/2),unit:'nm'};
+ return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:(p.N-1)/2,unit:'nm'};
 }
 function center(){
  const a=axis();for(const k of ['x','y']){$(k).max=a.n-1;$(k).value=Math.round(a.mid);}
@@ -2036,9 +2122,9 @@ async function run(){
    if(s.state==='cancelled'){$('status').textContent='仿真已中止';break}
    if(s.state==='error')throw Error(s.message);
    if(s.state==='done'){
-    result=s;
+    result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=choices.imaging[p.imaging]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -2176,8 +2262,8 @@ async function render(){
   const limited=!result.settings.full_development;
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
-  $('hint').textContent=stages[stage][2]+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
-  $('name').textContent=stages[stage][1][key]+(['air','air3d'].includes(key)?' · '+choices.ez_mode[result.settings.ez_mode]:'')+(volume?' · XY':'');
+  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
   $('zControl').hidden=!volume;
@@ -2217,6 +2303,8 @@ json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5
 
 
 def arrows(data):
+    if data.get("imaging") == "scalar":
+        return []
     y, x = np.nonzero(data["source"])
     x, y = x[:: max(1, len(x) // 180)], y[:: max(1, len(y) // 180)]
     return np.column_stack((x, y, data["jx"][y, x], data["jy"][y, x])).tolist()
@@ -2328,6 +2416,7 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
+                            "imaging",
                             "ez_mode",
                             "defocus",
                             "seconds",

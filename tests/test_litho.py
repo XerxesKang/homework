@@ -103,7 +103,7 @@ class Imaging(unittest.TestCase):
             self.assertEqual(r["mask"].shape, (n, n))
             self.assertEqual(r["frequency"][n // 2], 0)
             assert_allclose(r["mask_axis"] * p.mag, r["x"])
-            self.assertEqual(r["x"][n // 2], 0)
+            assert_allclose(r["x"], (np.arange(n) - (n - 1) / 2) * p.dx)
             if n == 65:
                 q = replace(p, mask_type="txt", mask_data=r["mask"])
                 ref = aerial_bulk(q, dense=True)
@@ -146,7 +146,10 @@ class Imaging(unittest.TestCase):
             atol=1e-14,
         )
         q = replace(
-            p, Ns=1, sigma_i=0, dz=365 / 6,
+            p,
+            Ns=1,
+            sigma_i=0,
+            dz=365 / 6,
             films=((1, 0, 0), (1.5, 0, 365 / 3), (1, 0, 0)),
         )
         wave = aerial_bulk(q)

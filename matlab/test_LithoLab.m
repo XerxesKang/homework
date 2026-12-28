@@ -27,7 +27,7 @@ disp('PASS   Jones, Snell, Fresnel, absorption and energy balance');
 
 p.useMex = false;
 r = LithoLab('simulate',p);
-assert(isequal(r.x,(-p.N/2:p.N/2-1)*p.dx) && r.frequency(p.N/2+1)==0);
+assert(isequal(r.x,((1:p.N)-(p.N+1)/2)*p.dx) && r.frequency(p.N/2+1)==0);
 assert(nnz(r.source)==28 && isequal(size(r.bulk),[96 96 36]));
 folder=tempname;
 path=LithoLab('exportmat',r,fullfile(folder,'run'));
@@ -66,9 +66,9 @@ for model={'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'}
     assert(all(diff(curve)>0));
 end
 % Baseline from Python litholab.process.simulate(Settings()).
-near(max(r.air(:)),0.7661529931681831,1e-12);
-near(max(r.bulk(:)),0.5943338350007195,1e-12);
-near(max(r.arrival(:)),19404.200497934893,1e-5);
+near(max(r.air(:)),0.7067731893335658,1e-12);
+near(max(r.bulk(:)),0.5420460565426387,1e-12);
+near(max(r.arrival(:)),19404.551863997418,1e-5);
 near(r.air3d(:,:,1),r.air,0);
 near(r.air_defocus,p.defocus+r.z,0);
 q=p; q.defocus=p.defocus+r.z(end);
@@ -76,7 +76,8 @@ shifted=LithoLab('simulate',q);
 near(r.air3d(:,:,end),shifted.air,1e-11);
 near(r.latent,exp(-p.C*p.dose*r.bulk),1e-13);
 near(mean(mean(mean(r.peb))),mean(mean(mean(r.latent))),1e-13);
-assert(all(isfinite(r.arrival(:))) && min(r.height(:))==0);
+assert(all(isfinite(r.arrival(:))));
+near(min(r.height(:)),72.29429228653714,1e-5);
 v = LithoLab('views',r,'bulk',[22 30 9]);
 near(v.xy,r.bulk(:,:,9),0);
 near(v.xz,squeeze(r.bulk(30,:,:)).',0);
@@ -141,6 +142,7 @@ testCutoff(r.params,r);
 testRepeatedSections();
 testClearField();
 testEzModes();
+testAbbe();
 testFeatures();
 testLargeSettings();
 testSourceGrid();
@@ -252,6 +254,34 @@ near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
 end
 
+function testAbbe()
+p=LithoLab('defaults'); p.N=64; p.dz=140; p.fullDevelopment=false;
+p.imaging='scalar'; p.defocus=90;
+for kind={'isolatedHole','denseLines','denseHoles'}
+    p.maskType=kind{1}; r=LithoLab('simulate',p);
+    near(abs(r.pupil(r.aperture)),ones(nnz(r.aperture),1),1e-12);
+    q=p; q.ez_mode='B'; q.polarization='p';
+    other=LithoLab('simulate',q,r);
+    near(other.air3d,r.air3d,0); near(other.bulk,r.bulk,0);
+    total=zeros(p.N);
+    for j=1:size(r.source_rays,1)
+        f=LithoLab('fields',r,j,2);
+        total=total+abs(f.bulk(:,:,1)).^2;
+    end
+    near(total*r.bulk_scale,r.bulk(:,:,2),1e-12);
+    if strcmp(p.maskType,'isolatedHole')
+        [x,y]=meshgrid(r.mask_axis); ref=zeros(p.N);
+        for j=1:size(r.source_rays,1)
+            ray=r.source_rays(j,:);
+            spectrum=fft2(r.mask.*exp(2i*pi*(x*ray(1)+y*ray(2))));
+            ref=ref+ray(3)*abs(ifft2(spectrum.*ifftshift(r.pupil))).^2;
+        end
+        near(ref,r.air,1e-12);
+    end
+end
+disp('PASS   scalar Abbe, direct FFT and film fields');
+end
+
 function testEzModes()
 p=LithoLab('defaults'); p.N=48; p.dz=350; p.fullDevelopment=false;
 p.films=[1 0 0;1 0 700;1 0 0];
@@ -352,7 +382,7 @@ for n=[15 65 513 514]
     r=LithoLab('simulate',p);
     mid=floor(n/2)+1;
     assert(isequal(size(r.mask),[n n]) && isequal(size(r.air),[n n]));
-    assert(r.x(mid)==0 && r.frequency(mid)==0);
+    assert(isequal(r.x,-fliplr(r.x)) && r.frequency(mid)==0);
     near(r.mask_axis*p.mag,r.x,0);
     v=LithoLab('views',r,'pupil');
     assert(v.coord(v.idx(1))==0);
@@ -420,10 +450,10 @@ disp('PASS   circular / annular illumination, Jones polarization and transversal
 % The preview does not sample the half-period boundaries at ±1200 nm.
 fullGrid=LithoLab('full');
 fullGrid.cd=800; fullGrid.length=8000; fullGrid.periods=3;
-xm=(-256:255)*80;
+xm=(-255.5:255.5)*80;
 original = (mod(round(abs(xm)*2/1600),2)==0 & abs(xm)<2400).' & abs(xm)<=4000;
 assert(isequal(LithoLab('mask',fullGrid),double(original)));
-p.maskType='denseLines'; p.periods=3;
+p.maskType='denseLines'; p.periods=3; p.cd=960;
 lines=LithoLab('mask',p);
 p.maskType='isolatedLine';
 one=LithoLab('mask',p);

@@ -143,9 +143,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         old, results = previous
         changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
     if previous is None or not changed.issubset(PROCESS_FIELDS):
-        data = aerial_bulk(
-            p, lambda i, total: progress("矢量成像", i, total), dense=dense
-        )
+        stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
+        data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
     else:
         data = results.copy()
     spacing = (data["z"][1], p.dx, p.dx)

@@ -224,12 +224,13 @@ const lut=Array.from({length:256},(_,j)=>{
 let presets, result, stage=5, requestId=0, slice, busy=false, changed=false;
 const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
- ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
+ ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
+ imaging:{vector:'矢量模型',scalar:'Abbe 标量'},
  ez_mode:{A:'A · SPK',B:'B · SP'},
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
@@ -388,11 +389,12 @@ function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
  const lines=m.endsWith('Line')||m==='denseLines',holes=m.includes('Hole'),repeat=m.startsWith('dense');
  const model=entry('model').value,enh=model==='ENHANCED MACK';
- const show={r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
+ const vector=entry('imaging').value==='vector';
+ const show={polarization:vector,ez_mode:vector,r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
   threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat||lines,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
   offset_x:m!=='txt',offset_y:m!=='txt',lineDirection:lines,rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
-  source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:entry('polarization').value==='linear'};
+  source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:vector&&entry('polarization').value==='linear'};
  for(const [k,visible] of Object.entries(show))$('wrap_'+k).hidden=!visible;
  const full=entry('full_development').checked;
  $('scope').textContent=full?'全量计算':'限时计算';
@@ -473,11 +475,23 @@ stages.forEach(([label],i)=>{
  b.innerHTML='<span>'+String(i+1).padStart(2,'0')+'</span>'+label;
  b.onclick=()=>choose(i);$('tabs').append(b);
 });
+const scalarMetrics=[
+ {source:'光源权重'},null,{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前'},
+ {ts:'标量透射振幅',rs:'标量反射振幅',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'}
+];
+function metrics(i){
+ return (result?.settings.imaging==='scalar'&&scalarMetrics[i])||stages[i][1];
+}
+function updateMetrics(i){
+ const old=$('metric').value;
+ $('metric').replaceChildren(...Object.entries(metrics(i)).map(([k,v])=>new Option(v,k)));
+ if(old in metrics(i))$('metric').value=old;
+ $('metric').hidden=$('metric').length<2;
+}
 function choose(i){
  stage=i;
  [...$('tabs').children].forEach((b,j)=>b.classList.toggle('active',i===j));
- $('metric').replaceChildren(...Object.entries(stages[i][1]).map(([k,v])=>new Option(v,k)));
- $('metric').hidden=$('metric').length<2;
+ updateMetrics(i);
  $('hint').textContent=stages[i][2];
  if(result){center();render();}
 }
@@ -488,7 +502,7 @@ function axis(){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
  }
- return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:Math.floor(p.N/2),unit:'nm'};
+ return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:(p.N-1)/2,unit:'nm'};
 }
 function center(){
  const a=axis();for(const k of ['x','y']){$(k).max=a.n-1;$(k).value=Math.round(a.mid);}
@@ -595,9 +609,9 @@ async function run(){
    if(s.state==='cancelled'){$('status').textContent='仿真已中止';break}
    if(s.state==='error')throw Error(s.message);
    if(s.state==='done'){
-    result=s;
+    result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=choices.imaging[p.imaging]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -735,8 +749,8 @@ async function render(){
   const limited=!result.settings.full_development;
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
-  $('hint').textContent=stages[stage][2]+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
-  $('name').textContent=stages[stage][1][key]+(['air','air3d'].includes(key)?' · '+choices.ez_mode[result.settings.ez_mode]:'')+(volume?' · XY':'');
+  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
   $('zControl').hidden=!volume;

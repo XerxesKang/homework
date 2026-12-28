@@ -67,6 +67,7 @@ p.r_base = 1; p.k_enh = 114.6; p.k_inh = 1/0.036-1; p.inhibition = 2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
 p.fullDevelopment = true;
+p.imaging = 'vector';
 p.ez_mode = 'A';  % A: SPK, B: SP at all three pupils.
 p.waveData = [];
 p.zernike = zeros(37,1);
@@ -80,13 +81,14 @@ p.useMex = true;  % optional compiled FMM, automatic MATLAB fallback
 end
 
 function validate(p)
+assert(any(strcmp(p.imaging,{'vector','scalar'})),'请选择矢量或 Abbe 标量');
 assert(any(strcmp(p.ez_mode,{'A','B'})),'三处变迹模型 版本须为 A 或 B');
 assert(p.r_base>0 && p.k_enh>=0 && p.k_inh>=0 && p.inhibition>0 && ...
     (~strcmp(p.model,'MACK') || p.exponent>1),'检查显影参数，MACK 指数须大于 1');
 names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
-    if any(strcmp(key,{'ez_mode','model','films','zernike','waveData','sourceType','sourceData','polarization', ...
+    if any(strcmp(key,{'imaging','ez_mode','model','films','zernike','waveData','sourceType','sourceData','polarization', ...
             'maskType','rectangles','maskData'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
@@ -113,6 +115,7 @@ assert(isnumeric(f) && isreal(f) && size(f,2)==3 && size(f,1)>=2 && ...
 end
 
 function r = simulate(p, previous, progress)
+if ~isfield(p,'imaging'), p.imaging='vector'; end
 if ~isfield(p,'ez_mode'), p.ez_mode='A'; end
 if nargin<2, previous = []; end
 if nargin<3, progress = @(text,percent) []; end
@@ -120,7 +123,7 @@ start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
-    'ez_mode','defocus','waveRotation','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
+    'imaging','ez_mode','defocus','waveRotation','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
     'sourceType','sourceData','polarization','maskType','cd','holeX','holeY','pitchX', ...
     'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
 exposure = [optical {'dose','C'}];
@@ -129,6 +132,7 @@ kinetics = [bake {'model','r_base','k_enh','k_inh','inhibition','r_max','r_min',
 old = [];
 if ~isempty(previous)
     old = previous.params;
+    if ~isfield(old,'imaging'), old.imaging='vector'; end
     if ~isfield(old,'ez_mode'), old.ez_mode='A'; end
 end
 reuse = @(keys) ~isempty(old) && all(cellfun(@(k) isequal(old.(k),p.(k)),keys));
@@ -353,6 +357,16 @@ weights=weights/max(weights(:));
 weights=weights/sum(weights(:));
 active=weights>0;
 ux = sx(active); uy = sy(active);
+scale = p.mag*p.NA/p.wavelength;
+out.sx = ux*scale; out.sy = uy*scale;
+if strcmp(p.imaging,'scalar')
+    out.weights=weights; out.axis=s;
+    out.jones=repmat(eye(2),1,1,numel(ux));
+    out.jones_ill=repmat(eye(3),1,1,numel(ux));
+    out.js=repmat([1 0 0],numel(ux),1);
+    out.jx=zeros(ns); out.jy=zeros(ns); out.jz=zeros(ns);
+    return
+end
 phi=atan2(uy,ux); phi(ux==0 & uy==0)=0;
 switch lower(p.polarization)
     case 'x', angle = zeros(size(phi));
@@ -366,8 +380,6 @@ end
 ca=cos(angle); sa=sin(angle);
 out.jones = permute(reshape([ca sa -sa ca],[],2,2),[2 3 1]);
 jones = [reshape(out.jones(:,1,:),2,[]).' zeros(size(phi))];
-scale = p.mag*p.NA/p.wavelength;
-out.sx = ux*scale; out.sy = uy*scale;
 out.jones_ill=Jones_Polar_ex(out.sx,out.sy,p.wavelength,1,p.ez_mode);
 out.js = rotateRays(out.jones_ill,jones,false);
 out.weights = weights; out.axis = s;
@@ -380,9 +392,13 @@ function k = centeredBins(n)
 k=(0:n-1)-floor(n/2);
 end
 
+function x=cellCenters(n)
+x=(0:n-1)-(n-1)/2;
+end
+
 function [mask,coord] = makeMask(p)
 assert(p.N>=1 && isfinite(p.N) && fix(p.N)==p.N && p.dx>0 && p.mag>0,'请检查 N、dx 和倍率');
-coord = centeredBins(p.N)*p.dx/p.mag;
+coord = cellCenters(p.N)*p.dx/p.mag;
 [X,Y] = meshgrid(coord-p.offsetX,coord-p.offsetY);
 x = cosd(p.rotation)*X+sind(p.rotation)*Y;
 y = -sind(p.rotation)*X+cosd(p.rotation)*Y;
@@ -452,8 +468,15 @@ end
 
 function [obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy)
 w=p.wavelength; n0=p.films(1,1);
-[obj,co] = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1,p.ez_mode);
-[img,ci] = Jones_Polar_ex(fx,fy,w,n0,p.ez_mode);
+if strcmp(p.imaging,'scalar')
+    obj=repmat(eye(3),1,1,numel(fx)); img=obj;
+    ci=sqrt(max(0,1-(w*hypot(fx,fy)/n0).^2));
+    apodization=ones(size(ci));
+else
+    [obj,co] = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1,p.ez_mode);
+    [img,ci] = Jones_Polar_ex(fx,fy,w,n0,p.ez_mode);
+    apodization=sqrt(co./ci);
+end
 % Rotate the combined wavefront by inverse-mapping pupil coordinates.
 ca=cosd(p.waveRotation); sa=sind(p.waveRotation);
 u=(ca*fx+sa*fy)*w/p.NA; v=(-sa*fx+ca*fy)*w/p.NA;
@@ -473,7 +496,6 @@ if ~isempty(p.waveData)
 end
 wave=zernike+imported;
 defocus=n0*p.defocus*(1-ci)/w;
-apodization=sqrt(co./ci);
 pupil = apodization.*exp(2i*pi*(defocus+wave));
 end
 
@@ -482,7 +504,7 @@ w=p.wavelength; n0=p.films(1,1);
 [obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy);
 angle = asin(w*hypot(fx,fy)/n0);
 fs = E_trans_coeff_eff('s',angle,p.films,w);
-fp = E_trans_coeff_eff('p',angle,p.films,w);
+if strcmp(p.imaging,'scalar'), fp=fs; else, fp=E_trans_coeff_eff('p',angle,p.films,w); end
 end
 
 function mask=holeProfile(p,x,y)
@@ -493,10 +515,8 @@ else
 end
 end
 
-function phase=focusSweep(p,img,z)
-% The pupil already contains p.defocus at the top surface.
-% The SP matrix has no K column. Recover cos(theta) from its transverse columns.
-ci=sqrt(max(0,1-reshape(sum(img(3,1:2,:).^2,2),[],1)));
+function phase=focusSweep(p,fx,fy,z)
+ci=sqrt(max(0,1-((p.wavelength*fx/p.films(1,1)).^2+(p.wavelength*fy/p.films(1,1)).^2)));
 phase=exp((2i*pi*p.films(1,1)/p.wavelength)*(1-ci)*z);
 end
 
@@ -515,8 +535,8 @@ elseif holes
     nx=max(4,2*ceil(p.pitchX/(2*dx)-1e-12));
     [kx,ky]=meshgrid(-nx/2:nx/2-1,-ny/2:ny/2-1);
     offset=[p.offsetX;p.offsetY];
-    x=latticeDistance(kx*p.pitchX/nx-tangent*offset,p.pitchX,0);
-    y=latticeDistance(ky*p.pitch/ny-normal*offset,p.pitch,0);
+    x=latticeDistance((kx+.5)*p.pitchX/nx-tangent*offset,p.pitchX,0);
+    y=latticeDistance((ky+.5)*p.pitch/ny-normal*offset,p.pitch,0);
     profile=holeProfile(p,x,y);
     delta=kx(:)*tangent/p.pitchX+ky(:)*normal/p.pitch;
     orders=(ky(:)+ny/2)*nx+kx(:)+nx/2;
@@ -532,7 +552,7 @@ else
         span=2*span; L=2*L;
     end
     orders=centeredBins(L).';
-    profile=double(lineProfile(p,orders*span/L-normal*[p.offsetX;p.offsetY]));
+    profile=double(lineProfile(p,cellCenters(L).'*span/L-normal*[p.offsetX;p.offsetY]));
     ny=L; nx=1;
     delta=orders*normal/span;
     bins=1+mod(orders,L);
@@ -540,6 +560,12 @@ end
 if ~uniform && p.invert, profile=1-profile; end
 if holes, coeff=fft2(ifftshift(profile))/L; else, coeff=fft(ifftshift(profile))/L; end
 coeff=coeff(:);
+% Correct the half-sample origin of even spatial grids in the Fourier series.
+if holes
+    coeff(bins)=coeff(bins).*exp(-1i*pi*(kx(:)/nx+ky(:)/ny));
+elseif mod(L,2)==0
+    coeff(bins)=coeff(bins).*exp(-1i*pi*orders/L);
+end
 m=p.m; nz=numel(r.z);
 total=zeros(L,2*nz);
 nr=size(r.source_rays,1);
@@ -551,26 +577,34 @@ for i=1:nr
     k=orders(keep); idx=bins(keep);
     fx=f(keep,1); fy=f(keep,2);
     [obj,img,pupil,fs,fp]=opticalBasis(p,fx,fy);
-    field=rotateRays(obj,ray(4:6),true).*(pupil.*coeff(idx)*sqrt(ray(3)));
-    air=rotateRays(img,field,false);
-    phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
-    sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
     film=[fs.theta(:,m),fs.kz(:,m),fs.t(:,m),fp.t(:,m),fs.r(:,m),fp.r(:,m)];
-    bulk=lineBulk(phi,sp,film,r.z,r.z(end));
-    % Bound the FFT workspace for a large hole unit cell.
-    sweep=reshape(air,[],1,3).*focusSweep(p,img,r.z);
-    fields=cat(2,sweep,reshape(bulk,[],nz,3));
+    amplitude=pupil.*coeff(idx)*sqrt(ray(3));
+    if strcmp(p.imaging,'scalar')
+        air=[amplitude zeros(numel(idx),2)];
+        sp=air(:,1:2);
+        es=filmTransfer(film(:,1),film(:,2),film(:,3),film(:,4),film(:,5),film(:,6),r.z,r.z(end));
+        fields=amplitude.*[focusSweep(p,fx,fy,r.z) es];
+    else
+        field=rotateRays(obj,ray(4:6),true).*amplitude;
+        air=rotateRays(img,field,false);
+        phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
+        sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
+        bulk=lineBulk(phi,sp,film,r.z,r.z(end));
+        sweep=reshape(air,[],1,3).*focusSweep(p,fx,fy,r.z);
+        fields=cat(2,sweep,reshape(bulk,[],nz,3));
+    end
+    channels=size(fields,3);
     batch=max(1,floor(500000/L));
     for start=1:batch:2*nz
         b=start:min(2*nz,start+batch-1);
-        freq=complex(zeros(L,3*numel(b)));
+        freq=complex(zeros(L,channels*numel(b)));
         freq(idx,:)=reshape(fields(:,b,:),numel(idx),[]);
         if holes
             freq=reshape(ifft2(reshape(freq,ny,nx,[])),L,[]);
         else
             freq=ifft(freq,[],1);
         end
-        total(:,b)=total(:,b)+sum(reshape(abs(freq*L).^2,L,numel(b),3),3);
+        total(:,b)=total(:,b)+sum(reshape(abs(freq*L).^2,L,numel(b),channels),3);
     end
     records{i}=[i*ones(size(k)),k,fx,fy,coeff(idx),air,sp,film];
     if mod(i,10)==0 || i==nr
@@ -607,7 +641,9 @@ end
 
 function bulk=lineBulk(phi,sp,f,z,d)
 [es,er,ez]=filmTransfer(f(:,1),f(:,2),f(:,3),f(:,4),f(:,5),f(:,6),z,d);
-s=es.*sp(:,1); radial=er.*sp(:,2);
+s=es.*sp(:,1);
+if isempty(phi), bulk=[s zeros(size(s)) zeros(size(s))]; return; end
+radial=er.*sp(:,2);
 bulk=[-sin(phi).*s+cos(phi).*radial cos(phi).*s+sin(phi).*radial ez.*sp(:,2)];
 end
 
@@ -619,7 +655,9 @@ rows=orders(real(orders(:,1))==fields.source_index,:);
 f=real(rows(:,3:4));
 fields.frequencies=f;
 fields.spectrum=rows(:,5); fields.sp=rows(:,9:10);
-bulk=lineBulk(atan2(f(:,2),f(:,1)),fields.sp,rows(:,11:16),fields.z_nm,r.z(end));
+phi=atan2(f(:,2),f(:,1));
+if isfield(r.params,'imaging') && strcmp(r.params.imaging,'scalar'), phi=[]; end
+bulk=lineBulk(phi,fields.sp,rows(:,11:16),fields.z_nm,r.z(end));
 ex=exp(2i*pi*r.x(:)*f(:,1).'); ey=exp(2i*pi*r.x(:)*f(:,2).');
 for j=1:3
     fields.air(:,:,j)=(ey.*rows(:,5+j).')*ex.';
@@ -632,7 +670,7 @@ N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
 r.z = linspace(0,d,ceil(d/p.dz)+1);
 r.air_defocus=p.defocus+r.z;
-r.x = centeredBins(N)*p.dx;
+r.x = cellCenters(N)*p.dx;
 xm = r.x/p.mag;
 r.mask = makeMask(p);
 illum = illumination(p);
@@ -714,7 +752,7 @@ fftIdx = 1+mod(iy,L)+L*mod(ix,L);
 rows = 1+mod(iy,N); cols = 1+mod(ix,N);
 nz = numel(r.z);
 batch = max(1,floor(500000/L^2));
-focus=focusSweep(p,img,r.z);
+focus=focusSweep(p,fx,fy,r.z);
 air = zeros(L,L,nz); bulk = zeros(L,L,nz);
 for i = 1:numel(sx)
     if separable
@@ -724,21 +762,30 @@ for i = 1:numel(sx)
         spec = freq(rows+N*(cols-1));
     end
     spec = spec*sqrt(weight(i));
-    field = rotateRays(obj,js(i,:),true).*(pupil.*spec);
-    projected = rotateRays(img,field,false);
-    ps = -sn.*field(:,1)+c.*field(:,2);
-    pp = -c.*field(:,1)-sn.*field(:,2);
-    for start = 1:batch:nz
-        b = start:min(nz,start+batch-1);
-        swept=reshape(reshape(projected,[],1,3).*focus(:,b),[],3*numel(b));
-        air(:,:,b)=air(:,:,b)+intensity(swept,fftIdx,L,numel(b));
-        sField = es(:,b).*ps;
-        radial = er(:,b).*pp;
-        fields = [-sn.*sField+c.*radial c.*sField+sn.*radial ez(:,b).*pp];
-        bulk(:,:,b) = bulk(:,:,b) + intensity(fields,fftIdx,L,numel(b));
+    if strcmp(p.imaging,'scalar')
+        amplitude=pupil.*spec;
+        for start=1:batch:nz
+            b=start:min(nz,start+batch-1);
+            air(:,:,b)=air(:,:,b)+intensity(amplitude.*focus(:,b),fftIdx,L,numel(b));
+            bulk(:,:,b)=bulk(:,:,b)+intensity(amplitude.*es(:,b),fftIdx,L,numel(b));
+        end
+    else
+        field = rotateRays(obj,js(i,:),true).*(pupil.*spec);
+        projected = rotateRays(img,field,false);
+        ps = -sn.*field(:,1)+c.*field(:,2);
+        pp = -c.*field(:,1)-sn.*field(:,2);
+        for start = 1:batch:nz
+            b = start:min(nz,start+batch-1);
+            swept=reshape(reshape(projected,[],1,3).*focus(:,b),[],3*numel(b));
+            air(:,:,b)=air(:,:,b)+intensity(swept,fftIdx,L,numel(b));
+            sField = es(:,b).*ps;
+            radial = er(:,b).*pp;
+            fields = [-sn.*sField+c.*radial c.*sField+sn.*radial ez(:,b).*pp];
+            bulk(:,:,b) = bulk(:,:,b) + intensity(fields,fftIdx,L,numel(b));
+        end
     end
     if mod(i,5)==0 || i==numel(sx)
-        progress(sprintf('矢量成像 %d / %d',i,numel(sx)),0.68*i/numel(sx));
+        progress(sprintf('投影成像 %d / %d',i,numel(sx)),0.68*i/numel(sx));
     end
 end
 scale = (L/N)^4;
@@ -781,6 +828,11 @@ pp=-c.*field(:,1)-sn.*field(:,2);
 fields.sp=[ps pp];
 [es,er,ez]=filmTransfer(r.theta(ap),r.kz(ap),r.ts(ap),r.tp(ap),r.rs(ap),r.rp(ap), ...
     fields.z_nm,r.z(end));
+if isfield(r.params,'imaging') && strcmp(r.params.imaging,'scalar')
+    fields.sp=field(:,1:2);
+    fields.bulk=spatialField(ap,field.*es);
+    return
+end
 sField=es.*ps; radial=er.*pp;
 fields.bulk=spatialField(ap,[-sn.*sField+c.*radial c.*sField+sn.*radial ez.*pp]);
 end
@@ -797,6 +849,7 @@ function [es,er,ez] = filmTransfer(theta,kz,ts,tp,rs,rp,z,d)
 down=exp(1i*kz*z);
 up=exp(1i*kz*(2*d-z));
 es=ts.*(down+rs.*up);
+if nargout==1, return; end
 er=-cos(theta).*tp.*(down+rp.*up);
 ez=sin(theta).*tp.*(down-rp.*up);
 end
@@ -806,9 +859,10 @@ a = zeros(size(ap)); a(ap) = values(:);
 end
 
 function I = intensity(fields,idx,L,count)
-spectrum = complex(zeros(L^2,3*count));
+channels=size(fields,2)/count;
+spectrum = complex(zeros(L^2,channels*count));
 spectrum(idx,:) = fields;
-field = ifft2(reshape(spectrum,L,L,count,3));
+field = ifft2(reshape(spectrum,L,L,count,channels));
 I = sum(abs(field).^2,4);
 end
 
@@ -1251,7 +1305,9 @@ fieldBox(page,'sigma_i','内环  σ in',0,.563);
 fieldBox(page,'sigma_o','外环  σ out',1,.563);
 fieldBox(page,'pol_deg','偏振角  / °',0,.422);
 control(page,'pushbutton',[.52 .421 .48 .078],'导入光源 TXT','Callback',@(~,~) importFile(true));
-sourceInfo=label(page,[0 .343 1 .058],sourceFile,9,muted);
+imagingBox=control(page,'popupmenu',[0 .332 .48 .074],{'矢量模型','Abbe 标量'}, ...
+    'Tag','imaging','Callback',@dirty);
+sourceInfo=label(page,[.52 .332 .48 .074],sourceFile,9,muted);
 
 % Mask geometry is specified at mask scale, before projection.
 page=pages{2};
@@ -1414,6 +1470,7 @@ restorePlotTarget(fig,priorFigure);
         for ii=1:numel(keys)
             config.(keys{ii})=str2double(get(edits.(keys{ii}),'String'));
         end
+        modelsOpt={'vector','scalar'}; config.imaging=modelsOpt{get(imagingBox,'Value')};
         modesEz='AB';
         config.ez_mode=modesEz(get(ezBox,'Value'));
         config.model=models{get(modelBox,'Value')};
@@ -1481,7 +1538,9 @@ restorePlotTarget(fig,priorFigure);
         ns=get(sourceKind,'Value'); kind=get(maskKind,'Value');
         toggleFields({'Ns','sigma_o'},ns~=3);
         toggleFields({'sigma_i'},ns==2);
-        toggleFields({'pol_deg'},get(pol,'Value')==5);
+        vector=strcmp(config.imaging,'vector');
+        toggleFields({'pol_deg'},vector && get(pol,'Value')==5);
+        if vector, set([pol ezBox],'Enable','on'); else, set([pol ezBox],'Enable','off'); end
         toggleFields({'cd','length'},kind<=2);
         toggleFields({'holeX','holeY'},kind==3 || kind==4);
         toggleFields({'periods'},kind==1 || kind==4);
@@ -1500,7 +1559,7 @@ restorePlotTarget(fig,priorFigure);
         if ns==3
             set(sourceInfo,'String',sourceFile);
         else
-            set(sourceInfo,'String','箭头为投影偏振方向，颜色代表权重');
+            if vector, set(sourceInfo,'String','箭头为偏振方向'); else, set(sourceInfo,'String','仅光源权重'); end
         end
         if config.fullDevelopment
             set(fullDev,'String','计算全胶到达时间场');
@@ -1525,7 +1584,7 @@ restorePlotTarget(fig,priorFigure);
             len=max(1,numel(src.axis)/12);
             hold(sa,'on');
             dx=len*src.js(ii,1); dy=len*src.js(ii,2);
-            quiver(sa,vx(ii)-dx/2,vy(ii)-dy/2,dx,dy,0,'Color',[.17 .31 .61],'LineWidth',1);
+            if vector, quiver(sa,vx(ii)-dx/2,vy(ii)-dy/2,dx,dy,0,'Color',[.17 .31 .61],'LineWidth',1); end
             hold(sa,'off');
             title(sa,sprintf('光源 · %d 点',numel(vx)),'FontSize',9);
         catch
@@ -1780,6 +1839,17 @@ restorePlotTarget(fig,priorFigure);
         if ~isgraphics(fig), return; end
         result=next;
         config=result.params;
+        previousKey=items{get(selector,'Value'),1};
+        items=stages();
+        if strcmp(config.imaging,'scalar')
+            items(ismember(items(:,1),{'jx','jy','jz','jones_zx','tp','rp'}),:)=[];
+            items{strcmp(items(:,1),'ts'),2}='04   标量透射振幅';
+            items{strcmp(items(:,1),'rs'),2}='04   标量反射振幅';
+        end
+        selected=find(strcmp(items(:,1),previousKey),1);
+        if isempty(selected), selected=1; end
+        set(selector,'Value',1);
+        set(selector,'String',items(:,2),'Value',selected);
         setappdata(fig,'result',result);
         cursor = [];
         redraw();
@@ -1801,6 +1871,7 @@ restorePlotTarget(fig,priorFigure);
     function unlockForm()
         if ~isgraphics(fig), return; end
         set(controls,'Enable','on'); set(stopButton,'Enable','off');
+        if get(imagingBox,'Value')==2, set([pol ezBox],'Enable','off'); end
         set(zTable,'ColumnEditable',true);
         set(rectTable,'ColumnEditable',true(1,5));
         set(films,'ColumnEditable',true(1,3));
@@ -1907,7 +1978,7 @@ restorePlotTarget(fig,priorFigure);
         px = xy(cursor(1)); py = xy(cursor(2)); pz = v.z(cursor(3));
         showImage(mainAx,xy,xy,v.xy,v.range,@(~,~) locate(mainAx,v,1));
         axis(mainAx,'image');
-        if strcmp(key,'source')
+        if strcmp(key,'source') && strcmp(result.params.imaging,'vector')
             [yy,xx]=find(result.source>0);
             take=1:max(1,ceil(numel(xx)/240)):numel(xx);
             ind=sub2ind(size(result.source),yy(take),xx(take));
@@ -1928,7 +1999,7 @@ restorePlotTarget(fig,priorFigure);
             unit=sprintf('%s · 离焦 %.5g nm',unit,result.air_defocus(cursor(3)));
         end
         if any(strcmp(key,{'air','air3d'}))
-            if strcmp(result.params.ez_mode,'A'), unit=[unit ' · A SPK']; else, unit=[unit ' · B SP']; end
+            if strcmp(result.params.imaging,'scalar'), unit=[unit ' · Abbe']; elseif strcmp(result.params.ez_mode,'A'), unit=[unit ' · A SPK']; else, unit=[unit ' · B SP']; end
         end
         title(mainAx,['XY    ' items{j,2} '   (' unit ')'],'Interpreter','none');
         imagesc(scaleAx,linspace(0,1,256));

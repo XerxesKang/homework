@@ -80,7 +80,10 @@ class Inputs(unittest.TestCase):
     def test_three_spk_sp_transforms(self):
         for kind in ("isolatedHole", "denseLines", "denseHoles"):
             p = Settings(
-                N=48, dz=350, mask_type=kind, full_development=False,
+                N=48,
+                dz=350,
+                mask_type=kind,
+                full_development=False,
                 films=((1, 0, 0), (1, 0, 700), (1, 0, 0)),
             )
             a = simulate(p)
@@ -99,10 +102,49 @@ class Inputs(unittest.TestCase):
                 longitudinal = 0
                 for i in range(len(result["source_rays"])):
                     field = ray_fields(result, i + 1, 1)["air"]
-                    total += np.sum(abs(field)**2, axis=2)
-                    longitudinal += np.sum(abs(field[:, :, 2])**2)
+                    total += np.sum(abs(field) ** 2, axis=2)
+                    longitudinal += np.sum(abs(field[:, :, 2]) ** 2)
                 self.assertGreater(longitudinal, 0)
                 assert_allclose(total, result["air"], atol=1e-12)
+
+    def test_scalar_abbe(self):
+        for kind in ("isolatedHole", "denseLines", "denseHoles", "txt"):
+            p = Settings(
+                imaging="scalar",
+                N=64,
+                dz=140,
+                mask_type=kind,
+                mask_data=((1.0,),),
+                full_development=False,
+                defocus=90,
+            )
+            with patch("litholab.optics.Jones_Polar_ex", side_effect=AssertionError):
+                r = simulate(p)
+            assert_allclose(abs(r["pupil"][r["aperture"]]), 1)
+            alt = aerial_bulk(replace(p, polarization="p", ez_mode="B"))
+            assert_array_equal(alt["air3d"], r["air3d"])
+            assert_array_equal(alt["bulk"], r["bulk"])
+            bulk = np.zeros_like(r["air"])
+            ref = np.zeros_like(bulk)
+            x, y = np.meshgrid(r["mask_axis"], r["mask_axis"])
+            for i, ray in enumerate(r["source_rays"]):
+                f = ray_fields(r, i + 1, 2)
+                bulk += abs(f["bulk"][:, :, 0]) ** 2
+                if kind == "isolatedHole":
+                    phase = np.exp(2j * np.pi * (x * ray[0] + y * ray[1]))
+                    spectrum = np.fft.fft2(r["mask"] * phase)
+                    ref += (
+                        ray[2]
+                        * abs(np.fft.ifft2(spectrum * np.fft.ifftshift(r["pupil"])))
+                        ** 2
+                    )
+            assert_allclose(bulk * r["bulk_scale"], r["bulk"][1], atol=1e-12)
+            if kind == "isolatedHole":
+                assert_allclose(r["air"], ref, atol=1e-12)
+                vector = simulate(replace(p, imaging="vector"), previous=(p, r))
+                self.assertGreater(abs(vector["air"] - ref).max(), 1e-5)
+            if kind == "txt":
+                assert_allclose(r["air3d"], 1, atol=1e-12)
 
     def test_air_sweep(self):
         for kind in ("denseLines", "denseHoles", "isolatedHole"):
@@ -253,10 +295,10 @@ class Inputs(unittest.TestCase):
 
     def test_mask_geometry(self):
         x, m = make_mask(replace(FULL, length=8000, periods=3))
-        self.assertEqual(m.sum(), 29 * 101)
-        self.assertEqual((x[0], x[256], x[-1]), (-20480, 0, 20400))
-        self.assertTrue(m[abs(x) == 1200, 256].all())
-        p = Settings(periods=3, count_x=3)
+        self.assertEqual(m.sum(), 30 * 100)
+        self.assertEqual((x[0], x[256], x[-1]), (-20440, 40, 20440))
+        assert_array_equal(m, m[::-1, ::-1])
+        p = Settings(periods=3, count_x=3, cd=960)
 
         def count(kind):
             return make_mask(replace(p, mask_type=kind))[1].sum()
@@ -302,7 +344,7 @@ class Development(unittest.TestCase):
         rng = np.random.default_rng(42)
         spacing = (10, 20, 20)
         for shape in [(9, 1, 15), (9, 13, 1), (9, 1, 1), (9, 13, 15)]:
-            rate = np.broadcast_to(rng.uniform(.1, 5, shape), (9, 13, 15)).copy()
+            rate = np.broadcast_to(rng.uniform(0.1, 5, shape), (9, 13, 15)).copy()
             if shape == rate.shape:
                 rate[1] = 1  # Equal first layer alone cannot justify reuse.
             seed = np.ones_like(rate)
@@ -455,7 +497,7 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 31317)
+                self.assertEqual(reached.sum(), 27456)
                 assert_allclose(cut["height"], full["height"], atol=0.414)
             if not seconds:
                 assert_allclose(cut["height"], 700)
