@@ -1467,14 +1467,15 @@ figure{margin:0;text-align:center;color:var(--sub);font-size:12px}
 figcaption{margin-top:5px}
 .minis canvas{aspect-ratio:1;background:#0b1630;border-radius:7px;image-rendering:pixelated}
 #filmGrid{max-height:260px;overflow:auto;margin:7px 0;border:1px solid var(--line);border-radius:7px}
-.filmRow{display:grid;grid-template-columns:1fr 1fr 1.1fr 1.2fr;align-items:stretch;text-align:center;font:11px/26px sans-serif}
+.filmRow{display:grid;grid-template-columns:1fr 1fr 1.1fr;align-items:stretch;text-align:center;font:11px/26px sans-serif}
 .filmRow:first-child{background:#edf2fb;position:sticky;top:0}
 .filmRow input[type=number]{font:12px monospace;min-width:0;padding:4px 2px;margin:0;border:0;border-radius:0;appearance:textfield}
 .filmRow input::-webkit-inner-spin-button{appearance:none}
 .filmRow+.filmRow{border-top:1px solid #e1e7ef}
-.filmRow b{font-size:11px;overflow:hidden;white-space:nowrap}
+#profile{width:24%;position:relative;margin:7px 0;border-radius:6px;overflow:hidden}
+#profile b{position:absolute;width:100%;display:grid;place-items:center;font-size:11px;overflow:hidden}
 .filmRow.target{box-shadow:inset 0 0 0 2px #e88324}
-.filmRow.target b{outline:2px solid #e88324;outline-offset:-2px}
+.filmRow.target input{background:#fff2dc} #profile b.target{outline:2px solid #e88324;outline-offset:-2px}
 #resources{font-size:12px;color:var(--sub);margin-top:8px;line-height:1.6}
 #resources.warn{color:#a1450a}
 #previewError{color:#9d2828;font-size:12px;margin-top:5px}
@@ -1517,7 +1518,7 @@ figcaption{margin-top:5px}
 <div id="status" role="status">正在加载</div>
 <a id="export" aria-disabled="true" href="/data.npz" download>导出 NPZ</a>
 <a id="mat" aria-disabled="true" href="/data.mat" download>导出 MAT</a>
-<button id="run" disabled>▷　运行模拟</button><div id="bar"></div>
+<button id="stop" hidden style="color:#b53429">中止仿真</button><button id="run" disabled>▷　运行模拟</button><div id="bar"></div>
 </header>
 <main>
 <aside>
@@ -1687,7 +1688,7 @@ function buildControls(){
    }else{input.type='number';input.step='any';}
    if(key==='films'){
     const table=document.createElement('div');
-    table.innerHTML='<div id="filmGrid"></div><div class="row"><button type="button" id="addLayer">+ 插层</button><button type="button" id="dropLayer">删除末层</button></div><small class="muted">按 n 由浅到深 · 橙框为胶层 · 等高示意</small>';
+    table.innerHTML='<div style="display:flex;gap:5px"><div id="filmGrid" style="flex:1;min-width:0"></div><div id="profile"></div></div><div class="row"><button type="button" id="addLayer">+ 插层</button><button type="button" id="dropLayer">删除末层</button></div><small class="muted">按 n 由浅到深 · 橙框为胶层 · 按厚度等比 · 零厚度不显示</small>';
     label.append(table);
     const raw=document.createElement('details');
     raw.innerHTML='<summary>批量编辑膜系</summary>';raw.append(input);label.append(raw);
@@ -1722,7 +1723,7 @@ function buildControls(){
 }
 function buildLayers(text){
  const grid=$('filmGrid');
- grid.innerHTML='<div class="filmRow"><span>n</span><span>κ</span><span>厚 nm</span><span>折射率</span></div>';
+ grid.innerHTML='<div class="filmRow"><span>n</span><span>κ</span><span>厚 nm</span></div>';
  for(const line of text.split(/\r?\n/)){
   const values=line.replace(/[#%].*/,'').trim();
   if(!values)continue;
@@ -1733,7 +1734,7 @@ function buildLayers(text){
    field.setAttribute('aria-label','膜层 '+grid.children.length+' '+['n','κ','厚度'][j]);
    field.oninput=()=>{entry('films').value=layerText().join('\n')};row.append(field);
   }
-  row.append(document.createElement('b'));grid.append(row);
+  grid.append(row);
  }
 }
 function layerText(){
@@ -1748,10 +1749,19 @@ function paintLayers(){
  const rows=[...$('filmGrid').children].slice(1);
  const ns=rows.map(r=>+r.firstChild.value);
  const [lo,hi]=limits(ns);
+ const ds=rows.map(r=>Math.max(0,+r.lastChild.value));
+ const total=ds.reduce((a,b)=>a+b,0);
+ const profile=$('profile');profile.replaceChildren();
+ let depth=0;
  rows.forEach((r,i)=>{
-  const t=(ns[i]-lo)/(hi-lo||1),bar=r.lastChild;
+  const t=(ns[i]-lo)/(hi-lo||1),bar=document.createElement('b');
   bar.style.backgroundColor='hsl(205 61% '+(93-63*t)+'%)';
-  bar.style.color=t>.55?'white':'#123550';bar.textContent=ns[i];
+  bar.style.color=t>.55?'white':'#123550';if(ds[i]/total>=.16)bar.textContent=ns[i];
+  if(ds[i]>0){
+   bar.style.top=100*depth/total+'%';bar.style.height=100*ds[i]/total+'%';
+   depth+=ds[i];profile.append(bar);
+  }
+  bar.classList.toggle('target',i+1===+entry('m').value);
   bar.title='第 '+(i+1)+' 层 · n = '+ns[i];
   r.classList.toggle('target',i+1===+entry('m').value);
  });
@@ -1948,6 +1958,11 @@ saveMat.onclick=async()=>{
   status.textContent=e.name==='AbortError'?'已取消保存':'保存失败 · '+e.message;
  }finally{saveMat.disabled=false}
 };
+$('stop').onclick=async()=>{
+ $('stop').disabled=true;$('status').textContent='正在中止…';
+ try{await json('/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}
+ catch(e){$('stop').disabled=false;alertError(e)}
+};
 async function run(){
  if(busy)return;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
@@ -1955,9 +1970,11 @@ async function run(){
  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
  try{
   await json('/run',postBody());
+  $('run').hidden=true;$('stop').hidden=false;$('stop').disabled=false;
   while(true){
    await new Promise(r=>setTimeout(r,200));
    const s=await json('/status');
+   if(s.state==='cancelled'){$('status').textContent='仿真已中止';break}
    if(s.state==='error')throw Error(s.message);
    if(s.state==='done'){
     result=s;
@@ -1967,10 +1984,11 @@ async function run(){
     $('plots').hidden=false;center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
    }
-   $('status').textContent=s.stage;$('bar').style.width=100*s.fraction+'%';
+   if(!$('stop').disabled)$('status').textContent=s.stage;$('bar').style.width=100*s.fraction+'%';
   }
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
+  $('stop').hidden=true;$('run').hidden=false;
   busy=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
   for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
@@ -2201,7 +2219,8 @@ def parse_settings(obj):
 
 class Experiment:
     def __init__(self, p):
-        self.initial = p
+        self.initial = replace(p, full_development=False)
+        self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.result = None
         self.status = {"state": "idle"}
@@ -2211,21 +2230,28 @@ class Experiment:
         with self.lock:
             if self.status["state"] == "running":
                 raise ValueError("已有计算在进行")
+            self.cancel.clear()
             self.status = {"state": "running", "stage": "准备", "fraction": 0}
         threading.Thread(target=self.compute, args=(p,), daemon=True).start()
+
+    def stop(self):
+        with self.lock:
+            if self.status["state"] == "running":
+                self.cancel.set()
 
     def compute(self, p):
         start = time.perf_counter()
 
         def progress(stage, i, n):
+            if self.cancel.is_set():
+                raise InterruptedError
             f = 0.72 * i / n if i else (0.77 if stage.startswith("曝光") else 0.86)
             self.status = {"state": "running", "stage": stage, "fraction": f}
 
         try:
             with np.errstate(invalid="raise", divide="raise", over="raise"):
                 data = simulate(p, progress, previous=self.result)
-            self.result = (p, data)
-            self.status = {
+            status = {
                 "state": "done",
                 "elapsed": round(time.perf_counter() - start, 3),
                 "sources": int(np.count_nonzero(data["source"])),
@@ -2252,7 +2278,13 @@ class Experiment:
                 "height": float(data["height"].max()),
             }
         except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI
-            self.status = {"state": "error", "message": str(exc)}
+            status = {"state": "error", "message": str(exc)}
+        with self.lock:
+            if self.cancel.is_set():
+                status = {"state": "cancelled"}
+            elif status["state"] == "done":
+                self.result = (p, data)
+            self.status = status
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2284,14 +2316,18 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path not in ("/run", "/preview")
+                    url.path not in ("/run", "/preview", "/stop")
                     or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.reply(
                         {"message": "请提交不超过 512 MiB 的参数及矩阵"}, 400
                     )
-                p = parse_settings(json.loads(self.rfile.read(size)))
+                body = self.rfile.read(size)
+                if url.path == "/stop":
+                    exp.stop()
+                    return self.reply({"ok": True})
+                p = parse_settings(json.loads(body))
                 if url.path == "/preview":
                     return self.reply(preview(p))
                 exp.start(p)
@@ -2303,8 +2339,8 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "initial": asdict(exp.initial),
                         "modes": fringe_modes(),
-                        "preview": asdict(Settings()),
-                        "full": asdict(FULL),
+                        "preview": asdict(replace(Settings(), full_development=False)),
+                        "full": asdict(replace(FULL, full_development=False)),
                     }
                 )
             if url.path == "/status":

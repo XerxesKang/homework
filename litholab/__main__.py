@@ -99,7 +99,8 @@ def parse_settings(obj):
 
 class Experiment:
     def __init__(self, p):
-        self.initial = p
+        self.initial = replace(p, full_development=False)
+        self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.result = None
         self.status = {"state": "idle"}
@@ -109,21 +110,28 @@ class Experiment:
         with self.lock:
             if self.status["state"] == "running":
                 raise ValueError("已有计算在进行")
+            self.cancel.clear()
             self.status = {"state": "running", "stage": "准备", "fraction": 0}
         threading.Thread(target=self.compute, args=(p,), daemon=True).start()
+
+    def stop(self):
+        with self.lock:
+            if self.status["state"] == "running":
+                self.cancel.set()
 
     def compute(self, p):
         start = time.perf_counter()
 
         def progress(stage, i, n):
+            if self.cancel.is_set():
+                raise InterruptedError
             f = 0.72 * i / n if i else (0.77 if stage.startswith("曝光") else 0.86)
             self.status = {"state": "running", "stage": stage, "fraction": f}
 
         try:
             with np.errstate(invalid="raise", divide="raise", over="raise"):
                 data = simulate(p, progress, previous=self.result)
-            self.result = (p, data)
-            self.status = {
+            status = {
                 "state": "done",
                 "elapsed": round(time.perf_counter() - start, 3),
                 "sources": int(np.count_nonzero(data["source"])),
@@ -150,7 +158,13 @@ class Experiment:
                 "height": float(data["height"].max()),
             }
         except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI
-            self.status = {"state": "error", "message": str(exc)}
+            status = {"state": "error", "message": str(exc)}
+        with self.lock:
+            if self.cancel.is_set():
+                status = {"state": "cancelled"}
+            elif status["state"] == "done":
+                self.result = (p, data)
+            self.status = status
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -182,14 +196,18 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path not in ("/run", "/preview")
+                    url.path not in ("/run", "/preview", "/stop")
                     or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.reply(
                         {"message": "请提交不超过 512 MiB 的参数及矩阵"}, 400
                     )
-                p = parse_settings(json.loads(self.rfile.read(size)))
+                body = self.rfile.read(size)
+                if url.path == "/stop":
+                    exp.stop()
+                    return self.reply({"ok": True})
+                p = parse_settings(json.loads(body))
                 if url.path == "/preview":
                     return self.reply(preview(p))
                 exp.start(p)
@@ -201,8 +219,8 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "initial": asdict(exp.initial),
                         "modes": fringe_modes(),
-                        "preview": asdict(Settings()),
-                        "full": asdict(FULL),
+                        "preview": asdict(replace(Settings(), full_development=False)),
+                        "full": asdict(replace(FULL, full_development=False)),
                     }
                 )
             if url.path == "/status":

@@ -7,12 +7,14 @@ import zipfile
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.io import loadmat
 
 from litholab.__main__ import (
+    Experiment,
     export_mat,
     export_text,
     export_zip,
@@ -51,6 +53,29 @@ def example():
 
 
 class Inputs(unittest.TestCase):
+    @patch("threading.Thread.start", lambda worker: worker.run())
+    def test_cancel_preserves_last_result(self):
+        exp = Experiment(Settings(N=9, Ns=1, sigma_i=0, seconds=0))
+        self.assertFalse(exp.initial.full_development)
+        exp.start(exp.initial)
+        self.assertEqual(exp.status["state"], "done")
+        previous = exp.result
+        interrupted = []
+
+        def interrupt(p, progress, previous):
+            exp.stop()
+            with self.assertRaises(InterruptedError):
+                progress("矢量成像", 1, 2)
+            interrupted.append(True)
+
+        with patch("litholab.__main__.simulate", interrupt):
+            exp.start(exp.initial)
+        self.assertTrue(interrupted)
+        self.assertEqual(exp.status["state"], "cancelled")
+        self.assertIs(exp.result, previous)
+        exp.start(exp.initial)
+        self.assertEqual(exp.status["state"], "done")
+
     def test_large_settings_and_preview(self):
         p = Settings(
             N=9,

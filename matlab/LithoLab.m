@@ -1133,7 +1133,7 @@ fig = figure('Name','Litho Lab  ·  计算光刻','NumberTitle','off', ...
     'Units','normalized','Position',[0.03 0.06 0.94 0.87], ...
     'MenuBar','none','ToolBar','none','Color',bg,'Tag','LithoLab');
 items = stages(); initial = defaults(false);
-result = []; cursor = []; busy = false; activePage=1;
+result = []; cursor = []; busy = false; cancelled = false; activePage=1;
 edits = struct(); captions = struct();
 sourceTypes = {'circular','annular','txt'};
 maskTypes = {'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'};
@@ -1262,9 +1262,11 @@ fieldBox(page,'k_enh','增强系数',0,.636);
 fieldBox(page,'k_inh','抑制系数',0,.499);
 fieldBox(page,'seconds','显影时间  / s',0,.037);
 useMex = control(page,'checkbox',[.52 .037 .48 .079],'优先使用 MEX','Value',1,'Callback',@dirty);
-fullDev=control(panel,'checkbox',[.047 .102 .91 .05],'计算全胶到达时间场','Value',1, ...
+fullDev=control(panel,'checkbox',[.047 .102 .91 .05],'计算全胶到达时间场','Value',0, ...
     'Tag','fullDevelopment','Callback',@dirty);
-control(panel,'pushbutton',[.04 .022 .56 .066],'运行模拟','FontWeight','bold', ...
+stopButton=control(panel,'pushbutton',[.38 .022 .24 .066],'中止仿真', ...
+    'Tag','stop','Enable','off','Callback',@stopModel,'ForegroundColor',[.75 .18 .1]);
+control(panel,'pushbutton',[.04 .022 .33 .066],'运行模拟','FontWeight','bold', ...
     'BackgroundColor',blue,'ForegroundColor','white','Callback',@runModel,'Tag','run');
 saveButton = control(panel,'pushbutton',[.63 .022 .33 .066],'导出 MAT', ...
     'Callback',@saveResult,'Enable','off');
@@ -1488,16 +1490,21 @@ runModel();
         if isempty(n) || any(~isfinite(n) | n<=0), return; end
         t=(n-min(n))/max(eps,max(n)-min(n));
         colors=(1-t)*[.89 .94 1]+t*[.1 .32 .55];
-        image(stackAx,reshape(colors,count,1,3));
-        axis(stackAx,'off');
-        set(stackAx,'YDir','reverse','XLim',[.5 1.5],'YLim',[.5 count+.5]);
+        d=max(0,config.films(:,3));
+        edges=[0;cumsum(d)];
+        total=edges(end);
+        if ~isfinite(total) || total<=0, return; end
+        set(stackAx,'YDir','reverse','XLim',[0 1],'YLim',[0 total]);
         for j=1:count
-            if j==config.m
-                rectangle('Parent',stackAx,'Position',[.52 j-.48 .96 .96],'EdgeColor',[1 .5 .1],'LineWidth',2);
-            end
-            if count<=7 || j==config.m
+            if d(j)<=0, continue; end
+            edge='none';
+            if j==config.m, edge=[1 .5 .1]; end
+            patch('Parent',stackAx,'XData',[0 1 1 0], ...
+                'YData',edges(j)+[0 0 d(j) d(j)], ...
+                'FaceColor',colors(j,:),'EdgeColor',edge,'LineWidth',2,'Tag',sprintf('layer%d',j));
+            if d(j)/total>=.18
                 color=ink; if t(j)>.55, color=[1 1 1]; end
-                text(stackAx,1,j,sprintf('n %.4g',n(j)),'HorizontalAlignment','center','Color',color,'FontSize',8);
+                text(stackAx,.5,edges(j)+d(j)/2,sprintf('n %.4g',n(j)),'HorizontalAlignment','center','Color',color,'FontSize',8);
             end
         end
     end
@@ -1593,10 +1600,17 @@ runModel();
         dirty();
     end
 
+    function stopModel(varargin)
+        cancelled=true;
+        set(stopButton,'Enable','off');
+        set(status,'String','正在中止…');
+    end
+
     function showProgress(msg,fraction)
         if ~ishandle(fig), error('LithoLab:closed','窗口已关闭'); end
         set(status,'String',sprintf('%3.0f%%    %s',100*fraction,msg));
         drawnow;
+        if cancelled, error('LithoLab:cancelled','仿真已中止'); end
     end
 
     function runModel(varargin)
@@ -1604,6 +1618,7 @@ runModel();
         busy = true;
         controls = findall(panel,'Type','uicontrol');
         set(controls,'Enable','off');
+        cancelled=false; set(stopButton,'Enable','on');
         set(zTable,'ColumnEditable',false);
         set(rectTable,'ColumnEditable',false(1,5));
         set(films,'ColumnEditable',false(1,3));
@@ -1620,10 +1635,14 @@ runModel();
                 config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
         catch err
             if ~ishandle(fig), return; end
-            set(status,'String',['运行失败 · ' err.message]);
-            warning('LithoLab:run','%s',err.message);
+            if strcmp(err.identifier,'LithoLab:cancelled')
+                set(status,'String','仿真已中止');
+            else
+                set(status,'String',['运行失败 · ' err.message]);
+                warning('LithoLab:run','%s',err.message);
+            end
         end
-        set(controls,'Enable','on');
+        set(controls,'Enable','on'); set(stopButton,'Enable','off');
         set(zTable,'ColumnEditable',true);
         set(rectTable,'ColumnEditable',true(1,5));
         set(films,'ColumnEditable',true(1,3));
