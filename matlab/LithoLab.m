@@ -105,8 +105,13 @@ for j=1:numel(names)
     key=names{j};
     if any(strcmp(key,{'dense','useMex'})), continue; end
     a=p.(key);
-    % JSON vectors otherwise lose the row dimension for a single rectangle or pixel.
-    if any(strcmp(key,{'sourceData','maskData','waveData'})) && isscalar(a)
+    % JSON vectors otherwise lose their matrix shape. For a singleton
+    % mask dimension, explicitly encode an array of row arrays.
+    if strcmp(key,'maskData') && ~isempty(a) && isvector(a)
+        rows=cell(size(a,1),1);
+        for i=1:size(a,1), rows{i}=num2cell(a(i,:)); end
+        a=rows;
+    elseif any(strcmp(key,{'sourceData','waveData'})) && isscalar(a)
         a={{a}};
     elseif strcmp(key,'rectangles') && size(a,1)==1
         a={a};
@@ -117,7 +122,8 @@ writeTable(path,jsonencode(doc),[]);
 end
 
 function p=importSettings(path)
-doc=jsondecode(fileread(path));
+json=fileread(path);
+doc=jsondecode(json);
 assert(isstruct(doc) && isscalar(doc) && isfield(doc,'schema') && ...
     strcmp(doc.schema,'LithoLab/settings/1') && isfield(doc,'parameters') && ...
     isstruct(doc.parameters) && isscalar(doc.parameters),'请选择 LithoLab 参数 JSON 文件');
@@ -131,11 +137,35 @@ for j=1:numel(names)
     assert(isfield(doc.parameters,name),'缺少参数 %s',name);
     p.(key)=doc.parameters.(name);
 end
+% MATLAB and Octave may collapse singleton dimensions in jsondecode.
+% Read the original nested mask rows to retain their exact orientation.
+p.maskData=decodeMaskRows(json);
 if isfield(doc,'matlab')
     p.dense=doc.matlab.dense; p.useMex=doc.matlab.use_mex;
 end
 checkSettings(p);
 p.zernike=p.zernike(:);
+end
+
+function a=decodeMaskRows(json)
+% The portable schema uses [] or an array of numeric row arrays. Recover
+% the rows from the JSON text instead of guessing from a decoded vector.
+start=regexp(json,'"mask_data"\s*:\s*','end');
+assert(isscalar(start),'掩膜参数 mask_data 无效');
+value=regexp(json(start+1:end),'^\[\s*(?:\[[^\[\]]*\]\s*(?:,\s*\[[^\[\]]*\]\s*)*)?\]', ...
+    'match','once');
+assert(~isempty(value),'掩膜参数须为二维数值矩阵');
+rows=regexp(value(2:end-1),'\[[^\[\]]*\]','match');
+if isempty(rows), a=[]; return; end
+row=jsondecode(rows{1});
+assert(isnumeric(row) && isreal(row) && isvector(row) && ~isempty(row),'掩膜参数须为二维数值矩阵');
+a=zeros(numel(rows),numel(row));
+a(1,:)=row(:).';
+for i=2:numel(rows)
+    row=jsondecode(rows{i});
+    assert(isnumeric(row) && isreal(row) && isvector(row) && numel(row)==size(a,2),'掩膜参数须为二维数值矩阵');
+    a(i,:)=row(:).';
+end
 end
 
 function checkSettings(p)
@@ -149,12 +179,13 @@ assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','EN
     ischar(p.maskType) && any(strcmp(p.maskType,{'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'})), ...
     '未知光源、偏振、掩膜或显影模型');
 assert(isnumeric(p.zernike) && isvector(p.zernike) && numel(p.zernike)==37 && all(isfinite(p.zernike(:))),'需要 37 项像差系数');
-for key={'sourceData','maskData','waveData'}
+for key={'sourceData','waveData'}
     a=p.(key{1});
     assert(isnumeric(a) && ismatrix(a) && size(a,1)==size(a,2) && all(isfinite(a(:))),'%s 须为有限方阵',key{1});
 end
 assert(isempty(p.sourceData) || (min(p.sourceData(:))>=0 && max(p.sourceData(:))>0),'无效光源权重');
-assert(all(p.maskData(:)>=0 & p.maskData(:)<=1),'掩膜振幅须在 0–1 之间');
+assert(isnumeric(p.maskData) && isreal(p.maskData) && ismatrix(p.maskData) && ...
+    all(isfinite(p.maskData(:))) && all(p.maskData(:)>=0 & p.maskData(:)<=1),'掩膜须为 0–1 的有限实数矩阵');
 assert(~strcmp(p.sourceType,'txt') || ~isempty(p.sourceData),'缺少光源矩阵');
 assert(~strcmp(p.maskType,'txt') || ~isempty(p.maskData),'缺少掩膜矩阵');
 assert(isnumeric(p.rectangles) && ismatrix(p.rectangles) && all(isfinite(p.rectangles(:))) && ...

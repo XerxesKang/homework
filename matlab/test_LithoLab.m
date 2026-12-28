@@ -337,7 +337,56 @@ for key=fieldnames(p).'
 end
 a=LithoLab('simulate',p); b=LithoLab('simulate',q);
 near(a.air,b.air,1e-12); near(a.bulk,b.bulk,1e-12); near(a.height,b.height,1e-8);
-disp('PASS   settings JSON round trip and replay');
+
+% Rectangular TXT masks retain exact dimensions, row/column ordering,
+% amplitudes and simulation output in portable settings files.
+masks={[0 1 .5;.25 .75 1], [0 .5 1], [0;.5;1], .5};
+encoded={'[[0,1,0.5],[0.25,0.75,1]]','[[0,0.5,1]]','[[0],[0.5],[1]]','[[0.5]]'};
+for i=1:numel(masks)
+    p.maskData=masks{i};
+    LithoLab('exportsettings',p,path);
+    json=regexprep(fileread(path),'\s','');
+    assert(~isempty(strfind(json,['"mask_data":' encoded{i}])),'Mask JSON must contain nested row arrays');
+    q=LithoLab('importsettings',path);
+    assert(isequal(q.maskData,p.maskData),'Mask dimensions or values changed');
+    LithoLab('exportsettings',q,path);
+    q=LithoLab('importsettings',path);
+    assert(isequal(q.maskData,p.maskData),'Second mask JSON round trip changed the matrix');
+    a=LithoLab('simulate',p); b=LithoLab('simulate',q);
+    near(a.mask,b.mask,0); near(a.air,b.air,1e-12);
+    near(a.bulk,b.bulk,1e-12); near(a.height,b.height,1e-8);
+end
+% Reject invalid amplitudes, non-matrix masks, and preserve the other
+% settings matrix constraints.
+for bad={[-.1 1],[0 1.1],[0 Inf],[0 NaN],[0 .5i],zeros(2,3,2),[]}
+    q=p; q.maskData=bad{1};
+    rejectSettings(@() LithoLab('exportsettings',q,path));
+end
+for key={'sourceData','waveData','rectangles'}
+    q=p; q.(key{1})=ones(2,3);
+    rejectSettings(@() LithoLab('exportsettings',q,path));
+end
+p.maskData=.5; LithoLab('exportsettings',p,path); json=fileread(path);
+for bad={'[0,1]','[[0,1],[1]]','[[0,1.1]]','[[null]]','[[true]]','[[[0]]]','[]'}
+    fid=fopen(path,'wt'); assert(fid>=0);
+    fprintf(fid,'%s',strrep(json,'"mask_data":[[0.5]]',['"mask_data":' bad{1}]));
+    fclose(fid);
+    rejectSettings(@() LithoLab('importsettings',path));
+end
+% [] remains the canonical unused-mask value.
+p.maskType='denseLines'; p.maskData=[]; LithoLab('exportsettings',p,path);
+q=LithoLab('importsettings',path); assert(isempty(q.maskData));
+disp('PASS   settings JSON round trip, rectangular masks and replay');
+end
+
+function rejectSettings(action)
+failed=false;
+try
+    action();
+catch
+    failed=true;
+end
+assert(failed,'Invalid settings matrix must be rejected');
 end
 
 function testUnpolarized()

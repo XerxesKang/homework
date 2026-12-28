@@ -2578,7 +2578,8 @@ def parameter_file(obj):
             continue
         if (
             a.ndim != 2
-            or a.shape[1] != (5 if key == "rectangles" else len(a))
+            or (key in ("source_data", "wave_data") and a.shape[0] != a.shape[1])
+            or (key == "rectangles" and a.shape[1] != 5)
             or not np.isfinite(a).all()
         ):
             raise ValueError(f"{key} 尺寸或数值无效")

@@ -94,6 +94,48 @@ class Inputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             parameter_file(saved)
 
+    def test_rectangular_mask_settings_file(self):
+        for txt, expected in (
+            ("0 0.25 1\n0.75 0.5 0", [[0, 0.25, 1], [0.75, 0.5, 0]]),
+            ("0 0.25 1", [[0, 0.25, 1]]),
+            ("0\n0.25\n1", [[0], [0.25], [1]]),
+            ("0 1\n0.25 0", [[0, 1], [0.25, 0]]),
+            ("0.25", [[0.25]]),
+        ):
+            with self.subTest(shape=np.shape(expected)):
+                p = replace(example(), N=24, dz=180, mask_data=read_matrix(txt))
+                doc = {
+                    "schema": "LithoLab/settings/1",
+                    "parameters": {**asdict(p), "mask_data": txt},
+                }
+                saved = json.loads(json.dumps(parameter_file(doc)))
+                self.assertEqual(saved["parameters"]["mask_data"], expected)
+                checked = parameter_file(saved)
+                restored = parse_settings(checked["parameters"])
+                self.assertEqual(restored, p)
+                self.assertEqual(json.loads(json.dumps(checked)), saved)
+                original, replayed = simulate(p), simulate(restored)
+                for key in ("mask", "air", "bulk", "height"):
+                    assert_array_equal(original[key], replayed[key])
+
+        doc = {"schema": "LithoLab/settings/1", "parameters": asdict(p)}
+        for change in (
+            {"mask_data": []},
+            {"mask_data": [[], []]},
+            {"mask_data": [[1, 0], [0]]},
+            {"mask_data": [[0, 1.01]]},
+            {"mask_data": [[-0.01, 1]]},
+            {"mask_data": [[0, float("nan")]]},
+            {"mask_data": [[0, float("inf")]]},
+            {"source_data": [[1, 2, 3], [1, 2, 3]]},
+            {"wave_data": [[1, 2, 3], [1, 2, 3]]},
+            {"rectangles": [[0, 0, 100, 100]]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                parameter_file(
+                    {**doc, "parameters": {**doc["parameters"], **change}}
+                )
+
     def test_unpolarized(self):
         for kind, mode in (
             ("denseLines", "A"),
