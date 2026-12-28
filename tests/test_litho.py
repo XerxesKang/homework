@@ -95,6 +95,23 @@ class Films(unittest.TestCase):
 
 
 class Imaging(unittest.TestCase):
+    def test_shared_grid(self):
+        for n in (15, 65, 513, 514):
+            p = Settings(N=n, Ns=1, sigma_i=0, dz=700, mask_type="isolatedLine")
+            r = aerial_bulk(p)
+            self.assertEqual(r["air"].shape, (n, n))
+            self.assertEqual(r["mask"].shape, (n, n))
+            self.assertEqual(r["frequency"][n // 2], 0)
+            assert_allclose(r["mask_axis"] * p.mag, r["x"])
+            self.assertEqual(r["x"][n // 2], 0)
+            if n == 65:
+                q = replace(p, mask_type="txt", mask_data=r["mask"])
+                ref = aerial_bulk(q, dense=True)
+                fast = aerial_bulk(q)
+                for key in ("air", "bulk"):
+                    assert_allclose(r[key], ref[key], atol=1e-12)
+                    assert_allclose(fast[key], ref[key], atol=1e-12)
+
     def test_separable_spectrum(self):
         p = Settings()
         x, mask = make_mask(p)
@@ -131,6 +148,8 @@ class Imaging(unittest.TestCase):
         for p in (
             Settings(sigma_o=0.1),
             Settings(Ns=1),
+            Settings(N=0),
+            Settings(N=32.5),
             Settings(dz=0),
             Settings(m=4),
             Settings(NA=1.2),

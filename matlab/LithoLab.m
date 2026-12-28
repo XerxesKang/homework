@@ -90,7 +90,7 @@ for j = 1:numel(names)
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
         '参数 %s 必须是有限实数', key);
 end
-assert(p.N >= 16 && p.N <= 512 && mod(p.N,2)==0, 'N 须为 16 至 512 的偶数');
+assert(p.N>=1 && fix(p.N)==p.N, '掩膜与晶圆共用的网格点数 N 须为正整数');
 assert(p.Ns>=1 && p.Ns<=61 && mod(p.Ns,2)==1, 'Ns 须为 1 至 61 的奇数');
 assert(p.periods >= 0 && p.length>=0 && fix(p.periods)==p.periods, '线长和周期数须非负，周期数须为整数');
 assert(min([p.dx p.dz p.mag p.pitch p.wavelength p.S p.r_min p.exponent])>0, ...
@@ -352,9 +352,14 @@ out.jx = toGrid(active,out.js(:,1)); out.jy = toGrid(active,out.js(:,2));
 out.jz = toGrid(active,out.js(:,3));
 end
 
+function k = centeredBins(n)
+% Match fftshift for either parity, with zero at floor(n/2)+1.
+k=(0:n-1)-floor(n/2);
+end
+
 function [mask,coord] = makeMask(p)
-assert(p.N>=16 && p.N<=512 && mod(p.N,2)==0 && p.dx>0 && p.mag>0,'请检查 N、dx 和倍率');
-coord = (-p.N/2:p.N/2-1)*p.dx/p.mag;
+assert(p.N>=1 && isfinite(p.N) && fix(p.N)==p.N && p.dx>0 && p.mag>0,'请检查 N、dx 和倍率');
+coord = centeredBins(p.N)*p.dx/p.mag;
 [X,Y] = meshgrid(coord-p.offsetX,coord-p.offsetY);
 x = cosd(p.rotation)*X+sind(p.rotation)*Y;
 y = -sind(p.rotation)*X+cosd(p.rotation)*Y;
@@ -482,14 +487,14 @@ if holes
     r.cell_shape=[ny nx];
     L=nx*ny;
 else
-    span=p.N*dx;
+    span=p.N*dx; L=p.N;
     if strcmp(p.maskType,'denseLines') && p.periods==0 && p.pitch<=span
         span=p.pitch;
+        L=max(4,2*ceil(span/(2*dx)-1e-12));
     elseif all(normal)
-        span=2*span;
+        span=2*span; L=2*L;
     end
-    L=max(4,2*ceil(span/(2*dx)-1e-12));
-    orders=(-L/2:L/2-1).';
+    orders=centeredBins(L).';
     profile=double(lineProfile(p,orders*span/L-normal*[p.offsetX;p.offsetY]));
     ny=L; nx=1;
     delta=orders*normal/span;
@@ -585,7 +590,7 @@ function r = imageFields(p,progress)
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
 r.z = linspace(0,d,ceil(d/p.dz)+1);
-r.x = (-N/2:N/2-1)*p.dx;
+r.x = centeredBins(N)*p.dx;
 xm = r.x/p.mag;
 r.mask = makeMask(p);
 illum = illumination(p);
@@ -600,15 +605,15 @@ isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
 if isLine && mod(p.rotation,90)==0
     r.mask_spectrum=zeros(N);
     if mod(p.rotation,180)==0
-        r.mask_spectrum(:,N/2+1)=N*fftshift(fft(r.mask(:,1)));
+        r.mask_spectrum(:,floor(N/2)+1)=N*fftshift(fft(r.mask(:,1)));
     else
-        r.mask_spectrum(N/2+1,:)=N*fftshift(fft(r.mask(1,:)));
+        r.mask_spectrum(floor(N/2)+1,:)=N*fftshift(fft(r.mask(1,:)));
     end
 else
     r.mask_spectrum=fftshift(fft2(r.mask));
 end
-r.frequency = (-N/2:N/2-1)/(N*p.dx);
-[ix,iy] = meshgrid(-N/2:N/2-1);
+r.frequency = centeredBins(N)/(N*p.dx);
+[ix,iy] = meshgrid(centeredBins(N));
 ap = hypot(ix,iy)/(N*p.dx)<=p.NA/w;
 ix = ix(ap); iy = iy(ap);
 fx = ix/(N*p.dx); fy = iy/(N*p.dx);
@@ -892,7 +897,7 @@ switch key
         v.coord = r.x/p.mag;
     case {'wavefront','pupil','pupil_angle','jones_zx','theta','alpha','phase','ts','tp','rs','rp'}
         radius = floor(p.N*p.dx*p.NA/p.wavelength);
-        sub = p.N/2+1+(-radius:radius);
+        sub = floor(p.N/2)+1+(-radius:radius);
         v.coord = 1000*r.frequency(sub); v.unit = '1/um';
         a = a(sub,sub);
         if strcmp(key,'theta')
@@ -1200,8 +1205,7 @@ end
 
 % Objective: coefficient names include radial order and azimuthal sign.
 page=pages{3};
-fieldBox(page,'NA','数值孔径  NA',0,.856);
-fieldBox(page,'mag','缩小倍率',1,.856);
+fieldBox(page,'mag','缩小倍率',0,.856);
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
 fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
 control(page,'pushbutton',[.62 .608 .38 .065],'清零 Z1–Z37','Callback',@clearWave);
@@ -1223,16 +1227,17 @@ label(page,[0 .003 1 .08],'Z1 活塞   ·   Z2 / Z3 倾斜   ·   Z4 离焦',9,m
 page=pages{4};
 waferMode = control(page,'popupmenu',[0 .907 1 .085], ...
     {'采样与膜系','曝光与烘烤','显影速率模型'},'Tag','waferMode','Callback',@waferPage);
-fieldBox(page,'N','晶圆网格  N',0,.773);
-fieldBox(page,'m','胶层序号  m',1,.773);
+fieldBox(page,'N','掩膜与晶圆网格 N',0,.773);
+fieldBox(page,'NA','像方数值孔径 NA',1,.773);
+fieldBox(page,'m','胶层序号  m',0,.504);
 fieldBox(page,'dx','横向步长  / nm',0,.636);
 fieldBox(page,'dz','深度步长  / nm',1,.636);
-filmLabel=label(page,[0 .551 1 .064],'膜系   /   从入射介质到基底',10,ink);
-films = uitable('Parent',page,'Units','normalized','Position',[0 .307 1 .24], ...
+filmLabel=label(page,[.52 .505 .48 .08],'入射介质 → 基底',9,ink);
+films = uitable('Parent',page,'Units','normalized','Position',[0 .268 1 .22], ...
     'Data',initial.films,'ColumnName',{'n','k','厚度 / nm'},'ColumnEditable',true(1,3), ...
     'ColumnWidth',{78 78 90},'CellEditCallback',@dirty,'Tag','films');
-addFilm=control(page,'pushbutton',[0 .219 .48 .07],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
-delFilm=control(page,'pushbutton',[.52 .219 .48 .07],'移除底层膜','Callback',@(~,~) editFilm(-1));
+addFilm=control(page,'pushbutton',[0 .184 .48 .07],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
+delFilm=control(page,'pushbutton',[.52 .184 .48 .07],'移除底层膜','Callback',@(~,~) editFilm(-1));
 fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
 fieldBox(page,'C','曝光常数  C',1,.773);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
@@ -1355,7 +1360,7 @@ runModel();
 
     function waferPage(varargin)
         num=get(waferMode,'Value');
-        toggleFields({'N','m','dx','dz'},num==1);
+        toggleFields({'N','NA','m','dx','dz'},num==1);
         show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
         toggleFields({'dose','C','diffusion'},num==2);
         show(modelBox,num==3);

@@ -98,13 +98,10 @@ class Settings:
                 raise ValueError(f"{name} 必须是有限数值")
         if any(type(v) is not int for v in (self.N, self.Ns, self.m, self.periods)):
             raise ValueError("N、Ns、m、periods 必须为整数")
-        if not (
-            16 <= self.N <= 512
-            and self.N % 2 == 0
-            and 1 <= self.Ns <= 61
-            and self.Ns % 2
-        ):
-            raise ValueError("N 需为 16–512 的偶数，Ns 需为 1–61 的奇数")
+        if self.N < 1:
+            raise ValueError("掩膜与晶圆共用的网格点数 N 须为正整数")
+        if not (1 <= self.Ns <= 61 and self.Ns % 2):
+            raise ValueError("光源网格 Ns 需为 1–61 的奇数")
         if (
             min(
                 self.dx,
@@ -582,11 +579,13 @@ def _order_image(p, rays, z, progress):
         idx = np.ravel_multi_index((ky.ravel() % ny, kx.ravel() % nx), shape)
     else:
         span = p.N * dx
+        size = p.N
         if p.mask_type == "denseLines" and not p.periods and p.pitch <= span:
             span = p.pitch
+            size = max(4, 2 * int(np.ceil(span / (2 * dx) - 1e-12)))
         elif normal.all():
             span *= 2
-        size = max(4, 2 * int(np.ceil(span / (2 * dx) - 1e-12)))
+            size *= 2
         axis = np.arange(size) - size // 2
         offset = normal @ [p.offset_x, p.offset_y]
         profile = _line_profile(p, axis * span / size - offset).astype(float)

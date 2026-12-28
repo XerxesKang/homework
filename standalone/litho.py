@@ -107,13 +107,10 @@ class Settings:
                 raise ValueError(f"{name} 必须是有限数值")
         if any(type(v) is not int for v in (self.N, self.Ns, self.m, self.periods)):
             raise ValueError("N、Ns、m、periods 必须为整数")
-        if not (
-            16 <= self.N <= 512
-            and self.N % 2 == 0
-            and 1 <= self.Ns <= 61
-            and self.Ns % 2
-        ):
-            raise ValueError("N 需为 16–512 的偶数，Ns 需为 1–61 的奇数")
+        if self.N < 1:
+            raise ValueError("掩膜与晶圆共用的网格点数 N 须为正整数")
+        if not (1 <= self.Ns <= 61 and self.Ns % 2):
+            raise ValueError("光源网格 Ns 需为 1–61 的奇数")
         if (
             min(
                 self.dx,
@@ -591,11 +588,13 @@ def _order_image(p, rays, z, progress):
         idx = np.ravel_multi_index((ky.ravel() % ny, kx.ravel() % nx), shape)
     else:
         span = p.N * dx
+        size = p.N
         if p.mask_type == "denseLines" and not p.periods and p.pitch <= span:
             span = p.pitch
+            size = max(4, 2 * int(np.ceil(span / (2 * dx) - 1e-12)))
         elif normal.all():
             span *= 2
-        size = max(4, 2 * int(np.ceil(span / (2 * dx) - 1e-12)))
+            size *= 2
         axis = np.arange(size) - size // 2
         offset = normal @ [p.offset_x, p.offset_y]
         profile = _line_profile(p, axis * span / size - offset).astype(float)
@@ -1596,8 +1595,8 @@ const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{NA:'数值孔径 NA',mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'晶圆网格 N',m:'胶层序号 m',dx:'横向步长 / nm',dz:'深度步长 / nm',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['物镜',{mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
+ ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
@@ -1786,7 +1785,7 @@ function axis(){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
  }
- return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:p.N/2,unit:'nm'};
+ return {n:p.N,step:p.dx/(key==='mask'?p.mag:1),mid:Math.floor(p.N/2),unit:'nm'};
 }
 function center(){
  const a=axis();for(const k of ['x','y']){$(k).max=a.n-1;$(k).value=Math.round(a.mid);}
@@ -1958,7 +1957,7 @@ function lineChart(canvas,vals,index){
 }
 function surface(canvas,plane,n,lo,hi,angle){
  const [g,w,h]=chartCanvas(canvas),theta=angle*Math.PI/180,c=Math.cos(theta),s=Math.sin(theta);
- const M=Math.min(n-1,72),points=[],faces=[];
+ const M=Math.max(1,Math.min(n-1,72)),points=[],faces=[];
  for(let j=0;j<=M;j++){
   const row=[];
   for(let i=0;i<=M;i++){

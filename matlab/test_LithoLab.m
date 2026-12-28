@@ -134,6 +134,7 @@ assert(failed,'An empty source must be rejected');
 disp('PASS   uniform mask and invalid illumination');
 testCutoff(r.params,r);
 testFeatures();
+testSharedGrid();
 testLines();
 testLattice();
 if testGUI, checkGUI(items); end
@@ -212,6 +213,30 @@ end
 near(air*r.air_scale,r.air,1e-12);
 near(bulk*r.bulk_scale,r.bulk(:,:,2),1e-12);
 disp('PASS   periodic holes and independent wavefront rotation');
+end
+
+function testSharedGrid()
+p=LithoLab('defaults'); p.Ns=1; p.sigma_i=0; p.dz=700;
+p.maskType='isolatedLine'; p.fullDevelopment=false; p.seconds=0;
+for n=[15 65 513 514]
+    p.N=n;
+    r=LithoLab('simulate',p);
+    mid=floor(n/2)+1;
+    assert(isequal(size(r.mask),[n n]) && isequal(size(r.air),[n n]));
+    assert(r.x(mid)==0 && r.frequency(mid)==0);
+    near(r.mask_axis*p.mag,r.x,0);
+    v=LithoLab('views',r,'pupil');
+    assert(v.coord(v.idx(1))==0);
+    if n==65
+        q=p; q.maskType='txt'; q.maskData=r.mask;
+        fast=LithoLab('simulate',q);
+        q.dense=true;
+        ref=LithoLab('simulate',q);
+        near(r.air,ref.air,1e-12); near(r.bulk,ref.bulk,1e-12);
+        near(fast.air,ref.air,1e-12); near(fast.bulk,ref.bulk,1e-12);
+    end
+end
+disp('PASS   odd and even shared grids including N > 512');
 end
 
 function testLines()
