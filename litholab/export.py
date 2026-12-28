@@ -28,7 +28,7 @@ def matlab_archive(file, p, data):
             # The Python source order is row-major, MATLAB find is column-major.
             row, col = np.nonzero(data["source"])
             value = value[np.lexsort((row, col))]
-        if value.ndim == 3 and key not in ("jones_obj", "jones_img"):
+        if value.ndim == 3 and key not in ("jones_ill", "jones_obj", "jones_img"):
             value = np.moveaxis(value, 0, -1)
         result[key] = value
     result["params"] = asdict(p)

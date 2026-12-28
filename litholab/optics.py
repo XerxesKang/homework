@@ -78,7 +78,7 @@ class Settings:
 
     def validate(self):
         if self.ez_mode not in ("A", "B"):
-            raise ValueError("光瞳局部 Ez 版本须为 A 或 B")
+            raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
             if name in ("full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
@@ -161,8 +161,10 @@ class Settings:
 FULL = Settings(N=512, Ns=41, dx=20, dz=10)
 
 
-def Jones_Polar_ex(FX, FY, wavelength, n=1.0):
-    """Ill_ex rotation, shape (...,3,3). Call only on propagating pupil rays."""
+def Jones_Polar_ex(FX, FY, wavelength, n=1.0, mode="A"):
+    """SPK (A) or SP (B) exit matrix. Transpose for the entrance pupil."""
+    if mode not in ("A", "B"):
+        raise ValueError("三处变迹模型须为 A 或 B")
     u, v = np.broadcast_arrays(
         np.asarray(FX) * wavelength / n, np.asarray(FY) * wavelength / n
     )
@@ -173,8 +175,10 @@ def Jones_Polar_ex(FX, FY, wavelength, n=1.0):
     # (1-cos(theta))/sin(theta)^2 = 1/(1+cos(theta)), also at the origin.
     b = 1 / (1 + c)
     uv = -u * v * b
+    # Pad the SP operator to 3x3 without coupling the K channel.
+    kx, ky, kz = (u, v, c) if mode == "A" else (np.zeros_like(c),) * 3
     return np.stack(
-        (1 - u * u * b, uv, u, uv, 1 - v * v * b, v, -u, -v, c), axis=-1
+        (1 - u * u * b, uv, kx, uv, 1 - v * v * b, ky, -u, -v, kz), axis=-1
     ).reshape(u.shape + (3, 3))
 
 
@@ -452,13 +456,15 @@ def source_fields(p):
     c, s = np.cos(a), np.sin(a)
     jones = np.stack([c, -s, s, c], axis=-1).reshape(-1, 2, 2)
     transverse = np.column_stack([jones[:, :, 0], np.zeros_like(c)])
-    js = (Jones_Polar_ex(sx, sy, p.wavelength) @ transverse[..., None])[..., 0]
+    ill = Jones_Polar_ex(sx, sy, p.wavelength, mode=p.ez_mode)
+    js = (ill @ transverse[..., None])[..., 0]
     components = np.zeros((*weights.shape, 3))
     components[weights > 0] = js
     return (
         {
             "source": weights,
             "jones": jones,
+            "jones_ill": ill,
             "jx": components[..., 0],
             "jy": components[..., 1],
             "jz": components[..., 2],
@@ -523,8 +529,8 @@ def objective(p, fx, fy):
     """Sample the objective without computing film or exposure fields."""
     n0 = p.films[0][0]
     w = p.wavelength
-    obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
-    img = Jones_Polar_ex(fx, fy, w, n0)
+    obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w, mode=p.ez_mode)
+    img = Jones_Polar_ex(fx, fy, w, n0, p.ez_mode)
     # Inverse-map the pupil into the unrotated aberration coordinates.
     a = np.deg2rad(p.wave_rotation % 360)
     c, sn = np.cos(a), np.sin(a)
@@ -541,8 +547,9 @@ def objective(p, fx, fy):
             np.asarray(p.wave_data), coords, order=1, mode="nearest"
         )
     wave = zernike + imported
-    apodization = np.sqrt(obj[:, 2, 2] / img[:, 2, 2])
-    defocus = n0 * p.defocus * (1 - img[:, 2, 2]) / w
+    ci = _pupil_cosine(img)
+    apodization = np.sqrt(_pupil_cosine(obj) / ci)
+    defocus = n0 * p.defocus * (1 - ci) / w
     pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
     return obj, img, pupil, zernike, imported, defocus, apodization
 
@@ -557,17 +564,14 @@ def _basis(p, fx, fy):
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
-def _project_air(img, field, mode):
-    """Apply the optional transverse projection before the exit rotation."""
-    if mode == "B":
-        field = field.copy()
-        field[:, 2] = 0
-    return np.einsum("fij,fj->if", img, field)
+def _pupil_cosine(matrix):
+    """Direction cosine from transverse columns, independent of the K column."""
+    return np.sqrt(np.maximum(0, 1 - np.sum(matrix[:, 2, :2] ** 2, axis=1)))
 
 
 def _focus_sweep(p, img, z):
     """Extra pupil phase relative to the configured surface defocus."""
-    slope = p.films[0][0] * (1 - img[:, 2, 2]) / p.wavelength
+    slope = p.films[0][0] * (1 - _pupil_cosine(img)) / p.wavelength
     return np.exp(2j * np.pi * np.outer(z, slope))
 
 
@@ -636,7 +640,7 @@ def _order_image(p, rays, z, progress, uniform=None):
             np.einsum("fji,j->fi", obj, incident)
             * (pupil * coeff[k] * np.sqrt(weight))[:, None]
         )
-        air = _project_air(img, field, p.ez_mode)
+        air = np.einsum("fij,fj->if", img, field)
         px, py = field[:, :2].T
         sn, c = np.sin(phi), np.cos(phi)
         sp = np.array([-sn * px + c * py, -c * px - sn * py])
@@ -770,7 +774,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         for i, incident in enumerate(js):
             spectrum = next(spectra)
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
-            projected = _project_air(img, field, p.ez_mode)
+            projected = np.einsum("fij,fj->if", img, field)
             px, py = field[:, :2].T
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             # Bound memory of frequency and spatial arrays for large depth stacks.
@@ -810,6 +814,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         **extra,
         "source_axis": np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1),
         "source_rays": source_rays,
+        "jones_ill": np.moveaxis(source["jones_ill"][source_order], 0, -1),
         "mask_axis": x,
         "mask_spectrum": display,
         "y": x * p.mag,
@@ -893,7 +898,10 @@ def ray_fields(data, source_index=None, z_index=None):
     amplitude = spectrum[idx] * np.sqrt(weight) * data["pupil"][idx]
     field = np.einsum("jif,j->if", obj, incident) * amplitude
     mode = np.asarray(data.get("ez_mode", "A")).item()
-    projected = _project_air(np.moveaxis(img, -1, 0), field.T, mode)
+    if "jones_ill" not in data and mode == "B":  # Legacy full SPK matrices.
+        img = img.copy()
+        img[:, 2, :] = 0
+    projected = np.einsum("ijf,jf->if", img, field)
     fx, fy = np.reshape(data["pupil_rays"], (-1, 2)).T
     phi = np.arctan2(fy, fx)
     c, sn = np.cos(phi), np.sin(phi)

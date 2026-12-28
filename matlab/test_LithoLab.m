@@ -259,18 +259,28 @@ for kind={'isolatedHole','denseLines','denseHoles'}
     p.maskType=kind{1}; p.ez_mode='A';
     a=LithoLab('simulate',p);
     p.ez_mode='B'; b=LithoLab('simulate',p,a);
+    for name={'jones_ill','jones_obj','jones_img'}
+        ja=a.(name{1}); jb=b.(name{1});
+        assert(isequal(ja(:,1:2,:),jb(:,1:2,:)));
+        assert(all(reshape(jb(:,3,:)==0,[],1)));
+        near(reshape(sum(ja(:,3,:).^2,1),[],1),ones(size(ja,3),1),1e-12);
+    end
+    assert(isequal(a.pupil,b.pupil) && isequal(a.source_rays,b.source_rays));
     near(b.air,b.bulk(:,:,1),1e-12);
     assert(isequal(a.bulk,b.bulk) && max(abs(a.air(:)-b.air(:)))>1e-6);
-    total=zeros(p.N); longitudinal=0;
-    for i=1:size(b.source_rays,1)
-        f=LithoLab('fields',b,i,1);
-        total=total+sum(abs(f.air).^2,3);
-        longitudinal=longitudinal+sum(sum(abs(f.air(:,:,3)).^2));
+    for item={a,b}
+        data=item{1};
+        total=zeros(p.N); longitudinal=0;
+        for i=1:size(data.source_rays,1)
+            f=LithoLab('fields',data,i,1);
+            total=total+sum(abs(f.air).^2,3);
+            longitudinal=longitudinal+sum(sum(abs(f.air(:,:,3)).^2));
+        end
+        near(total,data.air,1e-12);
+        assert(longitudinal>0);
     end
-    near(total,b.air,1e-12);
-    assert(longitudinal>0);
 end
-disp('PASS   local pupil Ez A/B and global longitudinal fields');
+disp('PASS   three SPK/SP matrices and global longitudinal fields');
 end
 
 function testClearField()

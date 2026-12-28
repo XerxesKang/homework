@@ -77,7 +77,7 @@ class Inputs(unittest.TestCase):
         exp.start(exp.initial)
         self.assertEqual(exp.status["state"], "done")
 
-    def test_local_ez_ab(self):
+    def test_three_spk_sp_transforms(self):
         for kind in ("isolatedHole", "denseLines", "denseHoles"):
             p = Settings(
                 N=48, dz=350, mask_type=kind, full_development=False,
@@ -85,17 +85,24 @@ class Inputs(unittest.TestCase):
             )
             a = simulate(p)
             b = simulate(replace(p, ez_mode="B"), previous=(p, a))
+            for name in ("jones_ill", "jones_obj", "jones_img"):
+                assert_array_equal(a[name][:, :2], b[name][:, :2])
+                assert_array_equal(b[name][:, 2], 0)
+                assert_allclose(np.linalg.norm(a[name][:, 2], axis=0), 1)
+            assert_array_equal(a["source_rays"], b["source_rays"])
+            assert_array_equal(a["pupil"], b["pupil"])
             assert_array_equal(a["bulk"], b["bulk"])
             self.assertGreater(abs(a["air"] - b["air"]).max(), 1e-6)
             assert_allclose(b["air"], b["bulk"][0], atol=1e-12)
-            total = np.zeros_like(b["air"])
-            longitudinal = 0
-            for i in range(len(b["source_rays"])):
-                field = ray_fields(b, i + 1, 1)["air"]
-                total += np.sum(abs(field)**2, axis=2)
-                longitudinal += np.sum(abs(field[:, :, 2])**2)
-            self.assertGreater(longitudinal, 0)
-            assert_allclose(total, b["air"], atol=1e-12)
+            for result in (a, b):
+                total = np.zeros_like(result["air"])
+                longitudinal = 0
+                for i in range(len(result["source_rays"])):
+                    field = ray_fields(result, i + 1, 1)["air"]
+                    total += np.sum(abs(field)**2, axis=2)
+                    longitudinal += np.sum(abs(field[:, :, 2])**2)
+                self.assertGreater(longitudinal, 0)
+                assert_allclose(total, result["air"], atol=1e-12)
 
     def test_air_sweep(self):
         for kind in ("denseLines", "denseHoles", "isolatedHole"):

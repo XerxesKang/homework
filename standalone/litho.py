@@ -87,7 +87,7 @@ class Settings:
 
     def validate(self):
         if self.ez_mode not in ("A", "B"):
-            raise ValueError("光瞳局部 Ez 版本须为 A 或 B")
+            raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
             if name in ("full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
@@ -170,8 +170,10 @@ class Settings:
 FULL = Settings(N=512, Ns=41, dx=20, dz=10)
 
 
-def Jones_Polar_ex(FX, FY, wavelength, n=1.0):
-    """Ill_ex rotation, shape (...,3,3). Call only on propagating pupil rays."""
+def Jones_Polar_ex(FX, FY, wavelength, n=1.0, mode="A"):
+    """SPK (A) or SP (B) exit matrix. Transpose for the entrance pupil."""
+    if mode not in ("A", "B"):
+        raise ValueError("三处变迹模型须为 A 或 B")
     u, v = np.broadcast_arrays(
         np.asarray(FX) * wavelength / n, np.asarray(FY) * wavelength / n
     )
@@ -182,8 +184,10 @@ def Jones_Polar_ex(FX, FY, wavelength, n=1.0):
     # (1-cos(theta))/sin(theta)^2 = 1/(1+cos(theta)), also at the origin.
     b = 1 / (1 + c)
     uv = -u * v * b
+    # Pad the SP operator to 3x3 without coupling the K channel.
+    kx, ky, kz = (u, v, c) if mode == "A" else (np.zeros_like(c),) * 3
     return np.stack(
-        (1 - u * u * b, uv, u, uv, 1 - v * v * b, v, -u, -v, c), axis=-1
+        (1 - u * u * b, uv, kx, uv, 1 - v * v * b, ky, -u, -v, kz), axis=-1
     ).reshape(u.shape + (3, 3))
 
 
@@ -461,13 +465,15 @@ def source_fields(p):
     c, s = np.cos(a), np.sin(a)
     jones = np.stack([c, -s, s, c], axis=-1).reshape(-1, 2, 2)
     transverse = np.column_stack([jones[:, :, 0], np.zeros_like(c)])
-    js = (Jones_Polar_ex(sx, sy, p.wavelength) @ transverse[..., None])[..., 0]
+    ill = Jones_Polar_ex(sx, sy, p.wavelength, mode=p.ez_mode)
+    js = (ill @ transverse[..., None])[..., 0]
     components = np.zeros((*weights.shape, 3))
     components[weights > 0] = js
     return (
         {
             "source": weights,
             "jones": jones,
+            "jones_ill": ill,
             "jx": components[..., 0],
             "jy": components[..., 1],
             "jz": components[..., 2],
@@ -532,8 +538,8 @@ def objective(p, fx, fy):
     """Sample the objective without computing film or exposure fields."""
     n0 = p.films[0][0]
     w = p.wavelength
-    obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w)
-    img = Jones_Polar_ex(fx, fy, w, n0)
+    obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w, mode=p.ez_mode)
+    img = Jones_Polar_ex(fx, fy, w, n0, p.ez_mode)
     # Inverse-map the pupil into the unrotated aberration coordinates.
     a = np.deg2rad(p.wave_rotation % 360)
     c, sn = np.cos(a), np.sin(a)
@@ -550,8 +556,9 @@ def objective(p, fx, fy):
             np.asarray(p.wave_data), coords, order=1, mode="nearest"
         )
     wave = zernike + imported
-    apodization = np.sqrt(obj[:, 2, 2] / img[:, 2, 2])
-    defocus = n0 * p.defocus * (1 - img[:, 2, 2]) / w
+    ci = _pupil_cosine(img)
+    apodization = np.sqrt(_pupil_cosine(obj) / ci)
+    defocus = n0 * p.defocus * (1 - ci) / w
     pupil = apodization * np.exp(2j * np.pi * (defocus + wave))
     return obj, img, pupil, zernike, imported, defocus, apodization
 
@@ -566,17 +573,14 @@ def _basis(p, fx, fy):
     return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
 
 
-def _project_air(img, field, mode):
-    """Apply the optional transverse projection before the exit rotation."""
-    if mode == "B":
-        field = field.copy()
-        field[:, 2] = 0
-    return np.einsum("fij,fj->if", img, field)
+def _pupil_cosine(matrix):
+    """Direction cosine from transverse columns, independent of the K column."""
+    return np.sqrt(np.maximum(0, 1 - np.sum(matrix[:, 2, :2] ** 2, axis=1)))
 
 
 def _focus_sweep(p, img, z):
     """Extra pupil phase relative to the configured surface defocus."""
-    slope = p.films[0][0] * (1 - img[:, 2, 2]) / p.wavelength
+    slope = p.films[0][0] * (1 - _pupil_cosine(img)) / p.wavelength
     return np.exp(2j * np.pi * np.outer(z, slope))
 
 
@@ -645,7 +649,7 @@ def _order_image(p, rays, z, progress, uniform=None):
             np.einsum("fji,j->fi", obj, incident)
             * (pupil * coeff[k] * np.sqrt(weight))[:, None]
         )
-        air = _project_air(img, field, p.ez_mode)
+        air = np.einsum("fij,fj->if", img, field)
         px, py = field[:, :2].T
         sn, c = np.sin(phi), np.cos(phi)
         sp = np.array([-sn * px + c * py, -c * px - sn * py])
@@ -779,7 +783,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         for i, incident in enumerate(js):
             spectrum = next(spectra)
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
-            projected = _project_air(img, field, p.ez_mode)
+            projected = np.einsum("fij,fj->if", img, field)
             px, py = field[:, :2].T
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             # Bound memory of frequency and spatial arrays for large depth stacks.
@@ -819,6 +823,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         **extra,
         "source_axis": np.linspace(-1, 1, ns) if ns > 1 else np.zeros(1),
         "source_rays": source_rays,
+        "jones_ill": np.moveaxis(source["jones_ill"][source_order], 0, -1),
         "mask_axis": x,
         "mask_spectrum": display,
         "y": x * p.mag,
@@ -902,7 +907,10 @@ def ray_fields(data, source_index=None, z_index=None):
     amplitude = spectrum[idx] * np.sqrt(weight) * data["pupil"][idx]
     field = np.einsum("jif,j->if", obj, incident) * amplitude
     mode = np.asarray(data.get("ez_mode", "A")).item()
-    projected = _project_air(np.moveaxis(img, -1, 0), field.T, mode)
+    if "jones_ill" not in data and mode == "B":  # Legacy full SPK matrices.
+        img = img.copy()
+        img[:, 2, :] = 0
+    projected = np.einsum("ijf,jf->if", img, field)
     fx, fy = np.reshape(data["pupil_rays"], (-1, 2)).T
     phi = np.arctan2(fy, fx)
     c, sn = np.cos(phi), np.sin(phi)
@@ -1141,7 +1149,7 @@ def matlab_archive(file, p, data):
             # The Python source order is row-major, MATLAB find is column-major.
             row, col = np.nonzero(data["source"])
             value = value[np.lexsort((row, col))]
-        if value.ndim == 3 and key not in ("jones_obj", "jones_img"):
+        if value.ndim == 3 and key not in ("jones_ill", "jones_obj", "jones_img"):
             value = np.moveaxis(value, 0, -1)
         result[key] = value
     result["params"] = asdict(p)
@@ -1659,11 +1667,11 @@ const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{source_type:'照明分布',polarization:'Jones 偏振',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{mag:'缩小倍率',ez_mode:'光瞳局部 Ez',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
+ ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
- ez_mode:{A:'A · 保留',B:'B · 置零'},
+ ez_mode:{A:'A · SPK',B:'B · SP'},
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
  polarization:{x:'X · 水平',y:'Y · 垂直',s:'S · 切向',p:'P · 径向',linear:'自定义角度'},
@@ -2169,7 +2177,7 @@ async function render(){
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
   $('hint').textContent=stages[stage][2]+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
-  $('name').textContent=stages[stage][1][key]+(['air','air3d'].includes(key)?' · Ez '+result.settings.ez_mode:'')+(volume?' · XY':'');
+  $('name').textContent=stages[stage][1][key]+(['air','air3d'].includes(key)?' · '+choices.ez_mode[result.settings.ez_mode]:'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
   $('zControl').hidden=!volume;
@@ -2185,10 +2193,10 @@ async function render(){
    const col=Math.min(n-1,Math.floor(n*e.offsetX/$('plan').clientWidth)),row=Math.min(n-1,Math.floor(n*e.offsetY/$('plan').clientHeight));
    const value=plane[row*n+col];$('readout').textContent=Number.isFinite(value)?'值 '+fmt(value):'未到达';
   };
-  const choices=volume?['XY','XZ','YZ']:['XY','X','Y'];
+  const planeChoices=volume?['XY','XZ','YZ']:['XY','X','Y'];
   const part=$('txtPart'),old=part.value;
-  part.replaceChildren(...choices.map(v=>new Option(v.length===1?v+' 剖面':v+' 平面',v)));
-  if(choices.includes(old))part.value=old;
+  part.replaceChildren(...planeChoices.map(v=>new Option(v.length===1?v+' 剖面':v+' 平面',v)));
+  if(planeChoices.includes(old))part.value=old;
   const url='/views.txt?key='+key+'&z='+z+'&x='+x+'&y='+y+'&part=';
   part.onchange=()=>{$('txt').href=url+part.value};part.onchange();
   $('allTxt').dataset.url='/views.zip?'+new URLSearchParams({key,x,y,z});$('txtTools').hidden=false;
