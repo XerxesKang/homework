@@ -89,8 +89,8 @@ figcaption{margin-top:5px}
 .filmRow input[type=number]{font:12px monospace;min-width:0;padding:4px 2px;margin:0;border:0;border-radius:0;appearance:textfield}
 .filmRow input::-webkit-inner-spin-button{appearance:none}
 .filmRow+.filmRow{border-top:1px solid #e1e7ef}
-#profile{width:24%;position:relative;margin:7px 0;border-radius:6px;overflow:hidden}
-#profile b{position:absolute;width:100%;display:grid;place-items:center;font-size:11px;overflow:hidden}
+#profile{width:32%;position:relative;margin:7px 0;border-radius:6px;overflow:hidden}
+#profile b,.layerCopy b{position:absolute;width:100%;display:grid;place-items:center;font-size:11px;overflow:hidden}
 .filmRow.target{box-shadow:inset 0 0 0 2px #e88324}
 .filmRow.target input{background:#fff2dc} #profile b.target{outline:2px solid #e88324;outline-offset:-2px}
 #resources{font-size:12px;color:var(--sub);margin-top:8px;line-height:1.6}
@@ -135,6 +135,12 @@ figcaption{margin-top:5px}
 .previewScale{margin:5px 0 2px;display:flex;justify-content:space-between;gap:2px;font-size:10px;color:var(--sub);font-variant-numeric:tabular-nums;border-radius:3px;padding-top:8px;background-size:100% 6px;background-repeat:no-repeat}
 #updateSummary{font-size:12px;color:var(--sub);margin:5px 0;overflow-wrap:anywhere}
 @media(max-width:890px){header{flex-wrap:wrap;height:auto;min-height:68px;padding-block:6px}header small{display:none}}
+#inspect{width:92vw;border:none;border-radius:12px;padding:14px}
+#inspect::backdrop{background:#07142cc9}
+#viewport{height:74vh;background:#eef2fa;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:grab;touch-action:none;user-select:none}
+#viewport>*{flex:none;position:relative}
+#viewport:active{cursor:grabbing}
+#exitImage{margin-left:auto}
 </style>
 <header>
 <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true">
@@ -176,7 +182,7 @@ figcaption{margin-top:5px}
 </form>
 </aside>
 <section>
-<div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
+<div class="title"><h2>仿真结果</h2><button id="inspectMain">放大主图</button><small>右键放大任意图</small><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
 <div id="updateSummary" role="status"></div>
 <div class="title" id="txtTools" hidden>
 <button type="button" id="allTxt">下载完整归档 ZIP</button>
@@ -213,6 +219,10 @@ figcaption{margin-top:5px}
 </article>
 </section>
 </main>
+<dialog id="inspect">
+ <div class="line"><button id="smaller">−</button><strong id="ratio"></strong><button id="larger">＋</button><button id="fitImage">复位</button><small>滚轮缩放 · 拖动平移 · 双击复位</small><button id="exitImage">关闭</button></div>
+ <div id="viewport"></div><div id="legendCopy"></div>
+</dialog>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
@@ -862,5 +872,50 @@ $('x').oninput=$('y').oninput=$('z').oninput=$('metric').onchange=render;
 $('run').onclick=()=>run();$('update').onclick=()=>run(true);
 $('viewMode').onchange=window.onresize=drawCharts;
 json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5);run()}).catch(alertError);
+
+{
+ const dlg=$('inspect'),box=$('viewport');
+ let scale=1,x=0,y=0,drag;
+ function paint(){
+  box.firstChild.style.transform='translate('+x+'px,'+y+'px) scale('+scale+')';
+  $('ratio').textContent=Math.round(scale*100)+'%';
+ }
+ function fit(){x=y=0;scale=1;paint()}
+ function zoomBy(f,a=0,b=0){
+  const next=Math.max(.25,Math.min(32,scale*f));
+  x=a+(x-a)*next/scale;y=b+(y-b)*next/scale;scale=next;paint();
+ }
+ function inspect(src){
+  if(!src || dlg.open)return;
+  const pic=src.cloneNode(true),bar=$(src.id+'Scale');
+  pic.removeAttribute('id');
+  if(src.tagName==='CANVAS')pic.getContext('2d').drawImage(src,0,0);
+  else pic.className='layerCopy';
+  box.replaceChildren(pic);$('legendCopy').replaceChildren();
+  if(bar){const copy=bar.cloneNode(true);copy.removeAttribute('id');$('legendCopy').append(copy)}
+  dlg.showModal();
+  const r=src.getBoundingClientRect(),k=Math.min(box.clientWidth/r.width,box.clientHeight/r.height);
+  pic.style.width=r.width*k+'px';pic.style.height=r.height*k+'px';
+  pic.style.imageRendering=getComputedStyle(src).imageRendering;
+  fit();
+ }
+ document.addEventListener('contextmenu',e=>{
+  const src=e.target.closest('canvas,#profile');
+  if(src&&!dlg.open){e.preventDefault();inspect(src)}
+ });
+ $('inspectMain').onclick=()=>inspect($('plan'));
+ $('smaller').onclick=()=>zoomBy(1/1.5);$('larger').onclick=()=>zoomBy(1.5);
+ $('fitImage').onclick=box.ondblclick=fit;
+ $('exitImage').onclick=()=>dlg.close();
+ dlg.onclose=()=>{drag=null;box.replaceChildren()};
+ box.onwheel=e=>{
+  e.preventDefault();
+  const r=box.getBoundingClientRect();
+  zoomBy(e.deltaY<0?1.2:1/1.2,e.clientX-r.left-r.width/2,e.clientY-r.top-r.height/2);
+ };
+ box.onpointerdown=e=>{box.setPointerCapture(e.pointerId);drag=[e.clientX-x,e.clientY-y]};
+ box.onpointermove=e=>{if(drag){x=e.clientX-drag[0];y=e.clientY-drag[1];paint()}};
+ box.onlostpointercapture=()=>{drag=null};
+}
 </script>
 </html>

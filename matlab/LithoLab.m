@@ -1769,9 +1769,77 @@ end
 resources=control(fig,'text',[.31 .007 .675 .043],'','Tag','resources', ...
     'BackgroundColor',bg,'HorizontalAlignment','left','ForegroundColor',ink);
 if isprop(fig,'WindowKeyReleaseFcn'), set(fig,'WindowKeyReleaseFcn',@dirty); end
+inspectMenu=uimenu(fig,'Label','放大查看');
+inspectNames={'主图','右上图','右下图','光源','掩膜','像差波前','光瞳振幅','膜层'};
+for j=1:numel(inspectNames)
+    uimenu(inspectMenu,'Label',inspectNames{j},'Tag',sprintf('inspect%d',j), ...
+        'Callback',@(~,~) inspectPlot(j));
+end
+set(fig,'ResizeFcn',@fitTables);
+fitTables();
 selectPage(1);
 runModel();
 restorePlotTarget(fig,priorFigure);
+
+    function fitTables(varargin)
+        % Reserve room for row labels and a vertical scrollbar.
+        for t=1:3
+            tables={zTable,films,rectTable};
+            tbl=tables{t};
+            box=getpixelposition(get(tbl,'Parent'));
+            w=max(1,box(3));
+            pos=get(tbl,'Position');
+            if t==1
+                pos(3)=min(.62,187/w);
+                set(tbl,'Position',pos,'ColumnWidth',{max(68,floor(w*pos(3))-115)});
+                for a={waveAx,ampAx}
+                    ax=a{1}; rect=get(ax,'Position');
+                    rect([1 3])=[pos(3)+.025 .965-pos(3)];
+                    set(ax,'Position',rect);
+                    strip=getappdata(ax,'scaleStrip');
+                    if ~isempty(strip) && isgraphics(strip)
+                        barPos=get(strip,'Position'); barPos([1 3])=rect([1 3]);
+                        set(strip,'Position',barPos);
+                    end
+                end
+            elseif t==2
+                pos(3)=min(.72,211/w);
+                set(tbl,'Position',pos);
+                set(stackPanel,'Position',[pos(3)+.01 .268 .99-pos(3) .22]);
+            else
+                cw=max(48,floor((w-50)/5));
+                set(tbl,'ColumnWidth',repmat({cw},1,5));
+            end
+        end
+    end
+
+    function inspectPlot(idx)
+        if idx==4 || idx==5, selectPage(1); end
+        if idx==6 || idx==7, selectPage(3); end
+        if idx==8, selectPage(4); set(waferMode,'Value',1); waferPage([],[]); end
+        plots={mainAx,topAx,bottomAx,thumb{1,1},thumb{1,2},waveAx,ampAx,stackAx};
+        src=plots{idx};
+        if isempty(get(src,'Children')), return; end
+        win=figure('Name',['放大查看 · ' inspectNames{idx}],'NumberTitle','off', ...
+            'Color','white','ToolBar','figure','MenuBar','figure','Tag','LithoInspector');
+        set(win,'Colormap',get(fig,'Colormap'));
+        dest=copyobj(src,win);
+        set(dest,'Units','normalized','Position',[.11 .12 .78 .78]);
+        set(findall(dest,'-property','ButtonDownFcn'),'ButtonDownFcn',[]);
+        if idx<=3 && ~isempty(findobj(dest,'Type','image')), colorbar(dest); end
+        if idx>=4
+            strip=getappdata(src,'scaleStrip');
+            if ~isempty(strip) && isgraphics(strip)
+                legendAx=copyobj(strip,win);
+                set(legendAx,'Position',[.2 .065 .6 .018]);
+            end
+        end
+        uimenu(win,'Label','放大','Callback',@(~,~) zoom(win,1.5));
+        uimenu(win,'Label','缩小','Callback',@(~,~) zoom(win,1/1.5));
+        uimenu(win,'Label','平移','Callback',@(~,~) pan(win,'on'));
+        set(win,'CurrentAxes',dest); bounds=axis(dest);
+        uimenu(win,'Label','复位','Callback',@(~,~) axis(dest,bounds));
+    end
 
     function h = control(parent,style,rect,label,varargin)
         h = uicontrol('Parent',parent,'Style',style,'Units','normalized', ...
