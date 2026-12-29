@@ -131,6 +131,10 @@ figcaption{margin-top:5px}
 #exportSettings{background:var(--blue);color:white;border-color:var(--blue)}
 #settingsTools button:hover{filter:brightness(.94)}
 #settingsTools label{white-space:nowrap;font-size:12px}
+#update{color:var(--blue);background:#edf2ff;border-color:#becff6}
+.previewScale{margin:5px 0 2px;display:flex;justify-content:space-between;gap:2px;font-size:10px;color:var(--sub);font-variant-numeric:tabular-nums;border-radius:3px;padding-top:8px;background-size:100% 6px;background-repeat:no-repeat}
+#updateSummary{font-size:12px;color:var(--sub);margin:5px 0;overflow-wrap:anywhere}
+@media(max-width:890px){header{flex-wrap:wrap;height:auto;min-height:68px;padding-block:6px}header small{display:none}}
 </style>
 <header>
 <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true">
@@ -141,7 +145,7 @@ figcaption{margin-top:5px}
 <div id="status" role="status">正在加载</div>
 <a id="export" aria-disabled="true" href="/data.npz" download>导出 NPZ</a>
 <a id="mat" aria-disabled="true" href="/data.mat" download>导出 MAT</a>
-<button id="stop" hidden style="color:#b53429">中止仿真</button><button id="run" disabled>▷　运行模拟</button><div id="bar"></div>
+<button id="update" disabled title="与上次成功计算比较，仅更新受影响的步骤">更新</button><button id="stop" hidden style="color:#b53429">中止仿真</button><button id="run" disabled>全量运行</button><div id="bar"></div>
 </header>
 <main>
 <aside>
@@ -173,6 +177,7 @@ figcaption{margin-top:5px}
 </aside>
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
+<div id="updateSummary" role="status"></div>
 <div class="title" id="txtTools" hidden>
 <button type="button" id="allTxt">下载完整归档 ZIP</button>
 <button id="saveZip" type="button" hidden>ZIP 另存为…</button>
@@ -375,6 +380,16 @@ function editLayer(add){
  if(add)rows.splice(-1,0,'1.5, 0, 100');else rows.splice(-2,1);
  entry('films').value=rows.join('\n');buildLayers(entry('films').value);markChanged();
 }
+function previewScale(el,lo,hi,unit,gradient=$('scale').style.backgroundImage){
+ let bar=$(el.id+'Scale');
+ if(!bar){
+  bar=document.createElement('div');bar.id=el.id+'Scale';bar.className='previewScale';
+  (el.id==='profile'?el.parentElement:el).after(bar);
+ }
+ bar.hidden=false;
+ bar.style.backgroundImage=lo===hi?'linear-gradient(#0a1534,#0a1534)':gradient;
+ bar.replaceChildren(...[fmt(lo),unit,fmt(hi)].map(v=>{const label=document.createElement('span');label.textContent=v;return label}));
+}
 function paintLayers(){
  const rows=[...$('filmGrid').children].slice(1);
  const ns=rows.map(r=>+r.firstChild.value);
@@ -382,6 +397,7 @@ function paintLayers(){
  const ds=rows.map(r=>Math.max(0,+r.lastChild.value));
  const total=ds.reduce((a,b)=>a+b,0);
  const profile=$('profile');profile.replaceChildren();
+ previewScale(profile,lo,hi,'折射率 n','linear-gradient(to right,hsl(205 61% 93%),hsl(205 61% 30%))');
  let depth=0;
  rows.forEach((r,i)=>{
   const t=(ns[i]-lo)/(hi-lo||1),bar=document.createElement('b');
@@ -460,7 +476,7 @@ function markChanged(){
    for(const [id,map,title] of [['miniWave',s.wave,'waveLabel'],['miniAmp',s.amplitude,'ampLabel']]){
     const arr=map.flat(),n=map.length;
     const [lo,hi]=id==='miniWave'?s.wave_range:limits(arr);
-    heat($(id),arr,n,n,lo,hi);
+    heat($(id),arr,n,n,lo,hi);previewScale($(id),lo,hi,id==='miniWave'?'λ':'振幅');
     const g=$(id).getContext('2d'),side=$(id).width;
     g.globalCompositeOperation='destination-in';g.beginPath();g.arc(side/2,side/2,side*.495,0,2*Math.PI);g.fill();
     $(title).textContent=id==='miniWave'?'含离焦 · PV '+(hi-lo).toPrecision(3)+' λ':'光瞳振幅 · 峰值 '+hi.toFixed(3);
@@ -471,7 +487,7 @@ function markChanged(){
    if(id!==previewId)return;
    $('previewError').textContent=e.message;$('previewError').hidden=false;
    $('resources').textContent='';
-   for(const k of ['miniMask','miniSource','miniWave','miniAmp'])$(k).width=1;
+   for(const k of ['miniMask','miniSource','miniWave','miniAmp']){$(k).width=1;if($(k+'Scale'))$(k+'Scale').hidden=true;}
    $('sourceCount').textContent='光源';
   }
  },170);
@@ -637,14 +653,14 @@ $('stop').onclick=async()=>{
  try{await json('/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}
  catch(e){$('stop').disabled=false;alertError(e)}
 };
-async function run(){
+async function run(incremental=false){
  if(busy)return;
- $('importSettings').disabled=true;
+ $('update').disabled=true;$('importSettings').disabled=true;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
  try{
-  await json('/run',postBody());
+  await json(incremental?'/update':'/run',postBody());
   $('run').hidden=true;$('stop').hidden=false;$('stop').disabled=false;
   while(true){
    await new Promise(r=>setTimeout(r,200));
@@ -652,11 +668,14 @@ async function run(){
    if(s.state==='cancelled'){$('status').textContent='仿真已中止';break}
    if(s.state==='error')throw Error(s.message);
    if(s.state==='done'){
+    const keep=incremental&&result&&s.settings.N===result.settings.N&&s.settings.Ns===result.settings.Ns&&s.z.length===result.z.length;
+    const summary=$('updateSummary');
+    summary.textContent=incremental?(s.changes.length?'已修改 '+s.changes.join('、')+' · 更新 '+s.stages.join(' → '):'参数未变化，沿用上次结果'):'';
     result=s;updateMetrics(stage);
     const p=s.settings;
     $('stats').textContent=choices.imaging[p.imaging]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
-    $('z').max=s.z.length-1;$('z').value=Math.floor(s.z.length/2);
-    $('plots').hidden=false;center();await render();
+    $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
+    $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
    }
    if(!$('stop').disabled)$('status').textContent=s.stage;$('bar').style.width=100*s.fraction+'%';
@@ -664,7 +683,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   $('stop').hidden=true;$('run').hidden=false;
-  busy=false;$('importSettings').disabled=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
+  busy=false;$('update').disabled=!result;$('importSettings').disabled=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
   for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
@@ -699,7 +718,8 @@ function heat(canvas,values,w,h,lo,hi,src){
  }
 }
 function mini(id,arr,src){
- const v=arr.flat();heat($(id),v,arr.length,arr.length,0,src?limits(v)[1]:1,src);
+ const v=arr.flat(),hi=src?limits(v)[1]:1;
+ heat($(id),v,arr.length,arr.length,0,hi,src);previewScale($(id),0,hi,src?'权重':'振幅');
 }
 function chartCanvas(canvas){
  const w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
@@ -839,7 +859,7 @@ $('plan').onclick=e=>{
  $('y').value=Math.floor(axis().n*e.offsetY/$('plan').clientHeight);render();
 };
 $('x').oninput=$('y').oninput=$('z').oninput=$('metric').onchange=render;
-$('run').onclick=run;
+$('run').onclick=()=>run();$('update').onclick=()=>run(true);
 $('viewMode').onchange=window.onresize=drawCharts;
 json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5);run()}).catch(alertError);
 </script>

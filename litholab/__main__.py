@@ -30,10 +30,11 @@ if __package__:
         make_mask,
         normalized_centers,
         objective,
+        optical_changes,
         read_matrix,
         source_fields,
     )
-    from .process import cursor_profiles, simulate
+    from .process import cursor_profiles, simulate, update_plan
 
 HTML = Path(__file__).with_name("ui.html").read_text(encoding="utf-8")
 
@@ -46,9 +47,9 @@ def arrows(data):
     return np.column_stack((x, y, data["jx"][y, x], data["jy"][y, x])).tolist()
 
 
-def preview(p):
-    data, *_ = source_fields(p)
-    _, mask = make_mask(p)
+def preview(p, previous=None):
+    old, cached = previous or (None, {})
+    out = cached.copy()
 
     def small(a):
         if len(a) <= 192:
@@ -59,36 +60,41 @@ def preview(p):
             np.maximum.reduceat(a, idx, axis=0), idx, axis=1
         ).tolist()
 
-    u, v = np.meshgrid(*([normalized_centers(101)] * 2))
-    disk = np.hypot(u, v) <= 1
-    fc = p.NA / p.wavelength
-    _, _, _, fringe, imported, focus, amplitude = objective(
-        p, u[disk] * fc, v[disk] * fc
-    )
-    wave = fringe + imported + focus
+    plan = optical_changes(old, p)
+    if plan["source"]:
+        data, *_ = source_fields(p)
+        out.update(
+            source=small(data["source"]),
+            arrows=arrows(data),
+            ns=len(data["source"]),
+            count=int(np.count_nonzero(data["source"])),
+        )
+    if plan["mask"]:
+        out["mask"] = small(make_mask(p)[1])
+    if plan["objective"]:
+        u, v = np.meshgrid(*([normalized_centers(101)] * 2))
+        disk = np.hypot(u, v) <= 1
+        fc = p.NA / p.wavelength
+        _, _, _, fringe, imported, focus, amplitude = objective(
+            p, u[disk] * fc, v[disk] * fc
+        )
+        wave = fringe + imported + focus
 
-    def pupil_map(values):
-        image = np.zeros_like(u)
-        image[disk] = values
-        return image.tolist()
+        def pupil_map(values):
+            image = np.zeros_like(u)
+            image[disk] = values
+            return image.tolist()
 
+        out.update(
+            wave=pupil_map(wave),
+            wave_range=[float(wave.min()), float(wave.max())],
+            amplitude=pupil_map(amplitude),
+        )
     slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
     # Cell faces omit the air sweep. Workspace is additional.
     volume_mib = p.N**2 * (49 * slices + 41 * (slices + 1)) / 1024**2
-    return {
-        "source": small(data["source"]),
-        "mask": small(mask),
-        "wave": pupil_map(wave),
-        "wave_range": [float(wave.min()), float(wave.max())],
-        "amplitude": pupil_map(amplitude),
-        "slices": slices,
-        "volume_mib": volume_mib,
-        "films": p.films,
-        "target": p.m,
-        "arrows": arrows(data),
-        "ns": len(data["source"]),
-        "count": int(np.count_nonzero(data["source"])),
-    }
+    out.update(slices=slices, volume_mib=volume_mib, films=p.films, target=p.m)
+    return out
 
 
 def parse_settings(obj):
@@ -147,23 +153,24 @@ class Experiment:
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.result = None
+        self.preview_cache = None
         self.status = {"state": "idle"}
 
-    def start(self, p):
+    def start(self, p, force=False):
         p.validate()
         with self.lock:
             if self.status["state"] == "running":
                 raise ValueError("已有计算在进行")
             self.cancel.clear()
             self.status = {"state": "running", "stage": "准备", "fraction": 0}
-        threading.Thread(target=self.compute, args=(p,), daemon=True).start()
+        threading.Thread(target=self.compute, args=(p, force), daemon=True).start()
 
     def stop(self):
         with self.lock:
             if self.status["state"] == "running":
                 self.cancel.set()
 
-    def compute(self, p):
+    def compute(self, p, force=False):
         start = time.perf_counter()
 
         def progress(stage, i, n):
@@ -174,9 +181,35 @@ class Experiment:
 
         try:
             with np.errstate(invalid="raise", divide="raise", over="raise"):
-                data = simulate(p, progress, previous=self.result)
+                previous = None if force else self.result
+                data = simulate(p, progress, previous=previous)
+                changes = [
+                    k
+                    for k in vars(p)
+                    if previous and getattr(p, k) != getattr(previous[0], k)
+                ]
+                plan = update_plan(previous[0] if previous else None, p)
+                names = {
+                    "source": "光源",
+                    "mask": "掩膜",
+                    "objective": "物镜",
+                    "films": "膜系",
+                    "air": "空间像",
+                    "bulk": "胶内光强",
+                    "latent": "曝光",
+                    "peb": "烘烤",
+                    "rate": "速率",
+                    "arrival": "到达时间",
+                    "height": "胶厚",
+                    "profile": "轮廓测量",
+                }
+                stages = [names[k] for k in plan if plan[k]]
+                if not stages and changes:
+                    stages = ["仅保存未启用参数"]
             status = {
                 "state": "done",
+                "changes": changes,
+                "stages": stages,
                 "elapsed": round(time.perf_counter() - start, 3),
                 "sources": int(np.count_nonzero(data["source"])),
                 "arrows": arrows(data),
@@ -247,7 +280,8 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path not in ("/run", "/preview", "/stop", "/settings")
+                    url.path
+                    not in ("/run", "/update", "/preview", "/stop", "/settings")
                     or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
@@ -262,8 +296,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(parameter_file(json.loads(body)))
                 p = parse_settings(json.loads(body))
                 if url.path == "/preview":
-                    return self.reply(preview(p))
-                exp.start(p)
+                    maps = preview(p, exp.preview_cache)
+                    exp.preview_cache = (p, maps)
+                    return self.reply(maps)
+                exp.start(p, force=url.path == "/run")
                 return self.reply({"ok": True})
             if url.path == "/":
                 return self.send_bytes(HTML.encode(), "text/html; charset=utf-8")

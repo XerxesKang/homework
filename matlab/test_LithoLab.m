@@ -143,6 +143,7 @@ testRepeatedSections();
 testClearField();
 testUnpolarized();
 testSettingsFile();
+testUpdatePlan();
 x=-5:5; h=min(4,5-abs(x));
 f=LithoLab('fitprofile',x,h,6,4);
 near(f.angles,[45 45],1e-12); near(f.mean_cd,9.2,1e-12);
@@ -325,6 +326,34 @@ for kind={'isolatedHole','denseLines','denseHoles'}
     end
 end
 disp('PASS   three SPK/SP matrices and global longitudinal fields');
+end
+
+function testUpdatePlan()
+p=LithoLab('defaults'); p.N=24; p.Ns=5; p.dz=175; p.useMex=false;
+r=LithoLab('simulate',p);
+changes={'cd_low_pct',7,'profile';'seconds',20,'height';'fullDevelopment',false,'arrival';...
+    'notch',21,'rate';'diffusion',20,'peb';'dose',180,'latent';'defocus',150,'objective';...
+    'cd',500,'mask';'polarization','s','source'};
+for j=1:size(changes,1)
+    q=p;q.(changes{j,1})=changes{j,2};
+    plan=LithoLab('updateplan',p,q);
+    keys=fieldnames(plan);assert(strcmp(keys{find(cell2mat(struct2cell(plan)),1)},changes{j,3}));
+    a=LithoLab('simulate',q,r); b=LithoLab('simulate',q);
+    for name={'air','bulk','latent','peb','rate','height'}
+        k=name{1}; near(a.(k),b.(k),1e-10);
+    end
+end
+for kind={'denseLines','denseHoles','isolatedHole'}
+    for model={'vector','scalar'}
+        p.maskType=kind{1};p.imaging=model{1};p.polarization='unpolarized';p.N=33;
+        p.fullDevelopment=false;r=LithoLab('simulate',p);
+        q=p;q.films(end,:)=[1.6 0 0];
+        a=LithoLab('simulate',q,r);b=LithoLab('simulate',q);
+        near(a.air3d,r.air3d,0);near(a.bulk,b.bulk,1e-10);near(a.height,b.height,1e-10);
+        assert(strcmp(a.updateStage,'胶内光强'));
+    end
+end
+disp('PASS   dependency plan and incremental versus full results');
 end
 
 function testSettingsFile()

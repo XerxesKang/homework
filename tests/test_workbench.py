@@ -36,7 +36,13 @@ from litholab.optics import (
     read_matrix,
     source_fields,
 )
-from litholab.process import development_rate, fit_profile, fmm3d_develop, simulate
+from litholab.process import (
+    development_rate,
+    fit_profile,
+    fmm3d_develop,
+    simulate,
+    update_plan,
+)
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "matlab/examples"
 
@@ -132,9 +138,7 @@ class Inputs(unittest.TestCase):
             {"rectangles": [[0, 0, 100, 100]]},
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                parameter_file(
-                    {**doc, "parameters": {**doc["parameters"], **change}}
-                )
+                parameter_file({**doc, "parameters": {**doc["parameters"], **change}})
 
     def test_unpolarized(self):
         for kind, mode in (
@@ -634,6 +638,69 @@ class Development(unittest.TestCase):
         assert_allclose(alt["angles"], 9.7275785514)
         with self.assertRaises(ValueError):
             Settings(cd_low_pct=16).validate()
+
+    def test_update_plan_and_reuse(self):
+        p = Settings(N=24, Ns=5, dz=175, full_development=True)
+        r = simulate(p)
+        for changes, first in [
+            ({}, None),
+            ({"cd_low_pct": 7}, "profile"),
+            ({"seconds": 20}, "height"),
+            ({"full_development": False}, "arrival"),
+            ({"r_base": 3}, None),
+            ({"notch": 21}, "rate"),
+            ({"diffusion": 20}, "peb"),
+            ({"dose": 180}, "latent"),
+            ({"defocus": 150}, "objective"),
+            ({"cd": 500}, "mask"),
+            ({"polarization": "s"}, "source"),
+        ]:
+            q = replace(p, **changes)
+            plan = update_plan(p, q)
+            self.assertEqual(next((k for k in plan if plan[k]), None), first)
+            updated = simulate(q, previous=(p, r))
+            ref = simulate(q)
+            for k in (
+                "source",
+                "mask",
+                "bulk",
+                "air",
+                "latent",
+                "peb",
+                "rate",
+                "arrival",
+                "height",
+            ):
+                assert_allclose(updated[k], ref[k], atol=1e-10)
+                if not plan[k]:
+                    self.assertIs(updated[k], r[k])
+        limited = replace(p, full_development=False)
+        self.assertTrue(update_plan(limited, replace(limited, seconds=40))["arrival"])
+        base = preview(p)
+        other = preview(replace(p, dose=123), (p, base))
+        for k in ("mask", "source", "wave", "amplitude"):
+            self.assertIs(other[k], base[k])
+
+    def test_buried_film_reuses_air(self):
+        for kind in ("denseLines", "denseHoles", "isolatedHole"):
+            for imaging in ("vector", "scalar"):
+                p = Settings(
+                    N=33,
+                    Ns=5,
+                    dz=200,
+                    imaging=imaging,
+                    mask_type=kind,
+                    polarization="unpolarized",
+                    full_development=False,
+                )
+                r = simulate(p)
+                q = replace(p, films=(*p.films[:-1], (1.6, 0, 0)))
+                updated = simulate(q, previous=(p, r))
+                self.assertIs(updated["air3d"], r["air3d"])
+                ref = simulate(q)
+                for k in ("air", "bulk", "height"):
+                    assert_allclose(updated[k], ref[k], atol=1e-10)
+                self.assertGreater(np.max(abs(updated["bulk"] - r["bulk"])), 1e-8)
 
     def test_cutoff_and_cache(self):
         p = Settings(length=8000, periods=3)

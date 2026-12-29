@@ -606,15 +606,20 @@ def objective(p, fx, fy):
 
 
 def _basis(p, fx, fy):
-    n, k, d = np.asarray(p.films, float).T
-    w = p.wavelength
     obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
     phi = np.arctan2(fy, fx)
+    s, pp = _film_basis(p, fx, fy)
+    return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
+
+
+def _film_basis(p, fx, fy):
+    n, k, d = np.asarray(p.films, float).T
+    w = p.wavelength
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s = film_stack("s", angle, n, k, d, w)
     # Scalar boundary conditions give the TE response. pp preserves the export layout.
     pp = s if p.imaging == "scalar" else film_stack("p", angle, n, k, d, w)
-    return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
+    return s, pp
 
 
 def _pupil_cosine(matrix):
@@ -634,7 +639,7 @@ def _focus_sweep(p, fx, fy, z):
     return np.exp(2j * np.pi * np.outer(z, slope))
 
 
-def _order_image(p, rays, z, progress, uniform=None):
+def _order_image(p, rays, z, progress, uniform=None, reuse_air=False):
     # Reciprocal lattice expressed in lab coordinates at mask scale.
     a = np.deg2rad(p.rotation)
     normal = np.array([-np.sin(a), np.cos(a)])
@@ -695,7 +700,7 @@ def _order_image(p, rays, z, progress, uniform=None):
         coeff[idx] *= np.exp(-1j * np.pi * axis / size)
     dims = tuple(range(-len(shape), 0))
     m = p.m - 1
-    total = np.zeros((2 * len(z), size))
+    total = np.zeros(((1 if reuse_air else 2) * len(z), size))
     records = []
     for i, (sx, sy, weight, *incident) in enumerate(rays):
         fx, fy = (np.array([[sx], [sy]]) + delta) / p.mag
@@ -718,8 +723,10 @@ def _order_image(p, rays, z, progress, uniform=None):
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
         channels = bulk.shape[1]
-        sweep = air[None, :channels] * _focus_sweep(p, fx, fy, z)[:, None, :]
-        fields = np.concatenate((sweep, bulk))
+        fields = bulk
+        if not reuse_air:
+            sweep = air[None, :channels] * _focus_sweep(p, fx, fy, z)[:, None, :]
+            fields = np.concatenate((sweep, bulk))
         batch = max(1, 500000 // size)
         for start in range(0, len(fields), batch):
             block = fields[start : start + batch]
@@ -767,7 +774,7 @@ def _order_image(p, rays, z, progress, uniform=None):
     extra = {"uniform_orders" if uniform is not None else key: np.vstack(records)}
     if holes:
         extra["cell_shape"] = shape
-    return out[: len(z)], out[len(z) :], max(shape), extra
+    return out[: -len(z)], out[-len(z) :], max(shape), extra
 
 
 def _order_fields(data, j, h, weight, z):
@@ -808,19 +815,108 @@ def normalized_centers(n):
     return (2 * np.arange(n) + 1 - n) / n
 
 
-def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
+def source_fields_used(p):
+    keys = ["source_type", "NA", "wavelength", "mag", "imaging"]
+    keys += ["source_data"] if p.source_type == "txt" else ["Ns", "sigma_o"]
+    if p.source_type == "annular":
+        keys.append("sigma_i")
+    if p.imaging == "vector":
+        keys += ["ez_mode", "polarization"]
+        if p.polarization == "linear":
+            keys.append("pol_deg")
+    return keys
+
+
+def mask_fields_used(p):
+    keys = ["N", "dx", "mag", "mask_type", "invert"]
+    if p.mask_type == "txt":
+        return keys + ["mask_data"]
+    keys += ["offset_x", "offset_y", "rotation"]
+    return (
+        keys
+        + {
+            "custom": ["rectangles"],
+            "denseLines": ["cd", "length", "pitch", "periods"],
+            "isolatedLine": ["cd", "length", "pitch"],
+            "denseHoles": [
+                "hole_x",
+                "hole_y",
+                "ellipse",
+                "pitch",
+                "pitch_x",
+                "count_x",
+                "periods",
+            ],
+            "isolatedHole": ["hole_x", "hole_y", "ellipse"],
+        }[p.mask_type]
+    )
+
+
+def objective_fields_used(p):
+    keys = [
+        "wavelength",
+        "NA",
+        "mag",
+        "imaging",
+        "zernike",
+        "wave_data",
+        "defocus",
+        "wave_rotation",
+    ]
+    return keys + ["ez_mode"] if p.imaging == "vector" else keys
+
+
+def optical_changes(old, p):
+    def changed(keys):
+        return old is None or any(getattr(old, k) != getattr(p, k) for k in keys)
+
+    source = changed(source_fields_used(p))
+    mask = changed(mask_fields_used(p))
+    objective = changed(objective_fields_used(p)) or old.films[0][0] != p.films[0][0]
+    depth = changed(["dz"]) or old.films[old.m - 1][2] != p.films[p.m - 1][2]
+    films = changed(["films", "m", "NA", "N", "dx", "wavelength", "imaging"])
+    air = source or mask or objective or depth
+    return {
+        "source": source,
+        "mask": mask,
+        "objective": objective,
+        "films": films,
+        "air": air,
+        "bulk": air or films,
+    }
+
+
+def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     """Return diagnostics and 3D intensity. dense=True uses full inverse FFTs."""
     p.validate()
-    x, mask = make_mask(p)
-    source, sx, sy, js = source_fields(p)
-    weights = source["source"]
-    # Column-major active coordinates match MATLAB find() in both archives.
-    source_order = np.lexsort(np.nonzero(weights))
-    modes = len(js) // len(source_order)
-    source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
-    ray_weight = np.repeat(weights[weights > 0] / modes, modes)
-    source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
-    js = js * np.sqrt(ray_weight[:, None])
+    old, cache = previous or (None, None)
+    changed = optical_changes(old, p)
+    reuse_mask = not changed["mask"]
+    reuse_air = not changed["air"]
+    x, mask = (cache["mask_axis"], cache["mask"]) if reuse_mask else make_mask(p)
+    if not changed["source"]:
+        source = {
+            k: cache[k] for k in ("source", "jx", "jy", "jz", "jones", "jones_ill")
+        }
+        weights = source["source"]
+        source_rays = cache["source_rays"]
+        modes = len(source_rays) // np.count_nonzero(weights)
+        # Archives use column-major order. Restore the original summation order.
+        order = np.lexsort(np.nonzero(weights))
+        rays = source_rays.reshape(-1, modes, 6)[np.argsort(order)].reshape(-1, 6)
+        sx, sy = rays[:, :2].T
+        js = rays[:, 3:] * np.sqrt(rays[:, 2:3])
+    else:
+        source, sx, sy, js = source_fields(p)
+        weights = source["source"]
+        # Column-major active coordinates match MATLAB find() in both archives.
+        source_order = np.lexsort(np.nonzero(weights))
+        modes = len(js) // len(source_order)
+        source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
+        ray_weight = np.repeat(weights[weights > 0] / modes, modes)
+        source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
+        js = js * np.sqrt(ray_weight[:, None])
+        source["jones_ill"] = np.moveaxis(source["jones_ill"][source_order], 0, -1)
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
     z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
@@ -831,9 +927,44 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     aperture = np.hypot(ix, iy) * df <= p.NA / w
     rows, cols = iy[aperture], ix[aperture]
     fx, fy = cols * df, rows * df
-    obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization = _basis(
-        p, fx, fy
-    )
+    order = np.lexsort((rows, cols))
+    phi = np.arctan2(fy, fx)
+    # The saved basis is column-major. Map it back to FFT traversal order.
+    inverse = np.argsort(order)
+    if changed["objective"] or p.N != old.N or p.dx != old.dx:
+        obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
+    else:
+        obj, img = (
+            np.moveaxis(cache[k], -1, 0)[inverse] for k in ("jones_obj", "jones_img")
+        )
+        pupil, zernike, imported, defocus, apodization = (
+            cache[k][aperture]
+            for k in (
+                "pupil",
+                "wave_zernike",
+                "wave_import",
+                "wave_defocus",
+                "apodization",
+            )
+        )
+    if changed["films"]:
+        s, pp = _film_basis(p, fx, fy)
+    else:
+
+        def restore(pol):
+            keys = (
+                "layer_theta",
+                "layer_kz",
+                "layer_alpha",
+                "layer_phase",
+                "layer_r" + pol,
+                "layer_t" + pol,
+                "interface_r" + pol,
+                "interface_t" + pol,
+            )
+            return Stack(*(cache[k][inverse].T for k in keys))
+
+        s, pp = restore("s"), restore("p")
     line = p.length == 0 and p.mask_type in ("denseLines", "isolatedLine")
     extra = {}
     lattice = (
@@ -845,7 +976,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     if not (line or lattice) and np.all(mask == mask[0, 0]):
         uniform = mask[0, 0]
     if line or lattice or uniform is not None:
-        air, bulk, size, extra = _order_image(p, source_rays, z, progress, uniform)
+        air, bulk, size, extra = _order_image(
+            p, source_rays, z, progress, uniform, reuse_air
+        )
     else:
         transfer = _film_transfer(
             s.theta[m],
@@ -861,8 +994,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
         size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
         bulk = np.zeros((len(z), size, size))
-        air = np.zeros_like(bulk)
-        focus = _focus_sweep(p, fx, fy, z)
+        air = None if reuse_air else np.zeros_like(bulk)
+        focus = None if reuse_air else _focus_sweep(p, fx, fy, z)
         spectra = _spectra(mask, x, sx[::modes], sy[::modes], rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
@@ -874,6 +1007,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
                 for start in range(0, len(z), batch):
                     block = slice(start, start + batch)
                     for dest, factors in ((air, focus), (bulk, transfer)):
+                        if dest is None:
+                            continue
                         field = (amplitude * factors[block])[:, None, :]
                         dest[block] += _intensity(field, rows, cols, size, N)
                 progress(i + 1, len(sx))
@@ -885,8 +1020,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
             # Bound memory of frequency and spatial arrays for large depth stacks.
             for start in range(0, len(z), batch):
                 block = slice(start, start + batch)
-                swept = projected[None] * focus[block, None, :]
-                air[block] += _intensity(swept, rows, cols, size, N)
+                if not reuse_air:
+                    swept = projected[None] * focus[block, None, :]
+                    air[block] += _intensity(swept, rows, cols, size, N)
                 xyz = np.einsum("zcpf,pf->zcf", transfer[block], sp)
                 bulk[block] += _intensity(xyz, rows, cols, size, N)
             progress(i + 1, len(sx))
@@ -896,7 +1032,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
                 a = resample(resample(a, N, axis=-1), N, axis=-2)
             return np.maximum(a, 0)
 
-        air, bulk = expand(air), expand(bulk)
+        if not reuse_air:
+            air = expand(air)
+        bulk = expand(bulk)
 
     def grid(values):
         result = np.zeros((N, N), values.dtype)
@@ -904,7 +1042,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         return result
 
     # Diagnostic spectrum of the displayed raster (independent of line orders).
-    if line and p.rotation % 90 == 0:
+    if reuse_mask:
+        display = cache["mask_spectrum"]
+    elif line and p.rotation % 90 == 0:
         display = np.zeros((N, N), complex)
         if p.rotation % 180 == 0:
             display[:, N // 2] = N * np.fft.fftshift(fft(mask[:, 0]))
@@ -912,7 +1052,6 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
             display[N // 2, :] = N * np.fft.fftshift(fft(mask[0]))
     else:
         display = np.fft.fftshift(fft2(mask))
-    order = np.lexsort((rows, cols))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
     return {
@@ -920,7 +1059,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         **extra,
         "source_axis": normalized_centers(ns),
         "source_rays": source_rays,
-        "jones_ill": np.moveaxis(source["jones_ill"][source_order], 0, -1),
+        "polarization": p.polarization,
         "mask_axis": x,
         "mask_spectrum": display,
         "y": x * p.mag,
@@ -961,8 +1100,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "tp": grid(pp.t[m]),
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
-        "air": n[0] * air[0],
-        "air3d": n[0] * air[1::2],
+        "air": cache["air"] if reuse_air else n[0] * air[0],
+        "air3d": cache["air3d"] if reuse_air else n[0] * air[1::2],
         "air_defocus": p.defocus + z[1::2],
         "bulk": bulk[1::2],
         "bulk_edges": bulk[::2],
@@ -1159,24 +1298,35 @@ def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
     return remaining, np.where(found, z[-1] - surface, 0)
 
 
-PROCESS_FIELDS = {
-    "model",
-    "r_base",
-    "k_enh",
-    "k_inh",
-    "inhibition",
-    "dose",
-    "C",
-    "diffusion",
-    "r_max",
-    "r_min",
-    "threshold",
-    "exponent",
-    "notch",
-    "S",
-    "seconds",
-    "full_development",
-}
+def update_plan(old, p):
+    """Direct parameter dependencies plus propagation through the process chain."""
+    plan = optical_changes(old, p)
+
+    def changed(*keys):
+        return old is None or any(getattr(old, k) != getattr(p, k) for k in keys)
+
+    plan["latent"] = plan["bulk"] or changed("dose", "C")
+    plan["peb"] = plan["latent"] or changed("diffusion")
+    kinetics = ["model", "exponent"]
+    if p.model == "ENHANCED MACK":
+        kinetics += ["r_base", "k_enh", "k_inh", "inhibition"]
+    else:
+        kinetics += ["r_min", "r_max", "threshold"]
+        if p.model.endswith("NORCH"):
+            kinetics.append("notch")
+        if p.model == "ENHANCED NORCH":
+            kinetics.append("S")
+    plan["rate"] = plan["peb"] or changed(*kinetics)
+    plan["arrival"] = (
+        plan["rate"]
+        or changed("full_development")
+        or (not p.full_development and changed("seconds"))
+    )
+    plan["height"] = plan["arrival"] or changed("seconds")
+    plan["profile"] = plan["height"] or changed(
+        "cd_low_pct", "cd_high_pct", "angle_pct"
+    )
+    return plan
 
 
 def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
@@ -1185,18 +1335,25 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if p is None:
         p = Settings()
     p.validate()
-    changed = set()
     if previous is not None and "z_edges" not in previous[1]:
         previous = None
-    if previous is not None:
-        old, results = previous
-        changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
-    changed -= {"cd_low_pct", "cd_high_pct", "angle_pct"}
-    if previous is not None and not changed:
-        return dict(results, elapsed=time.perf_counter() - started)
-    if previous is None or not changed.issubset(PROCESS_FIELDS):
+    old, results = previous or (None, None)
+    plan = update_plan(old, p)
+    if not plan["height"]:
+        return dict(
+            results,
+            elapsed=time.perf_counter() - started,
+            polarization=p.polarization,
+            ez_mode=p.ez_mode,
+        )
+    if plan["bulk"]:
         stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
-        data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
+        data = aerial_bulk(
+            p,
+            lambda i, total: progress(stage, i, total),
+            dense=dense,
+            previous=previous,
+        )
     else:
         data = results.copy()
     # Interleave physical cell faces and centers on a uniform half-step mesh.
@@ -1211,10 +1368,10 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     def save(key, values):
         data[key], data[key + "_edges"] = values[1::2], values[::2]
 
-    if "latent" not in data or changed & {"C", "dose"}:
+    if plan["latent"]:
         progress("曝光潜像", 0, 1)
         save("latent", np.exp(-p.C * p.dose * mesh("bulk")))
-    if "peb" not in data or changed & {"C", "dose", "diffusion"}:
+    if plan["peb"]:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
         save(
@@ -1226,17 +1383,16 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
                 radius=np.ceil(3 * sigma).astype(int),
             ),
         )
-    if "rate" not in data or changed - {"seconds", "full_development"}:
+    if plan["rate"]:
         save("rate", development_rate(mesh("peb"), p))
     limit = None if p.full_development else p.seconds
-    rate = mesh("rate")
-    if (
-        "arrival" not in data
-        or changed - {"seconds"}
-        or (not p.full_development and "seconds" in changed)
-    ):
+    rate = mesh("rate") if limit is not None else None
+    if plan["arrival"]:
         progress("全量显影" if p.full_development else "限时显影", 0, 1)
-        save("arrival", fmm3d_develop(rate, spacing, limit))
+        save(
+            "arrival",
+            fmm3d_develop(rate if rate is not None else mesh("rate"), spacing, limit),
+        )
     remaining, data["height"] = remaining_profile(
         mesh("arrival"),
         z,
@@ -1803,6 +1959,10 @@ figcaption{margin-top:5px}
 #exportSettings{background:var(--blue);color:white;border-color:var(--blue)}
 #settingsTools button:hover{filter:brightness(.94)}
 #settingsTools label{white-space:nowrap;font-size:12px}
+#update{color:var(--blue);background:#edf2ff;border-color:#becff6}
+.previewScale{margin:5px 0 2px;display:flex;justify-content:space-between;gap:2px;font-size:10px;color:var(--sub);font-variant-numeric:tabular-nums;border-radius:3px;padding-top:8px;background-size:100% 6px;background-repeat:no-repeat}
+#updateSummary{font-size:12px;color:var(--sub);margin:5px 0;overflow-wrap:anywhere}
+@media(max-width:890px){header{flex-wrap:wrap;height:auto;min-height:68px;padding-block:6px}header small{display:none}}
 </style>
 <header>
 <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true">
@@ -1813,7 +1973,7 @@ figcaption{margin-top:5px}
 <div id="status" role="status">正在加载</div>
 <a id="export" aria-disabled="true" href="/data.npz" download>导出 NPZ</a>
 <a id="mat" aria-disabled="true" href="/data.mat" download>导出 MAT</a>
-<button id="stop" hidden style="color:#b53429">中止仿真</button><button id="run" disabled>▷　运行模拟</button><div id="bar"></div>
+<button id="update" disabled title="与上次成功计算比较，仅更新受影响的步骤">更新</button><button id="stop" hidden style="color:#b53429">中止仿真</button><button id="run" disabled>全量运行</button><div id="bar"></div>
 </header>
 <main>
 <aside>
@@ -1845,6 +2005,7 @@ figcaption{margin-top:5px}
 </aside>
 <section>
 <div class="title"><h2>仿真结果</h2><div id="stats"></div><select id="viewMode" aria-label="显示模式"><option value="slices">正交切片 / 双向剖面</option><option value="surface">俯视图 / 双角度曲面</option></select></div>
+<div id="updateSummary" role="status"></div>
 <div class="title" id="txtTools" hidden>
 <button type="button" id="allTxt">下载完整归档 ZIP</button>
 <button id="saveZip" type="button" hidden>ZIP 另存为…</button>
@@ -2047,6 +2208,16 @@ function editLayer(add){
  if(add)rows.splice(-1,0,'1.5, 0, 100');else rows.splice(-2,1);
  entry('films').value=rows.join('\n');buildLayers(entry('films').value);markChanged();
 }
+function previewScale(el,lo,hi,unit,gradient=$('scale').style.backgroundImage){
+ let bar=$(el.id+'Scale');
+ if(!bar){
+  bar=document.createElement('div');bar.id=el.id+'Scale';bar.className='previewScale';
+  (el.id==='profile'?el.parentElement:el).after(bar);
+ }
+ bar.hidden=false;
+ bar.style.backgroundImage=lo===hi?'linear-gradient(#0a1534,#0a1534)':gradient;
+ bar.replaceChildren(...[fmt(lo),unit,fmt(hi)].map(v=>{const label=document.createElement('span');label.textContent=v;return label}));
+}
 function paintLayers(){
  const rows=[...$('filmGrid').children].slice(1);
  const ns=rows.map(r=>+r.firstChild.value);
@@ -2054,6 +2225,7 @@ function paintLayers(){
  const ds=rows.map(r=>Math.max(0,+r.lastChild.value));
  const total=ds.reduce((a,b)=>a+b,0);
  const profile=$('profile');profile.replaceChildren();
+ previewScale(profile,lo,hi,'折射率 n','linear-gradient(to right,hsl(205 61% 93%),hsl(205 61% 30%))');
  let depth=0;
  rows.forEach((r,i)=>{
   const t=(ns[i]-lo)/(hi-lo||1),bar=document.createElement('b');
@@ -2132,7 +2304,7 @@ function markChanged(){
    for(const [id,map,title] of [['miniWave',s.wave,'waveLabel'],['miniAmp',s.amplitude,'ampLabel']]){
     const arr=map.flat(),n=map.length;
     const [lo,hi]=id==='miniWave'?s.wave_range:limits(arr);
-    heat($(id),arr,n,n,lo,hi);
+    heat($(id),arr,n,n,lo,hi);previewScale($(id),lo,hi,id==='miniWave'?'λ':'振幅');
     const g=$(id).getContext('2d'),side=$(id).width;
     g.globalCompositeOperation='destination-in';g.beginPath();g.arc(side/2,side/2,side*.495,0,2*Math.PI);g.fill();
     $(title).textContent=id==='miniWave'?'含离焦 · PV '+(hi-lo).toPrecision(3)+' λ':'光瞳振幅 · 峰值 '+hi.toFixed(3);
@@ -2143,7 +2315,7 @@ function markChanged(){
    if(id!==previewId)return;
    $('previewError').textContent=e.message;$('previewError').hidden=false;
    $('resources').textContent='';
-   for(const k of ['miniMask','miniSource','miniWave','miniAmp'])$(k).width=1;
+   for(const k of ['miniMask','miniSource','miniWave','miniAmp']){$(k).width=1;if($(k+'Scale'))$(k+'Scale').hidden=true;}
    $('sourceCount').textContent='光源';
   }
  },170);
@@ -2309,14 +2481,14 @@ $('stop').onclick=async()=>{
  try{await json('/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}
  catch(e){$('stop').disabled=false;alertError(e)}
 };
-async function run(){
+async function run(incremental=false){
  if(busy)return;
- $('importSettings').disabled=true;
+ $('update').disabled=true;$('importSettings').disabled=true;
  $('err').hidden=true;busy=true;changed=false;$('run').disabled=true;
  $('status').className='busy';$('status').textContent='计算中';
  for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled','true');
  try{
-  await json('/run',postBody());
+  await json(incremental?'/update':'/run',postBody());
   $('run').hidden=true;$('stop').hidden=false;$('stop').disabled=false;
   while(true){
    await new Promise(r=>setTimeout(r,200));
@@ -2324,11 +2496,14 @@ async function run(){
    if(s.state==='cancelled'){$('status').textContent='仿真已中止';break}
    if(s.state==='error')throw Error(s.message);
    if(s.state==='done'){
+    const keep=incremental&&result&&s.settings.N===result.settings.N&&s.settings.Ns===result.settings.Ns&&s.z.length===result.z.length;
+    const summary=$('updateSummary');
+    summary.textContent=incremental?(s.changes.length?'已修改 '+s.changes.join('、')+' · 更新 '+s.stages.join(' → '):'参数未变化，沿用上次结果'):'';
     result=s;updateMetrics(stage);
     const p=s.settings;
     $('stats').textContent=choices.imaging[p.imaging]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
-    $('z').max=s.z.length-1;$('z').value=Math.floor(s.z.length/2);
-    $('plots').hidden=false;center();await render();
+    $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
+    $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
    }
    if(!$('stop').disabled)$('status').textContent=s.stage;$('bar').style.width=100*s.fraction+'%';
@@ -2336,7 +2511,7 @@ async function run(){
  }catch(e){alertError(e);$('status').textContent=result?'保留上次结果':'计算失败'}
  finally{
   $('stop').hidden=true;$('run').hidden=false;
-  busy=false;$('importSettings').disabled=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
+  busy=false;$('update').disabled=!result;$('importSettings').disabled=false;$('run').disabled=false;$('bar').style.width='0';$('status').className='';
   for(const link of ['export','mat','txt','allTxt','saveZip','saveMat'])$(link).setAttribute('aria-disabled',String(!result));
  }
 }
@@ -2371,7 +2546,8 @@ function heat(canvas,values,w,h,lo,hi,src){
  }
 }
 function mini(id,arr,src){
- const v=arr.flat();heat($(id),v,arr.length,arr.length,0,src?limits(v)[1]:1,src);
+ const v=arr.flat(),hi=src?limits(v)[1]:1;
+ heat($(id),v,arr.length,arr.length,0,hi,src);previewScale($(id),0,hi,src?'权重':'振幅');
 }
 function chartCanvas(canvas){
  const w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
@@ -2511,7 +2687,7 @@ $('plan').onclick=e=>{
  $('y').value=Math.floor(axis().n*e.offsetY/$('plan').clientHeight);render();
 };
 $('x').oninput=$('y').oninput=$('z').oninput=$('metric').onchange=render;
-$('run').onclick=run;
+$('run').onclick=()=>run();$('update').onclick=()=>run(true);
 $('viewMode').onchange=window.onresize=drawCharts;
 json('/defaults').then(d=>{presets=d;buildControls();setForm(d.initial);choose(5);run()}).catch(alertError);
 </script>
@@ -2527,9 +2703,9 @@ def arrows(data):
     return np.column_stack((x, y, data["jx"][y, x], data["jy"][y, x])).tolist()
 
 
-def preview(p):
-    data, *_ = source_fields(p)
-    _, mask = make_mask(p)
+def preview(p, previous=None):
+    old, cached = previous or (None, {})
+    out = cached.copy()
 
     def small(a):
         if len(a) <= 192:
@@ -2540,36 +2716,41 @@ def preview(p):
             np.maximum.reduceat(a, idx, axis=0), idx, axis=1
         ).tolist()
 
-    u, v = np.meshgrid(*([normalized_centers(101)] * 2))
-    disk = np.hypot(u, v) <= 1
-    fc = p.NA / p.wavelength
-    _, _, _, fringe, imported, focus, amplitude = objective(
-        p, u[disk] * fc, v[disk] * fc
-    )
-    wave = fringe + imported + focus
+    plan = optical_changes(old, p)
+    if plan["source"]:
+        data, *_ = source_fields(p)
+        out.update(
+            source=small(data["source"]),
+            arrows=arrows(data),
+            ns=len(data["source"]),
+            count=int(np.count_nonzero(data["source"])),
+        )
+    if plan["mask"]:
+        out["mask"] = small(make_mask(p)[1])
+    if plan["objective"]:
+        u, v = np.meshgrid(*([normalized_centers(101)] * 2))
+        disk = np.hypot(u, v) <= 1
+        fc = p.NA / p.wavelength
+        _, _, _, fringe, imported, focus, amplitude = objective(
+            p, u[disk] * fc, v[disk] * fc
+        )
+        wave = fringe + imported + focus
 
-    def pupil_map(values):
-        image = np.zeros_like(u)
-        image[disk] = values
-        return image.tolist()
+        def pupil_map(values):
+            image = np.zeros_like(u)
+            image[disk] = values
+            return image.tolist()
 
+        out.update(
+            wave=pupil_map(wave),
+            wave_range=[float(wave.min()), float(wave.max())],
+            amplitude=pupil_map(amplitude),
+        )
     slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
     # Cell faces omit the air sweep. Workspace is additional.
     volume_mib = p.N**2 * (49 * slices + 41 * (slices + 1)) / 1024**2
-    return {
-        "source": small(data["source"]),
-        "mask": small(mask),
-        "wave": pupil_map(wave),
-        "wave_range": [float(wave.min()), float(wave.max())],
-        "amplitude": pupil_map(amplitude),
-        "slices": slices,
-        "volume_mib": volume_mib,
-        "films": p.films,
-        "target": p.m,
-        "arrows": arrows(data),
-        "ns": len(data["source"]),
-        "count": int(np.count_nonzero(data["source"])),
-    }
+    out.update(slices=slices, volume_mib=volume_mib, films=p.films, target=p.m)
+    return out
 
 
 def parse_settings(obj):
@@ -2628,23 +2809,24 @@ class Experiment:
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.result = None
+        self.preview_cache = None
         self.status = {"state": "idle"}
 
-    def start(self, p):
+    def start(self, p, force=False):
         p.validate()
         with self.lock:
             if self.status["state"] == "running":
                 raise ValueError("已有计算在进行")
             self.cancel.clear()
             self.status = {"state": "running", "stage": "准备", "fraction": 0}
-        threading.Thread(target=self.compute, args=(p,), daemon=True).start()
+        threading.Thread(target=self.compute, args=(p, force), daemon=True).start()
 
     def stop(self):
         with self.lock:
             if self.status["state"] == "running":
                 self.cancel.set()
 
-    def compute(self, p):
+    def compute(self, p, force=False):
         start = time.perf_counter()
 
         def progress(stage, i, n):
@@ -2655,9 +2837,35 @@ class Experiment:
 
         try:
             with np.errstate(invalid="raise", divide="raise", over="raise"):
-                data = simulate(p, progress, previous=self.result)
+                previous = None if force else self.result
+                data = simulate(p, progress, previous=previous)
+                changes = [
+                    k
+                    for k in vars(p)
+                    if previous and getattr(p, k) != getattr(previous[0], k)
+                ]
+                plan = update_plan(previous[0] if previous else None, p)
+                names = {
+                    "source": "光源",
+                    "mask": "掩膜",
+                    "objective": "物镜",
+                    "films": "膜系",
+                    "air": "空间像",
+                    "bulk": "胶内光强",
+                    "latent": "曝光",
+                    "peb": "烘烤",
+                    "rate": "速率",
+                    "arrival": "到达时间",
+                    "height": "胶厚",
+                    "profile": "轮廓测量",
+                }
+                stages = [names[k] for k in plan if plan[k]]
+                if not stages and changes:
+                    stages = ["仅保存未启用参数"]
             status = {
                 "state": "done",
+                "changes": changes,
+                "stages": stages,
                 "elapsed": round(time.perf_counter() - start, 3),
                 "sources": int(np.count_nonzero(data["source"])),
                 "arrows": arrows(data),
@@ -2728,7 +2936,8 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    url.path not in ("/run", "/preview", "/stop", "/settings")
+                    url.path
+                    not in ("/run", "/update", "/preview", "/stop", "/settings")
                     or not 0 < size <= 512 * 1024**2
                     or self.headers.get_content_type() != "application/json"
                 ):
@@ -2743,8 +2952,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(parameter_file(json.loads(body)))
                 p = parse_settings(json.loads(body))
                 if url.path == "/preview":
-                    return self.reply(preview(p))
-                exp.start(p)
+                    maps = preview(p, exp.preview_cache)
+                    exp.preview_cache = (p, maps)
+                    return self.reply(maps)
+                exp.start(p, force=url.path == "/run")
                 return self.reply({"ok": True})
             if url.path == "/":
                 return self.send_bytes(HTML.encode(), "text/html; charset=utf-8")

@@ -22,6 +22,8 @@ switch lower(action)
         out = exportSettings(varargin{:});
     case 'importsettings'
         out = importSettings(varargin{:});
+    case 'updateplan'
+        out=updatePlan(varargin{:});
     case 'simulate'
         out = simulate(varargin{:});
     case 'fields'
@@ -233,6 +235,60 @@ assert(isnumeric(f) && isreal(f) && size(f,2)==3 && size(f,1)>=2 && ...
     f(1,2)==0 && all(f(2:end-1,3)>0), '膜系需为 [n>0, k≥0, d]，入射介质无损，内层厚度为正');
 end
 
+function keys=sourceKeys(p)
+keys={'sourceType','NA','wavelength','mag','imaging'};
+if strcmp(p.sourceType,'txt'), keys{end+1}='sourceData'; else, keys=[keys {'Ns','sigma_o'}]; end
+if strcmp(p.sourceType,'annular'), keys{end+1}='sigma_i'; end
+if strcmp(p.imaging,'vector')
+    keys=[keys {'ez_mode','polarization'}];
+    if strcmp(p.polarization,'linear'), keys{end+1}='pol_deg'; end
+end
+end
+
+function keys=maskKeys(p)
+keys={'N','dx','mag','maskType','invert'};
+if strcmp(p.maskType,'txt'), keys{end+1}='maskData'; return; end
+keys=[keys {'offsetX','offsetY','rotation'}];
+switch p.maskType
+    case 'denseLines', keys=[keys {'cd','length','pitch','periods'}];
+    case 'isolatedLine', keys=[keys {'cd','length','pitch'}];
+    case 'denseHoles', keys=[keys {'holeX','holeY','ellipse','pitch','pitchX','countX','periods'}];
+    case 'isolatedHole', keys=[keys {'holeX','holeY','ellipse'}];
+    case 'custom', keys{end+1}='rectangles';
+end
+end
+
+function keys=objectiveKeys(p)
+keys={'wavelength','NA','mag','imaging','zernike','waveData','defocus','waveRotation'};
+if strcmp(p.imaging,'vector'), keys{end+1}='ez_mode'; end
+end
+
+function plan=updatePlan(old,p)
+% A changed input invalidates the current module and its descendants only.
+changed=@(keys) isempty(old) || any(cellfun(@(k) ~isfield(old,k) || ~isequal(old.(k),p.(k)),keys));
+plan.source=changed(sourceKeys(p));
+plan.mask=changed(maskKeys(p));
+plan.objective=changed(objectiveKeys(p)) || old.films(1,1)~=p.films(1,1);
+depth=changed({'dz'}) || old.films(old.m,3)~=p.films(p.m,3);
+plan.films=changed({'films','m','NA','N','dx','wavelength','imaging'});
+plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense'});
+plan.bulk=plan.air || plan.films;
+plan.latent=plan.bulk || changed({'dose','C'});
+plan.peb=plan.latent || changed({'diffusion'});
+keys={'model','exponent'};
+if strcmp(p.model,'ENHANCED MACK')
+    keys=[keys {'r_base','k_enh','k_inh','inhibition'}];
+else
+    keys=[keys {'r_min','r_max','threshold'}];
+    if ~strcmp(p.model,'MACK'), keys{end+1}='notch'; end
+    if strcmp(p.model,'ENHANCED NORCH'), keys{end+1}='S'; end
+end
+plan.rate=plan.peb || changed(keys);
+plan.arrival=plan.rate || changed({'fullDevelopment','useMex'}) || (~p.fullDevelopment && changed({'seconds'}));
+plan.height=plan.arrival || changed({'seconds'});
+plan.profile=plan.height || changed({'cd_low_pct','cd_high_pct','angle_pct'});
+end
+
 function r = simulate(p, previous, progress)
 if ~isfield(p,'imaging'), p.imaging='vector'; end
 if ~isfield(p,'ez_mode'), p.ez_mode='A'; end
@@ -241,24 +297,30 @@ if nargin<3, progress = @(text,percent) []; end
 start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
-optical = {'N','Ns','dx','dz','wavelength','NA','mag','sigma_i','sigma_o', ...
-    'imaging','ez_mode','defocus','waveRotation','pol_deg','pitch','length','periods','films','m','dense','zernike','waveData', ...
-    'sourceType','sourceData','polarization','maskType','cd','holeX','holeY','pitchX', ...
-    'countX','offsetX','offsetY','rotation','ellipse','invert','rectangles','maskData'};
-exposure = [optical {'dose','C'}];
-bake = [exposure {'diffusion'}];
-kinetics = [bake {'model','r_base','k_enh','k_inh','inhibition','r_max','r_min','threshold','exponent','notch','S','useMex'}];
 old = [];
 if ~isempty(previous) && isfield(previous,'z_edges')
     old = previous.params;
     if ~isfield(old,'imaging'), old.imaging='vector'; end
     if ~isfield(old,'ez_mode'), old.ez_mode='A'; end
 end
-reuse = @(keys) ~isempty(old) && all(cellfun(@(k) isequal(old.(k),p.(k)),keys));
-if reuse(optical)
+plan=updatePlan(old,p);
+limit=Inf;
+if ~p.fullDevelopment, limit=p.seconds; end
+if ~isfield(previous,'timeLimit') || previous.timeLimit~=limit
+    plan.arrival=true; plan.height=true; plan.profile=true;
+end
+if ~plan.height
+    r=previous; r.params=p; r.elapsed=toc(start);
+    r.timing=struct('optics',0,'development',0,'total',r.elapsed);
+    if plan.profile, r.updateStage='轮廓测量'; else, r.updateStage='无需计算'; end
+    return
+end
+volumes={'bulk','latent','peb','rate','arrival','remaining'};
+first=find([plan.bulk plan.latent plan.peb plan.rate plan.arrival plan.height],1);
+if ~plan.bulk
     r = previous;
     r.z=linspace(0,r.z_edges(end),2*numel(r.z)+1);
-    for name={'bulk','latent','peb','rate','arrival','remaining'}
+    for name=volumes(first-1)
         key=name{1};
         a=zeros(p.N,p.N,numel(r.z),'like',r.(key));
         a(:,:,1:2:end)=r.([key '_edges']);
@@ -266,27 +328,26 @@ if reuse(optical)
         r.(key)=a;
     end
 else
-    r = imageFields(p,progress);
-    r.air3d=r.air3d(:,:,2:2:end);
+    reuseAir=~plan.air;
+    r = imageFields(p,progress,previous,plan);
+    if ~reuseAir, r.air3d=r.air3d(:,:,2:2:end); end
     r.air_defocus=r.air_defocus(2:2:end);
 end
 opticsTime = toc(start);
-if ~reuse(exposure)
+if plan.latent
     progress('曝光潜像',0.70);
     r.latent = exp(-p.C*p.dose*r.bulk);
 end
-if ~reuse(bake)
+if plan.peb
     progress('曝光后烘烤',0.73);
     r.peb = diffuse(r.latent, p.diffusion./[p.dx p.dx r.z(2)]);
 end
 beforeDevelop = toc(start);
-if ~reuse(kinetics)
+if plan.rate
     r.rate = rateModel(r.peb,p);
     assert(all(isfinite(r.rate(:))) && min(r.rate(:))>0,'显影速率必须为正且有限');
 end
-limit = Inf;
-if ~p.fullDevelopment, limit=p.seconds; end
-computeTime = ~reuse(kinetics) || ~isfield(r,'timeLimit') || r.timeLimit~=limit;
+computeTime=plan.arrival;
 if computeTime
     spacing = [p.dx p.dx r.z(2)];
     % Identical speed profiles and the planar seed give identical arrivals.
@@ -312,13 +373,13 @@ if computeTime
     end
 end
 r.timeLimit = limit;
-if computeTime || old.seconds~=p.seconds
+if plan.height
     progress('显影轮廓',0.98);
     r.remaining = r.arrival>p.seconds;
     r.height = heightProfile(r.arrival,r.remaining,r.z,p.seconds);
     % Trial values beyond the stop time serve only for front interpolation.
     if isfinite(limit), r.arrival(r.remaining) = Inf; end
-    if ~isequal(size(r.arrival),size(r.rate))
+    if computeTime && ~isequal(size(r.arrival),size(r.rate))
         copies=size(r.rate)./size(r.arrival);
         r.arrival=repmat(r.arrival,copies);
         r.remaining=repmat(r.remaining,copies);
@@ -328,11 +389,14 @@ end
 % Only cell centers belong to the displayed resist volume.
 r.z_edges=r.z(1:2:end);
 r.z=r.z(2:2:end);
-for name={'bulk','latent','peb','rate','arrival','remaining'}
+for name=volumes(max(1,first-1):end)
     key=name{1};
     r.([key '_edges'])=r.(key)(:,:,1:2:end);
     r.(key)=r.(key)(:,:,2:2:end);
 end
+stagesUpdated={'成像','曝光','烘烤','显影速率','到达时间','胶厚'};
+r.updateStage=stagesUpdated{first};
+if first==1 && ~plan.air, r.updateStage='胶内光强'; end
 r.params = p;
 r.timing = struct('optics',opticsTime,'development',toc(start)-beforeDevelop,'total',toc(start));
 r.elapsed=r.timing.total;
@@ -644,8 +708,12 @@ pupil = apodization.*exp(2i*pi*(defocus+wave));
 end
 
 function [obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis(p,fx,fy)
-w=p.wavelength; n0=p.films(1,1);
 [obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy);
+[fs,fp]=filmBasis(p,fx,fy);
+end
+
+function [fs,fp]=filmBasis(p,fx,fy)
+w=p.wavelength; n0=p.films(1,1);
 angle = asin(w*hypot(fx,fy)/n0);
 % Scalar boundary conditions give the TE response. fp only preserves the export layout.
 fs = E_trans_coeff_eff('s',angle,p.films,w);
@@ -665,7 +733,7 @@ ci=sqrt(max(0,1-((p.wavelength*fx/p.films(1,1)).^2+(p.wavelength*fy/p.films(1,1)
 phase=exp((2i*pi*p.films(1,1)/p.wavelength)*(1-ci)*z);
 end
 
-function r = orderImage(p,r,progress,uniform)
+function r = orderImage(p,r,progress,uniform,reuseAir)
 % The source shifts every order in both pupil coordinates.
 normal=[-sind(p.rotation),cosd(p.rotation)];
 dx=p.dx/p.mag;
@@ -712,7 +780,7 @@ elseif mod(L,2)==0
     coeff(bins)=coeff(bins).*exp(-1i*pi*orders/L);
 end
 m=p.m; nz=numel(r.z);
-total=zeros(L,2*nz);
+planes=nz*(2-reuseAir); total=zeros(L,planes);
 nr=size(r.source_rays,1);
 records=cell(nr,1);
 for i=1:nr
@@ -728,20 +796,23 @@ for i=1:nr
         air=[amplitude zeros(numel(idx),2)];
         sp=air(:,1:2);
         es=filmTransfer(film(:,1),film(:,2),film(:,3),film(:,4),film(:,5),film(:,6),r.z,r.z(end));
-        fields=amplitude.*[focusSweep(p,fx,fy,r.z) es];
+        if reuseAir, fields=amplitude.*es; else, fields=amplitude.*[focusSweep(p,fx,fy,r.z) es]; end
     else
         field=rotateRays(obj,ray(4:6),true).*amplitude;
         air=rotateRays(img,field,false);
         phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
         sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
         bulk=lineBulk(phi,sp,film,r.z,r.z(end));
-        sweep=reshape(air,[],1,3).*focusSweep(p,fx,fy,r.z);
-        fields=cat(2,sweep,reshape(bulk,[],nz,3));
+        fields=reshape(bulk,[],nz,3);
+        if ~reuseAir
+            sweep=reshape(air,[],1,3).*focusSweep(p,fx,fy,r.z);
+            fields=cat(2,sweep,fields);
+        end
     end
     channels=size(fields,3);
     batch=max(1,floor(500000/L));
-    for start=1:batch:2*nz
-        b=start:min(2*nz,start+batch-1);
+    for start=1:batch:planes
+        b=start:min(planes,start+batch-1);
         freq=complex(zeros(L,channels*numel(b)));
         freq(idx,:)=reshape(fields(:,b,:),numel(idx),[]);
         if holes
@@ -773,15 +844,17 @@ if ~holes && ~all(normal)
     if normal(1), out=permute(out,[2 1 3]); end
 else
     ex=exp(phase*delta(active,1).'); ey=exp(phase*delta(active,2).');
-    out=zeros(p.N,p.N,2*nz);
-    for h=1:2*nz
+    out=zeros(p.N,p.N,planes);
+    for h=1:planes
         out(:,:,h)=real((ey.*modes(:,h).')*ex.');
     end
 end
 r.fft_size=max(nx,ny); r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
-r.air3d=r.air_scale*max(out(:,:,1:nz),0);
-r.air=r.air3d(:,:,1);
-r.bulk=r.bulk_scale*max(out(:,:,nz+1:end),0);
+if ~reuseAir
+    r.air3d=r.air_scale*max(out(:,:,1:nz),0);
+    r.air=r.air3d(:,:,1);
+end
+r.bulk=r.bulk_scale*max(out(:,:,end-nz+1:end),0);
 end
 
 function bulk=lineBulk(phi,sp,f,z,d)
@@ -810,26 +883,39 @@ for j=1:3
 end
 end
 
-function r = imageFields(p,progress)
+function r = imageFields(p,progress,previous,plan)
+reuseSource=~plan.source; reuseMask=~plan.mask; reuseAir=~plan.air;
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
 r.z = linspace(0,d,2*max(2,ceil(d/p.dz))+1);
 r.air_defocus=p.defocus+r.z;
 r.x = cellCenters(N)*p.dx;
 xm = r.x/p.mag;
-r.mask = makeMask(p);
-illum = illumination(p);
-r.source = illum.weights; r.jones = illum.jones; r.jones_ill=illum.jones_ill;
-r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
-sx=illum.sx; sy=illum.sy; js=illum.js;
-weight = r.source(r.source>0);
-r.y=r.x; r.mask_axis=xm; r.source_axis=illum.axis;
-modes=numel(sx)/numel(weight);
-weight=repelem(weight,modes,1)/modes;
-r.source_rays=[sx sy weight js];
+r.y=r.x; r.mask_axis=xm;
+if reuseAir, r.air=previous.air; r.air3d=previous.air3d; end
+if reuseMask, r.mask=previous.mask; else, r.mask=makeMask(p); end
+if reuseSource
+    for key={'source','jones','jones_ill','jx','jy','jz','source_axis','source_rays'}
+        r.(key{1})=previous.(key{1});
+    end
+    sx=r.source_rays(:,1); sy=r.source_rays(:,2); weight=r.source_rays(:,3);
+    js=r.source_rays(:,4:6); modes=numel(sx)/nnz(r.source);
+else
+    illum = illumination(p);
+    r.source = illum.weights; r.jones = illum.jones; r.jones_ill=illum.jones_ill;
+    r.jx = illum.jx; r.jy = illum.jy; r.jz = illum.jz;
+    sx=illum.sx; sy=illum.sy; js=illum.js;
+    weight = r.source(r.source>0);
+    r.source_axis=illum.axis;
+    modes=numel(sx)/numel(weight);
+    weight=repelem(weight,modes,1)/modes;
+    r.source_rays=[sx sy weight js];
+end
 isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
 % Diagnostic of the displayed raster, independent of the diffraction orders.
-if isLine && mod(p.rotation,90)==0
+if reuseMask
+    r.mask_spectrum=previous.mask_spectrum;
+elseif isLine && mod(p.rotation,90)==0
     r.mask_spectrum=zeros(N);
     if mod(p.rotation,180)==0
         r.mask_spectrum(:,floor(N/2)+1)=N*fftshift(fft(r.mask(:,1)));
@@ -844,7 +930,22 @@ r.frequency = centeredBins(N)/(N*p.dx);
 ap = hypot(ix,iy)/(N*p.dx)<=p.NA/w;
 ix = ix(ap); iy = iy(ap);
 fx = ix/(N*p.dx); fy = iy/(N*p.dx);
-[obj,img,pupil,fs,fp,zernike,imported,defocus,apodization]=opticalBasis(p,fx,fy);
+if plan.objective || previous.params.N~=N || previous.params.dx~=p.dx
+    [obj,img,pupil,zernike,imported,defocus,apodization]=objective(p,fx,fy);
+else
+    obj=previous.jones_obj; img=previous.jones_img; pupil=previous.pupil(ap);
+    zernike=previous.wave_zernike(ap); imported=previous.wave_import(ap);
+    defocus=previous.wave_defocus(ap); apodization=previous.apodization(ap);
+end
+if plan.films
+    [fs,fp]=filmBasis(p,fx,fy);
+else
+    fs=struct('theta',previous.layer_theta,'kz',previous.layer_kz,'alpha',previous.layer_alpha,...
+        'a',previous.layer_phase,'t',previous.layer_ts,'r',previous.layer_rs,...
+        'interface_t',previous.interface_ts,'interface_r',previous.interface_rs);
+    fp=struct('t',previous.layer_tp,'r',previous.layer_rp,...
+        'interface_t',previous.interface_tp,'interface_r',previous.interface_rp);
+end
 phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
 wave=zernike+imported;
 r.wave_zernike=toGrid(ap,zernike);
@@ -872,7 +973,7 @@ isLattice=strcmp(p.maskType,'denseHoles') && p.countX==0 && p.periods==0 && ...
     max(p.pitch,p.pitchX)<=N*p.dx/p.mag;
 uniform=~(isLine || isLattice) && all(r.mask(:)==r.mask(1));
 if isLine || isLattice || uniform
-    r=orderImage(p,r,progress,uniform);
+    r=orderImage(p,r,progress,uniform,reuseAir);
     return
 end
 % Reuse 1D FFTs whenever the sampled mask actually has rank one.
@@ -899,8 +1000,8 @@ fftIdx = 1+mod(iy,L)+L*mod(ix,L);
 rows = 1+mod(iy,N); cols = 1+mod(ix,N);
 nz = numel(r.z);
 batch = max(1,floor(500000/L^2));
-focus=focusSweep(p,fx,fy,r.z);
-air = zeros(L,L,nz); bulk = zeros(L,L,nz);
+if ~reuseAir, focus=focusSweep(p,fx,fy,r.z); air=zeros(L,L,nz); end
+bulk = zeros(L,L,nz);
 for i = 1:numel(sx)
     if modes==2 && mod(i,2)==0
         spec=previousSpec;
@@ -916,7 +1017,7 @@ for i = 1:numel(sx)
         amplitude=pupil.*spec;
         for start=1:batch:nz
             b=start:min(nz,start+batch-1);
-            air(:,:,b)=air(:,:,b)+intensity(amplitude.*focus(:,b),fftIdx,L,numel(b));
+            if ~reuseAir, air(:,:,b)=air(:,:,b)+intensity(amplitude.*focus(:,b),fftIdx,L,numel(b)); end
             bulk(:,:,b)=bulk(:,:,b)+intensity(amplitude.*es(:,b),fftIdx,L,numel(b));
         end
     else
@@ -926,8 +1027,10 @@ for i = 1:numel(sx)
         pp = -c.*field(:,1)-sn.*field(:,2);
         for start = 1:batch:nz
             b = start:min(nz,start+batch-1);
-            swept=reshape(reshape(projected,[],1,3).*focus(:,b),[],3*numel(b));
-            air(:,:,b)=air(:,:,b)+intensity(swept,fftIdx,L,numel(b));
+            if ~reuseAir
+                swept=reshape(reshape(projected,[],1,3).*focus(:,b),[],3*numel(b));
+                air(:,:,b)=air(:,:,b)+intensity(swept,fftIdx,L,numel(b));
+            end
             sField = es(:,b).*ps;
             radial = er(:,b).*pp;
             fields = [-sn.*sField+c.*radial c.*sField+sn.*radial ez(:,b).*pp];
@@ -940,8 +1043,10 @@ for i = 1:numel(sx)
 end
 scale = (L/N)^4;
 r.fft_size=L; r.air_scale=n0; r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
-r.air3d = r.air_scale*scale*interpolateIntensity(air,N);
-r.air = r.air3d(:,:,1);
+if ~reuseAir
+    r.air3d = r.air_scale*scale*interpolateIntensity(air,N);
+    r.air = r.air3d(:,:,1);
+end
 r.bulk = r.bulk_scale*scale*interpolateIntensity(bulk,N);
 end
 
@@ -1556,8 +1661,8 @@ maskInfo = label(page,[0 .54 1 .18],maskFile,9,muted);
 % Two small, live previews on both design pages.
 thumb = cell(2,2);
 for k=1:2
-    y0 = .035; ht = .241;
-    if k==2, ht=.17; end
+    y0 = .067; ht = .209;
+    if k==2, ht=.138; end
     thumb{k,1}=axes('Parent',pages{k},'Units','normalized','Position',[.022 y0 .436 ht]);
     thumb{k,2}=axes('Parent',pages{k},'Units','normalized','Position',[.54 y0 .436 ht]);
 end
@@ -1583,8 +1688,8 @@ zTable=uitable('Parent',page,'Units','normalized','Position',[0 .01 .60 .43], ..
 control(page,'pushbutton',[0 .52 .6 .075],'导入像差 TXT', 'Callback',@(~,~) waveFile(true));
 control(page,'pushbutton',[.62 .52 .38 .075],'移除方阵','Callback',@(~,~) waveFile(false));
 waveInfo=label(page,[0 .453 1 .059],'方阵 / waves · 叠加 Z1–Z37',9,muted);
-waveAx=axes('Parent',page,'Units','normalized','Position',[.63 .23 .36 .16],'Tag','previewWave');
-ampAx=axes('Parent',page,'Units','normalized','Position',[.63 .01 .36 .16],'Tag','previewAmp');
+waveAx=axes('Parent',page,'Units','normalized','Position',[.63 .281 .36 .109],'Tag','previewWave');
+ampAx=axes('Parent',page,'Units','normalized','Position',[.63 .061 .36 .109],'Tag','previewAmp');
 
 % Wafer: avoid mixing mask coordinates and image-side sampling.
 page=pages{4};
@@ -1601,7 +1706,7 @@ films = uitable('Parent',page,'Units','normalized','Position',[0 .268 .71 .22], 
     'ColumnWidth',{49 49 65},'CellEditCallback',@dirty,'Tag','films');
 stackPanel=uipanel('Parent',page,'Units','normalized','Position',[.72 .268 .28 .22], ...
     'BorderType','none','BackgroundColor','white');
-stackAx=axes('Parent',stackPanel,'Units','normalized','Position',[0 0 1 1],'Tag','filmStack');
+stackAx=axes('Parent',stackPanel,'Units','normalized','Position',[0 .24 1 .76],'Tag','filmStack');
 addFilm=control(page,'pushbutton',[0 .184 .48 .07],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
 delFilm=control(page,'pushbutton',[.52 .184 .48 .07],'移除底层膜','Callback',@(~,~) editFilm(-1));
 fieldBox(page,'cd_low_pct','CD 高度下限 / %',0,.773);
@@ -1626,11 +1731,14 @@ fieldBox(page,'seconds','显影时间  / s',0,.037);
 useMex = control(page,'checkbox',[.52 .037 .48 .079],'优先使用 MEX','Value',1,'Callback',@dirty);
 fullDev=control(panel,'checkbox',[.047 .102 .91 .05],'计算全胶到达时间场','Value',0, ...
     'Tag','fullDevelopment','Callback',@dirty);
-stopButton=control(panel,'pushbutton',[.38 .022 .24 .066],'中止仿真', ...
+updateNames={};
+updateButton=control(panel,'pushbutton',[.287 .022 .18 .066],'更新','Tag','update', ...
+    'Callback',@(~,~) runModel(true),'Enable','off','ForegroundColor',blue,'BackgroundColor',pale);
+stopButton=control(panel,'pushbutton',[.477 .022 .208 .066],'中止仿真', ...
     'Tag','stop','Enable','off','Callback',@stopModel,'ForegroundColor',[.75 .18 .1]);
-control(panel,'pushbutton',[.04 .022 .33 .066],'运行模拟','FontWeight','bold', ...
-    'BackgroundColor',blue,'ForegroundColor','white','Callback',@runModel,'Tag','run');
-saveButton = control(panel,'pushbutton',[.63 .022 .33 .066],'导出 MAT', ...
+control(panel,'pushbutton',[.04 .022 .237 .066],'全量运行','FontWeight','bold', ...
+    'BackgroundColor',blue,'ForegroundColor','white','Callback',@(~,~) runModel(false),'Tag','run');
+saveButton = control(panel,'pushbutton',[.695 .022 .265 .066],'导出 MAT', ...
     'Callback',@saveResult,'Enable','off');
 
 control(fig,'text',[.309 .921 .19 .051],'Litho Lab','FontSize',18, ...
@@ -1800,6 +1908,40 @@ restorePlotTarget(fig,priorFigure);
         waferPage(); dirty();
     end
 
+    function changed=previewChanged(ax,cfg,keys)
+        sig=cellfun(@(k) cfg.(k),keys,'UniformOutput',false);
+        changed=~isequal(getappdata(ax,'previewInputs'),sig);
+        if changed
+            setappdata(ax,'previewInputs',sig);
+            strip=getappdata(ax,'scaleStrip');
+            if ~isempty(strip) && isgraphics(strip), cla(strip); end
+        end
+    end
+
+    function previewScale(ax,range,map)
+        % A separate true-colour strip avoids resizing the image on each edit.
+        strip=getappdata(ax,'scaleStrip');
+        if isempty(strip) || ~isgraphics(strip)
+            pos=get(ax,'Position');
+            gap=.022; ht=.012;
+            if isequal(ax,stackAx), gap=.085; ht=.055; end
+            strip=axes('Parent',get(ax,'Parent'),'Units','normalized',...
+                'Position',[pos(1) pos(2)-gap pos(3) ht],'Tag','previewColorbar');
+            setappdata(ax,'scaleStrip',strip);
+        end
+        if range(1)==range(2)
+            if range(1)==0, range=[-1 1]; else, range=sort([0 range(1)]); end
+        end
+        set(ax,'CLim',range);
+        image(strip,reshape(map,1,[],3)); axis(strip,'off');
+        set(strip,'Tag','previewColorbar');
+        for jj=1:2
+            align={'left','right'};
+            text(strip,jj-1,-.15,sprintf('%.3g',range(jj)),'Units','normalized',...
+                'HorizontalAlignment',align{jj},'VerticalAlignment','top','FontSize',7,'Color',muted);
+        end
+    end
+
     function refreshForm()
         previousPlot=get(0,'CurrentFigure');
         config=readForm();
@@ -1836,13 +1978,19 @@ restorePlotTarget(fig,priorFigure);
         end
         updateSize(config);
         if activePage==4
-            drawStack(config);
+            if previewChanged(stackAx,config,{'films','m'}), drawStack(config); end
+            restorePlotTarget(fig,previousPlot);
             return
         elseif activePage==3
-            drawObjective(config);
+            config.incidentIndex=config.films(1,1);
+            if previewChanged(waveAx,config,[objectiveKeys(config) {'incidentIndex'}])
+                drawObjective(config);
+            end
+            restorePlotTarget(fig,previousPlot);
             return
         end
         sa=thumb{activePage,1}; ma=thumb{activePage,2};
+        if previewChanged(sa,config,sourceKeys(config))
         try
             src=illumination(config);
             imagesc(sa,src.weights); axis(sa,'image'); axis(sa,'off');
@@ -1854,16 +2002,21 @@ restorePlotTarget(fig,priorFigure);
             dx=len*src.js(ii,1); dy=len*src.js(ii,2);
             if vector && ~strcmp(config.polarization,'unpolarized'), quiver(sa,vx(ii)-dx/2,vy(ii)-dy/2,dx,dy,0,'Color',[.17 .31 .61],'LineWidth',1); end
             hold(sa,'off');
-            title(sa,sprintf('光源 · %d 点',numel(vx)),'FontSize',9);
+            previewScale(sa,[0 max(src.weights(:))],lithoMap());
+            title(sa,sprintf('权重 · %d 点',numel(vx)),'FontSize',9);
         catch
             cla(sa); axis(sa,'off'); title(sa,'请检查光源','FontSize',9);
         end
+        end
+        if previewChanged(ma,config,maskKeys(config))
         try
             mask=makeMask(config);
             imagesc(ma,mask,[0 1]); axis(ma,'image'); axis(ma,'off');
+            previewScale(ma,[0 1],lithoMap());
             title(ma,'掩膜 · 振幅','FontSize',9);
         catch
             cla(ma); axis(ma,'off'); title(ma,'请检查掩膜','FontSize',9);
+        end
         end
         restorePlotTarget(fig,previousPlot);
     end
@@ -1896,6 +2049,9 @@ restorePlotTarget(fig,priorFigure);
                 ax=axs{j}; values=maps{j};
                 img=nan(size(u)); img(disk)=values;
                 imagesc(ax,img,'AlphaData',double(disk)); axis(ax,'image'); axis(ax,'off');
+                range=[min(values) max(values)];
+                if j==2, range(1)=0; end
+                previewScale(ax,range,lithoMap());
                 title(ax,names{j},'FontSize',8);
             end
         catch
@@ -1909,6 +2065,9 @@ restorePlotTarget(fig,priorFigure);
         if isempty(n) || any(~isfinite(n) | n<=0), return; end
         t=(n-min(n))/max(eps,max(n)-min(n));
         colors=(1-t)*[.89 .94 1]+t*[.1 .32 .55];
+        ramp=linspace(0,1,256).';
+        if min(n)==max(n), ramp(:)=0; end
+        previewScale(stackAx,[min(n) max(n)],(1-ramp)*[.89 .94 1]+ramp*[.1 .32 .55]);
         d=max(0,config.films(:,3));
         edges=[0;cumsum(d)];
         total=edges(end);
@@ -2052,7 +2211,7 @@ restorePlotTarget(fig,priorFigure);
         if cancelled, error('LithoLab:cancelled','仿真已中止'); end
     end
 
-    function runModel(varargin)
+    function runModel(incremental)
         if busy, return; end
         busy = true;
         controls = findall(panel,'Type','uicontrol');
@@ -2063,6 +2222,14 @@ restorePlotTarget(fig,priorFigure);
         set(films,'ColumnEditable',false(1,3));
         try
             config = readForm();
+            prior=[]; updateNames={};
+            if nargin>0 && incremental && ~isempty(result)
+                prior=result; keys=fieldnames(config);
+                updateNames=keys(~cellfun(@(k) isequal(config.(k),result.params.(k)),keys));
+                if isempty(updateNames)
+                    set(status,'String','参数未变化，沿用上次结果'); unlockForm(); return
+                end
+            end
             showProgress('准备计算',0);
             if exist('backgroundPool','file') || exist('backgroundPool','builtin')
                 try
@@ -2075,7 +2242,7 @@ restorePlotTarget(fig,priorFigure);
                             queue=[];
                         end
                     end
-                    job=parfeval(backgroundPool,@backgroundSimulation,1,config,result,queue);
+                    job=parfeval(backgroundPool,@backgroundSimulation,1,config,prior,queue);
                     afterEach(job,@finishJob,0,'PassFuture',true);
                     return
                 catch setupError
@@ -2083,7 +2250,7 @@ restorePlotTarget(fig,priorFigure);
                     warning('LithoLab:background','后台不可用，改用前台计算。%s',setupError.message);
                 end
             end
-            next=simulate(config,result,@showProgress);
+            next=simulate(config,prior,@showProgress);
             publish(next);
         catch err
             reportFailure(err);
@@ -2121,11 +2288,14 @@ restorePlotTarget(fig,priorFigure);
         set(selector,'Value',1);
         set(selector,'String',items(:,2),'Value',selected);
         setappdata(fig,'result',result);
-        cursor = [];
+        if isempty(updateNames), cursor=[]; end
         redraw();
         if config.fullDevelopment, scope='全量'; else, scope=sprintf('限时 %.5g s',config.seconds); end
         set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %s    ·    %.3f s', ...
             config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
+        if ~isempty(updateNames)
+            set(status,'String',sprintf('已修改 %s · 从%s更新 · %.3f s',strjoin(updateNames,', '),result.updateStage,result.timing.total));
+        end
     end
 
     function reportFailure(err)
@@ -2146,7 +2316,7 @@ restorePlotTarget(fig,priorFigure);
         set(rectTable,'ColumnEditable',true(1,5));
         set(films,'ColumnEditable',true(1,3));
         busy = false;
-        if isempty(result), set(saveButton,'Enable','off'); end
+        if isempty(result), set([saveButton updateButton],'Enable','off'); end
     end
 
     function saveText(allViews)

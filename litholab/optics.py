@@ -597,15 +597,20 @@ def objective(p, fx, fy):
 
 
 def _basis(p, fx, fy):
-    n, k, d = np.asarray(p.films, float).T
-    w = p.wavelength
     obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
     phi = np.arctan2(fy, fx)
+    s, pp = _film_basis(p, fx, fy)
+    return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
+
+
+def _film_basis(p, fx, fy):
+    n, k, d = np.asarray(p.films, float).T
+    w = p.wavelength
     angle = np.arcsin(w * np.hypot(fx, fy) / n[0])
     s = film_stack("s", angle, n, k, d, w)
     # Scalar boundary conditions give the TE response. pp preserves the export layout.
     pp = s if p.imaging == "scalar" else film_stack("p", angle, n, k, d, w)
-    return obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization
+    return s, pp
 
 
 def _pupil_cosine(matrix):
@@ -625,7 +630,7 @@ def _focus_sweep(p, fx, fy, z):
     return np.exp(2j * np.pi * np.outer(z, slope))
 
 
-def _order_image(p, rays, z, progress, uniform=None):
+def _order_image(p, rays, z, progress, uniform=None, reuse_air=False):
     # Reciprocal lattice expressed in lab coordinates at mask scale.
     a = np.deg2rad(p.rotation)
     normal = np.array([-np.sin(a), np.cos(a)])
@@ -686,7 +691,7 @@ def _order_image(p, rays, z, progress, uniform=None):
         coeff[idx] *= np.exp(-1j * np.pi * axis / size)
     dims = tuple(range(-len(shape), 0))
     m = p.m - 1
-    total = np.zeros((2 * len(z), size))
+    total = np.zeros(((1 if reuse_air else 2) * len(z), size))
     records = []
     for i, (sx, sy, weight, *incident) in enumerate(rays):
         fx, fy = (np.array([[sx], [sy]]) + delta) / p.mag
@@ -709,8 +714,10 @@ def _order_image(p, rays, z, progress, uniform=None):
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
         channels = bulk.shape[1]
-        sweep = air[None, :channels] * _focus_sweep(p, fx, fy, z)[:, None, :]
-        fields = np.concatenate((sweep, bulk))
+        fields = bulk
+        if not reuse_air:
+            sweep = air[None, :channels] * _focus_sweep(p, fx, fy, z)[:, None, :]
+            fields = np.concatenate((sweep, bulk))
         batch = max(1, 500000 // size)
         for start in range(0, len(fields), batch):
             block = fields[start : start + batch]
@@ -758,7 +765,7 @@ def _order_image(p, rays, z, progress, uniform=None):
     extra = {"uniform_orders" if uniform is not None else key: np.vstack(records)}
     if holes:
         extra["cell_shape"] = shape
-    return out[: len(z)], out[len(z) :], max(shape), extra
+    return out[: -len(z)], out[-len(z) :], max(shape), extra
 
 
 def _order_fields(data, j, h, weight, z):
@@ -799,19 +806,108 @@ def normalized_centers(n):
     return (2 * np.arange(n) + 1 - n) / n
 
 
-def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
+def source_fields_used(p):
+    keys = ["source_type", "NA", "wavelength", "mag", "imaging"]
+    keys += ["source_data"] if p.source_type == "txt" else ["Ns", "sigma_o"]
+    if p.source_type == "annular":
+        keys.append("sigma_i")
+    if p.imaging == "vector":
+        keys += ["ez_mode", "polarization"]
+        if p.polarization == "linear":
+            keys.append("pol_deg")
+    return keys
+
+
+def mask_fields_used(p):
+    keys = ["N", "dx", "mag", "mask_type", "invert"]
+    if p.mask_type == "txt":
+        return keys + ["mask_data"]
+    keys += ["offset_x", "offset_y", "rotation"]
+    return (
+        keys
+        + {
+            "custom": ["rectangles"],
+            "denseLines": ["cd", "length", "pitch", "periods"],
+            "isolatedLine": ["cd", "length", "pitch"],
+            "denseHoles": [
+                "hole_x",
+                "hole_y",
+                "ellipse",
+                "pitch",
+                "pitch_x",
+                "count_x",
+                "periods",
+            ],
+            "isolatedHole": ["hole_x", "hole_y", "ellipse"],
+        }[p.mask_type]
+    )
+
+
+def objective_fields_used(p):
+    keys = [
+        "wavelength",
+        "NA",
+        "mag",
+        "imaging",
+        "zernike",
+        "wave_data",
+        "defocus",
+        "wave_rotation",
+    ]
+    return keys + ["ez_mode"] if p.imaging == "vector" else keys
+
+
+def optical_changes(old, p):
+    def changed(keys):
+        return old is None or any(getattr(old, k) != getattr(p, k) for k in keys)
+
+    source = changed(source_fields_used(p))
+    mask = changed(mask_fields_used(p))
+    objective = changed(objective_fields_used(p)) or old.films[0][0] != p.films[0][0]
+    depth = changed(["dz"]) or old.films[old.m - 1][2] != p.films[p.m - 1][2]
+    films = changed(["films", "m", "NA", "N", "dx", "wavelength", "imaging"])
+    air = source or mask or objective or depth
+    return {
+        "source": source,
+        "mask": mask,
+        "objective": objective,
+        "films": films,
+        "air": air,
+        "bulk": air or films,
+    }
+
+
+def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     """Return diagnostics and 3D intensity. dense=True uses full inverse FFTs."""
     p.validate()
-    x, mask = make_mask(p)
-    source, sx, sy, js = source_fields(p)
-    weights = source["source"]
-    # Column-major active coordinates match MATLAB find() in both archives.
-    source_order = np.lexsort(np.nonzero(weights))
-    modes = len(js) // len(source_order)
-    source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
-    ray_weight = np.repeat(weights[weights > 0] / modes, modes)
-    source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
-    js = js * np.sqrt(ray_weight[:, None])
+    old, cache = previous or (None, None)
+    changed = optical_changes(old, p)
+    reuse_mask = not changed["mask"]
+    reuse_air = not changed["air"]
+    x, mask = (cache["mask_axis"], cache["mask"]) if reuse_mask else make_mask(p)
+    if not changed["source"]:
+        source = {
+            k: cache[k] for k in ("source", "jx", "jy", "jz", "jones", "jones_ill")
+        }
+        weights = source["source"]
+        source_rays = cache["source_rays"]
+        modes = len(source_rays) // np.count_nonzero(weights)
+        # Archives use column-major order. Restore the original summation order.
+        order = np.lexsort(np.nonzero(weights))
+        rays = source_rays.reshape(-1, modes, 6)[np.argsort(order)].reshape(-1, 6)
+        sx, sy = rays[:, :2].T
+        js = rays[:, 3:] * np.sqrt(rays[:, 2:3])
+    else:
+        source, sx, sy, js = source_fields(p)
+        weights = source["source"]
+        # Column-major active coordinates match MATLAB find() in both archives.
+        source_order = np.lexsort(np.nonzero(weights))
+        modes = len(js) // len(source_order)
+        source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
+        ray_weight = np.repeat(weights[weights > 0] / modes, modes)
+        source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
+        js = js * np.sqrt(ray_weight[:, None])
+        source["jones_ill"] = np.moveaxis(source["jones_ill"][source_order], 0, -1)
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
     z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
@@ -822,9 +918,44 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     aperture = np.hypot(ix, iy) * df <= p.NA / w
     rows, cols = iy[aperture], ix[aperture]
     fx, fy = cols * df, rows * df
-    obj, img, pupil, phi, s, pp, zernike, imported, defocus, apodization = _basis(
-        p, fx, fy
-    )
+    order = np.lexsort((rows, cols))
+    phi = np.arctan2(fy, fx)
+    # The saved basis is column-major. Map it back to FFT traversal order.
+    inverse = np.argsort(order)
+    if changed["objective"] or p.N != old.N or p.dx != old.dx:
+        obj, img, pupil, zernike, imported, defocus, apodization = objective(p, fx, fy)
+    else:
+        obj, img = (
+            np.moveaxis(cache[k], -1, 0)[inverse] for k in ("jones_obj", "jones_img")
+        )
+        pupil, zernike, imported, defocus, apodization = (
+            cache[k][aperture]
+            for k in (
+                "pupil",
+                "wave_zernike",
+                "wave_import",
+                "wave_defocus",
+                "apodization",
+            )
+        )
+    if changed["films"]:
+        s, pp = _film_basis(p, fx, fy)
+    else:
+
+        def restore(pol):
+            keys = (
+                "layer_theta",
+                "layer_kz",
+                "layer_alpha",
+                "layer_phase",
+                "layer_r" + pol,
+                "layer_t" + pol,
+                "interface_r" + pol,
+                "interface_t" + pol,
+            )
+            return Stack(*(cache[k][inverse].T for k in keys))
+
+        s, pp = restore("s"), restore("p")
     line = p.length == 0 and p.mask_type in ("denseLines", "isolatedLine")
     extra = {}
     lattice = (
@@ -836,7 +967,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
     if not (line or lattice) and np.all(mask == mask[0, 0]):
         uniform = mask[0, 0]
     if line or lattice or uniform is not None:
-        air, bulk, size, extra = _order_image(p, source_rays, z, progress, uniform)
+        air, bulk, size, extra = _order_image(
+            p, source_rays, z, progress, uniform, reuse_air
+        )
     else:
         transfer = _film_transfer(
             s.theta[m],
@@ -852,8 +985,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         # |E|^2 has twice the bandwidth of E. Sum before a single interpolation.
         size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
         bulk = np.zeros((len(z), size, size))
-        air = np.zeros_like(bulk)
-        focus = _focus_sweep(p, fx, fy, z)
+        air = None if reuse_air else np.zeros_like(bulk)
+        focus = None if reuse_air else _focus_sweep(p, fx, fy, z)
         spectra = _spectra(mask, x, sx[::modes], sy[::modes], rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
         batch = max(1, 500000 // size**2)
@@ -865,6 +998,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
                 for start in range(0, len(z), batch):
                     block = slice(start, start + batch)
                     for dest, factors in ((air, focus), (bulk, transfer)):
+                        if dest is None:
+                            continue
                         field = (amplitude * factors[block])[:, None, :]
                         dest[block] += _intensity(field, rows, cols, size, N)
                 progress(i + 1, len(sx))
@@ -876,8 +1011,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
             # Bound memory of frequency and spatial arrays for large depth stacks.
             for start in range(0, len(z), batch):
                 block = slice(start, start + batch)
-                swept = projected[None] * focus[block, None, :]
-                air[block] += _intensity(swept, rows, cols, size, N)
+                if not reuse_air:
+                    swept = projected[None] * focus[block, None, :]
+                    air[block] += _intensity(swept, rows, cols, size, N)
                 xyz = np.einsum("zcpf,pf->zcf", transfer[block], sp)
                 bulk[block] += _intensity(xyz, rows, cols, size, N)
             progress(i + 1, len(sx))
@@ -887,7 +1023,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
                 a = resample(resample(a, N, axis=-1), N, axis=-2)
             return np.maximum(a, 0)
 
-        air, bulk = expand(air), expand(bulk)
+        if not reuse_air:
+            air = expand(air)
+        bulk = expand(bulk)
 
     def grid(values):
         result = np.zeros((N, N), values.dtype)
@@ -895,7 +1033,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         return result
 
     # Diagnostic spectrum of the displayed raster (independent of line orders).
-    if line and p.rotation % 90 == 0:
+    if reuse_mask:
+        display = cache["mask_spectrum"]
+    elif line and p.rotation % 90 == 0:
         display = np.zeros((N, N), complex)
         if p.rotation % 180 == 0:
             display[:, N // 2] = N * np.fft.fftshift(fft(mask[:, 0]))
@@ -903,7 +1043,6 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
             display[N // 2, :] = N * np.fft.fftshift(fft(mask[0]))
     else:
         display = np.fft.fftshift(fft2(mask))
-    order = np.lexsort((rows, cols))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
     return {
@@ -911,7 +1050,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         **extra,
         "source_axis": normalized_centers(ns),
         "source_rays": source_rays,
-        "jones_ill": np.moveaxis(source["jones_ill"][source_order], 0, -1),
+        "polarization": p.polarization,
         "mask_axis": x,
         "mask_spectrum": display,
         "y": x * p.mag,
@@ -952,8 +1091,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False):
         "tp": grid(pp.t[m]),
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
-        "air": n[0] * air[0],
-        "air3d": n[0] * air[1::2],
+        "air": cache["air"] if reuse_air else n[0] * air[0],
+        "air3d": cache["air3d"] if reuse_air else n[0] * air[1::2],
         "air_defocus": p.defocus + z[1::2],
         "bulk": bulk[1::2],
         "bulk_edges": bulk[::2],

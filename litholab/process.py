@@ -8,7 +8,7 @@ from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter
 
 if __package__:
-    from .optics import Settings, aerial_bulk
+    from .optics import Settings, aerial_bulk, optical_changes
 
 
 def development_rate(peb, p):
@@ -113,24 +113,35 @@ def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
     return remaining, np.where(found, z[-1] - surface, 0)
 
 
-PROCESS_FIELDS = {
-    "model",
-    "r_base",
-    "k_enh",
-    "k_inh",
-    "inhibition",
-    "dose",
-    "C",
-    "diffusion",
-    "r_max",
-    "r_min",
-    "threshold",
-    "exponent",
-    "notch",
-    "S",
-    "seconds",
-    "full_development",
-}
+def update_plan(old, p):
+    """Direct parameter dependencies plus propagation through the process chain."""
+    plan = optical_changes(old, p)
+
+    def changed(*keys):
+        return old is None or any(getattr(old, k) != getattr(p, k) for k in keys)
+
+    plan["latent"] = plan["bulk"] or changed("dose", "C")
+    plan["peb"] = plan["latent"] or changed("diffusion")
+    kinetics = ["model", "exponent"]
+    if p.model == "ENHANCED MACK":
+        kinetics += ["r_base", "k_enh", "k_inh", "inhibition"]
+    else:
+        kinetics += ["r_min", "r_max", "threshold"]
+        if p.model.endswith("NORCH"):
+            kinetics.append("notch")
+        if p.model == "ENHANCED NORCH":
+            kinetics.append("S")
+    plan["rate"] = plan["peb"] or changed(*kinetics)
+    plan["arrival"] = (
+        plan["rate"]
+        or changed("full_development")
+        or (not p.full_development and changed("seconds"))
+    )
+    plan["height"] = plan["arrival"] or changed("seconds")
+    plan["profile"] = plan["height"] or changed(
+        "cd_low_pct", "cd_high_pct", "angle_pct"
+    )
+    return plan
 
 
 def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
@@ -139,18 +150,25 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if p is None:
         p = Settings()
     p.validate()
-    changed = set()
     if previous is not None and "z_edges" not in previous[1]:
         previous = None
-    if previous is not None:
-        old, results = previous
-        changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
-    changed -= {"cd_low_pct", "cd_high_pct", "angle_pct"}
-    if previous is not None and not changed:
-        return dict(results, elapsed=time.perf_counter() - started)
-    if previous is None or not changed.issubset(PROCESS_FIELDS):
+    old, results = previous or (None, None)
+    plan = update_plan(old, p)
+    if not plan["height"]:
+        return dict(
+            results,
+            elapsed=time.perf_counter() - started,
+            polarization=p.polarization,
+            ez_mode=p.ez_mode,
+        )
+    if plan["bulk"]:
         stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
-        data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
+        data = aerial_bulk(
+            p,
+            lambda i, total: progress(stage, i, total),
+            dense=dense,
+            previous=previous,
+        )
     else:
         data = results.copy()
     # Interleave physical cell faces and centers on a uniform half-step mesh.
@@ -165,10 +183,10 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     def save(key, values):
         data[key], data[key + "_edges"] = values[1::2], values[::2]
 
-    if "latent" not in data or changed & {"C", "dose"}:
+    if plan["latent"]:
         progress("曝光潜像", 0, 1)
         save("latent", np.exp(-p.C * p.dose * mesh("bulk")))
-    if "peb" not in data or changed & {"C", "dose", "diffusion"}:
+    if plan["peb"]:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
         save(
@@ -180,17 +198,16 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
                 radius=np.ceil(3 * sigma).astype(int),
             ),
         )
-    if "rate" not in data or changed - {"seconds", "full_development"}:
+    if plan["rate"]:
         save("rate", development_rate(mesh("peb"), p))
     limit = None if p.full_development else p.seconds
-    rate = mesh("rate")
-    if (
-        "arrival" not in data
-        or changed - {"seconds"}
-        or (not p.full_development and "seconds" in changed)
-    ):
+    rate = mesh("rate") if limit is not None else None
+    if plan["arrival"]:
         progress("全量显影" if p.full_development else "限时显影", 0, 1)
-        save("arrival", fmm3d_develop(rate, spacing, limit))
+        save(
+            "arrival",
+            fmm3d_develop(rate if rate is not None else mesh("rate"), spacing, limit),
+        )
     remaining, data["height"] = remaining_profile(
         mesh("arrival"),
         z,
