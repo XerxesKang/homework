@@ -33,6 +33,7 @@ class Settings:
     films: tuple = ((1, 0, 0), (1.72, 0.024, 700), (1.63, 0.31, 200), (6.522, 2.705, 0))
     m: int = 2  # one-based, as in All.m
     C: float = 0.008
+    bulk_target: float = 0
     dose: float = 220
     diffusion: float = 36.2
     model: str = "ENHANCED NORCH"
@@ -135,7 +136,7 @@ class Settings:
             raise ValueError("采样、波长、倍率、掩模尺寸和显影参数必须为正")
         if min(self.length, self.periods) < 0:
             raise ValueError("线长和重复数不能为负")
-        if min(self.dose, self.C, self.diffusion, self.seconds, self.r_max) < 0 or not (
+        if min(self.bulk_target, self.dose, self.C, self.diffusion, self.seconds, self.r_max) < 0 or not (
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
@@ -884,8 +885,16 @@ def optical_changes(old, p):
         "objective": objective,
         "films": films,
         "air": air,
-        "bulk": air or films,
+        "bulk": air or films or changed(["bulk_target"]),
     }
+
+
+def peak_factor(target, peak):
+    if not target:
+        return 1.0
+    if not peak > 0 or not np.isfinite(target / peak):
+        raise ValueError("胶内峰值无法归一化，请检查光强或关闭目标峰值")
+    return target / peak
 
 
 def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
@@ -893,6 +902,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     p.validate()
     old, cache = previous or (None, None)
     changed = optical_changes(old, p)
+    if changed["bulk"] and not changed["air"] and not changed["films"]:
+        factor = peak_factor(p.bulk_target, cache["raw_bulk_peak"])
+        ratio = factor / cache["bulk_factor"]
+        return dict(cache, bulk=cache["bulk"] * ratio,
+                    bulk_edges=cache["bulk_edges"] * ratio,
+                    bulk_scale=cache["bulk_scale"] * ratio, bulk_factor=factor)
     reuse_mask = not changed["mask"]
     reuse_air = not changed["air"]
     x, mask = (cache["mask_axis"], cache["mask"]) if reuse_mask else make_mask(p)
@@ -1056,6 +1071,10 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
+    raw_peak = float(bulk[1::2].max())
+    factor = peak_factor(p.bulk_target, raw_peak)
+    if p.bulk_target:
+        bulk *= factor
     return {
         **source,
         **extra,
@@ -1077,7 +1096,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "ez_mode": p.ez_mode,
         "imaging": p.imaging,
         "air_scale": n[0],
-        "bulk_scale": abs(n[m] + 1j * k[m]),
+        "bulk_scale": abs(n[m] + 1j * k[m]) * factor,
+        "raw_bulk_peak": raw_peak,
+        "bulk_factor": factor,
         "interface_rs": s.interface_r.T[order],
         "interface_rp": pp.interface_r.T[order],
         "interface_ts": s.interface_t.T[order],

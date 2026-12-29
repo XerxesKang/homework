@@ -311,6 +311,18 @@ class Inputs(unittest.TestCase):
         )
         self.assertGreater(np.max(live["amplitude"]), 1)
 
+    def test_bulk_target(self):
+        p = Settings(N=24, Ns=5, dz=175, full_development=False)
+        q = replace(p, bulk_target=1.0137)
+        raw = simulate(p)
+        aligned = simulate(q, previous=(p, raw))
+        self.assertAlmostEqual(aligned["bulk"].max(), q.bulk_target)
+        assert_allclose(aligned["bulk_edges"], raw["bulk_edges"] * aligned["bulk_factor"])
+        assert_array_equal(raw["air"], aligned["air"])
+        assert_allclose(aligned["latent"], np.exp(-p.C * p.dose * aligned["bulk"]))
+        assert_allclose(aligned["bulk"], simulate(q)["bulk"])
+        assert_allclose(simulate(p, previous=(q, aligned))["bulk"], raw["bulk"])
+
     def test_sigma_grid(self):
         grid = Settings(source_type="circular", sigma_grid=True, sigma_o=0.6, Ns=41)
         self.assertEqual(np.count_nonzero(source_fields(grid)[0]["source"]), 1257)

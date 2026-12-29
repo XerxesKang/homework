@@ -276,6 +276,16 @@ raw=LithoLab('simulate',p);
 assert(raw.air_scale==p.films(1,1));
 near(raw.bulk_scale,hypot(p.films(p.m,1),p.films(p.m,2)),1e-12);
 near(raw.latent,exp(-p.C*p.dose*raw.bulk),1e-12);
+q=p; q.bulk_target=1.0137;
+aligned=LithoLab('simulate',q,raw);
+direct=LithoLab('simulate',q);
+near(max(aligned.bulk(:)),q.bulk_target,1e-12);
+near(aligned.bulk,direct.bulk,1e-12);
+near(aligned.air,raw.air,0);
+near(aligned.bulk_edges,raw.bulk_edges.*aligned.bulk_factor,1e-12);
+near(aligned.latent,exp(-p.C*p.dose*aligned.bulk),1e-12);
+restored=LithoLab('simulate',p,aligned);
+near(restored.bulk,raw.bulk,1e-12);
 for kind={'isolatedHole','denseLines','denseHoles'}
     p.maskType=kind{1}; r=LithoLab('simulate',p);
     q=p; q.imaging='vector'; vec=LithoLab('simulate',q);

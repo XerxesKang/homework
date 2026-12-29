@@ -69,7 +69,7 @@ p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotat
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
-p.m = 2; p.C = 0.008; p.dose = 220; p.diffusion = 36.2;
+p.m = 2; p.C = 0.008; p.dose = 220; p.bulk_target=0; p.diffusion = 36.2;
 p.model = 'ENHANCED NORCH';
 p.r_base = 1; p.k_enh = 114.6; p.k_inh = 1/0.036-1; p.inhibition = 2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
@@ -136,7 +136,7 @@ if isfield(doc.parameters,'open_frame')
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -222,7 +222,7 @@ assert(p.Ns>=1 && fix(p.Ns)==p.Ns, '光源网格 Ns 须为正整数');
 assert(p.periods >= 0 && p.length>=0 && fix(p.periods)==p.periods, '线长和周期数须非负，周期数须为整数');
 assert(min([p.dx p.dz p.mag p.pitch p.wavelength p.S p.r_min p.exponent])>0, ...
     '采样、波长、倍率、掩模尺寸及速率参数须为正');
-assert(min([p.dose p.C p.seconds p.diffusion p.r_max])>=0 && ...
+assert(min([p.bulk_target p.dose p.C p.seconds p.diffusion p.r_max])>=0 && ...
     p.notch>1 && p.threshold>0 && p.threshold<1,'请检查曝光、烘烤及显影参数');
 
 assert(p.cd_low_pct>=0 && p.cd_low_pct<p.cd_high_pct && p.cd_high_pct<=100 && ...
@@ -276,7 +276,7 @@ plan.objective=changed(objectiveKeys(p)) || old.films(1,1)~=p.films(1,1);
 depth=changed({'dz'}) || old.films(old.m,3)~=p.films(p.m,3);
 plan.films=changed({'films','m','NA','N','dx','wavelength','imaging'});
 plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense'});
-plan.bulk=plan.air || plan.films;
+plan.bulk=plan.air || plan.films || changed({'bulk_target'});
 plan.latent=plan.bulk || changed({'dose','C'});
 plan.peb=plan.latent || changed({'diffusion'});
 keys={'model','exponent'};
@@ -294,6 +294,7 @@ plan.profile=plan.height || changed({'cd_low_pct','cd_high_pct','angle_pct'});
 end
 
 function r = simulate(p, previous, progress)
+if ~isfield(p,'bulk_target'), p.bulk_target=0; end
 if ~isfield(p,'imaging'), p.imaging='vector'; end
 if ~isfield(p,'ez_mode'), p.ez_mode='A'; end
 if nargin<2, previous = []; end
@@ -321,10 +322,11 @@ if ~plan.height
 end
 volumes={'bulk','latent','peb','rate','arrival','remaining'};
 first=find([plan.bulk plan.latent plan.peb plan.rate plan.arrival plan.height],1);
-if ~plan.bulk
+rescale=plan.bulk && ~plan.air && ~plan.films && isfield(previous,'raw_bulk_peak');
+if ~plan.bulk || rescale
     r = previous;
     r.z=linspace(0,r.z_edges(end),2*numel(r.z)+1);
-    for name=volumes(first-1)
+    for name=volumes(max(1,first-1))
         key=name{1};
         a=zeros(p.N,p.N,numel(r.z),'like',r.(key));
         a(:,:,1:2:end)=r.([key '_edges']);
@@ -336,6 +338,20 @@ else
     r = imageFields(p,progress,previous,plan);
     if ~reuseAir, r.air3d=r.air3d(:,:,2:2:end); end
     r.air_defocus=r.air_defocus(2:2:end);
+end
+if plan.bulk
+    if ~rescale
+        r.raw_bulk_peak=max(max(max(r.bulk(:,:,2:2:end))));
+        r.bulk_factor=1;
+    end
+    factor=1;
+    if p.bulk_target>0
+        assert(r.raw_bulk_peak>0 && isfinite(p.bulk_target/r.raw_bulk_peak),'胶内峰值无法归一化，请检查光强或关闭目标峰值');
+        factor=p.bulk_target/r.raw_bulk_peak;
+    end
+    ratio=factor/r.bulk_factor;
+    if ratio~=1, r.bulk=r.bulk.*ratio; r.bulk_scale=r.bulk_scale*ratio; end
+    r.bulk_factor=factor;
 end
 opticsTime = toc(start);
 if plan.latent
@@ -1724,6 +1740,7 @@ fieldBox(page,'cd_high_pct','CD 高度上限 / %',1,.773);
 fieldBox(page,'angle_pct','侧壁角高度 / %',0,.636);
 fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
 fieldBox(page,'C','曝光常数  C',1,.773);
+fieldBox(page,'bulk_target','体像目标峰值 (0 关闭)',1,.636);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
 fieldBox(page,'r_max','R max  / nm·s⁻¹',0,.773);
 fieldBox(page,'r_min','R min  / nm·s⁻¹',1,.773);
@@ -1976,7 +1993,7 @@ restorePlotTarget(fig,priorFigure);
         num=get(waferMode,'Value');
         toggleFields({'N','NA','m','dx','dz'},num==1);
         show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
-        toggleFields({'dose','C','diffusion'},num==2);
+        toggleFields({'dose','C','diffusion','bulk_target'},num==2);
         toggleFields({'cd_low_pct','cd_high_pct','angle_pct'},num==4);
         show(modelBox,num==3);
         model=get(modelBox,'Value');
@@ -2375,6 +2392,9 @@ restorePlotTarget(fig,priorFigure);
             config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
         if ~isempty(updateNames)
             set(status,'String',sprintf('已修改 %s · 从%s更新 · %.3f s',strjoin(updateNames,', '),result.updateStage,result.timing.total));
+        end
+        if config.bulk_target>0
+            set(status,'String',sprintf('体像归一化 %.7g × %.7g = %.7g',result.raw_bulk_peak,result.bulk_factor,config.bulk_target));
         end
     end
 

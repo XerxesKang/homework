@@ -42,6 +42,7 @@ class Settings:
     films: tuple = ((1, 0, 0), (1.72, 0.024, 700), (1.63, 0.31, 200), (6.522, 2.705, 0))
     m: int = 2  # one-based, as in All.m
     C: float = 0.008
+    bulk_target: float = 0
     dose: float = 220
     diffusion: float = 36.2
     model: str = "ENHANCED NORCH"
@@ -144,7 +145,7 @@ class Settings:
             raise ValueError("采样、波长、倍率、掩模尺寸和显影参数必须为正")
         if min(self.length, self.periods) < 0:
             raise ValueError("线长和重复数不能为负")
-        if min(self.dose, self.C, self.diffusion, self.seconds, self.r_max) < 0 or not (
+        if min(self.bulk_target, self.dose, self.C, self.diffusion, self.seconds, self.r_max) < 0 or not (
             0 < self.threshold < 1 and self.notch > 1
         ):
             raise ValueError("检查曝光、扩散及显影参数")
@@ -893,8 +894,16 @@ def optical_changes(old, p):
         "objective": objective,
         "films": films,
         "air": air,
-        "bulk": air or films,
+        "bulk": air or films or changed(["bulk_target"]),
     }
+
+
+def peak_factor(target, peak):
+    if not target:
+        return 1.0
+    if not peak > 0 or not np.isfinite(target / peak):
+        raise ValueError("胶内峰值无法归一化，请检查光强或关闭目标峰值")
+    return target / peak
 
 
 def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
@@ -902,6 +911,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     p.validate()
     old, cache = previous or (None, None)
     changed = optical_changes(old, p)
+    if changed["bulk"] and not changed["air"] and not changed["films"]:
+        factor = peak_factor(p.bulk_target, cache["raw_bulk_peak"])
+        ratio = factor / cache["bulk_factor"]
+        return dict(cache, bulk=cache["bulk"] * ratio,
+                    bulk_edges=cache["bulk_edges"] * ratio,
+                    bulk_scale=cache["bulk_scale"] * ratio, bulk_factor=factor)
     reuse_mask = not changed["mask"]
     reuse_air = not changed["air"]
     x, mask = (cache["mask_axis"], cache["mask"]) if reuse_mask else make_mask(p)
@@ -1065,6 +1080,10 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
+    raw_peak = float(bulk[1::2].max())
+    factor = peak_factor(p.bulk_target, raw_peak)
+    if p.bulk_target:
+        bulk *= factor
     return {
         **source,
         **extra,
@@ -1086,7 +1105,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "ez_mode": p.ez_mode,
         "imaging": p.imaging,
         "air_scale": n[0],
-        "bulk_scale": abs(n[m] + 1j * k[m]),
+        "bulk_scale": abs(n[m] + 1j * k[m]) * factor,
+        "raw_bulk_peak": raw_peak,
+        "bulk_factor": factor,
         "interface_rs": s.interface_r.T[order],
         "interface_rp": pp.interface_r.T[order],
         "interface_ts": s.interface_t.T[order],
@@ -2091,7 +2112,7 @@ const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',sigma_grid:'仅在 ±σₒ 范围采样（默认 ±1）',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',bulk_target:'体像目标峰值（0 关闭）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
  imaging:{vector:'Vector SPK',sp:'Vector SP',scalar:'Abbe 标量'},
@@ -2529,7 +2550,7 @@ async function run(incremental=false){
     summary.textContent=incremental?(s.changes.length?'已修改 '+s.changes.join('、')+' · 更新 '+s.stages.join(' → '):'参数未变化，沿用上次结果'):'';
     result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=choices.imaging[modelKey(p)]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=choices.imaging[modelKey(p)]+(p.bulk_target?' · 原峰值 '+s.raw_bulk_peak.toFixed(6)+' × '+s.bulk_factor.toFixed(6):'')+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -2841,7 +2862,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
@@ -2938,6 +2959,8 @@ class Experiment:
                     stages = ["仅保存未启用参数"]
             status = {
                 "state": "done",
+                "raw_bulk_peak": data["raw_bulk_peak"],
+                "bulk_factor": data["bulk_factor"],
                 "changes": changes,
                 "stages": stages,
                 "elapsed": round(time.perf_counter() - start, 3),
@@ -2956,6 +2979,7 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
+                            "bulk_target",
                             "imaging",
                             "polarization",
                             "ez_mode",
