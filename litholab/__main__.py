@@ -112,7 +112,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"open_frame": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
     options = obj.get("matlab", {"dense": False, "use_mex": True})
@@ -226,6 +226,7 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
+                            "open_frame",
                             "imaging",
                             "polarization",
                             "ez_mode",

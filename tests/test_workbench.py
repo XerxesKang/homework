@@ -228,6 +228,18 @@ class Inputs(unittest.TestCase):
                 self.assertGreater(longitudinal, 0)
                 assert_allclose(total, result["air"], atol=1e-12)
 
+    def test_clear_reference(self):
+        p = Settings(N=32, Ns=7, dz=175, polarization="unpolarized")
+        clear = aerial_bulk(replace(p, mask_type="txt", mask_data=((1.,),)))
+        self.assertGreater(clear["air"].min(), 1)
+        for kind in ("denseLines", "isolatedHole"):
+            q = replace(p, mask_type=kind)
+            raw = aerial_bulk(q)
+            ref = aerial_bulk(replace(q, open_frame=True), previous=(q, raw))
+            assert_allclose(ref["clear_intensity"], clear["air"], atol=1e-12)
+            for key in ("air", "air3d", "bulk", "bulk_edges"):
+                assert_allclose(ref[key] * ref["clear_intensity"], raw[key], atol=1e-12)
+
     def test_scalar_abbe(self):
         for kind in ("isolatedHole", "denseLines", "denseHoles", "txt"):
             p = Settings(
