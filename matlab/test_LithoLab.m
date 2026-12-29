@@ -28,7 +28,7 @@ disp('PASS   Jones, Snell, Fresnel, absorption and energy balance');
 p.useMex = false;
 r = LithoLab('simulate',p);
 assert(isequal(r.x,((1:p.N)-(p.N+1)/2)*p.dx) && r.frequency(p.N/2+1)==0);
-assert(nnz(r.source)==16 && isequal(size(r.bulk),[96 96 35]));
+assert(nnz(r.source)==28 && isequal(size(r.bulk),[96 96 35]));
 folder=tempname;
 path=LithoLab('exportmat',r,fullfile(folder,'run'));
 saved=load(path,'data');
@@ -66,10 +66,10 @@ for model={'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'}
     assert(all(diff(curve)>0));
 end
 % Baseline from Python litholab.process.simulate(Settings()).
-near(max(r.air(:)),0.6849845679724151,1e-12);
-near(max(r.bulk(:)),0.5308690561579409,1e-12);
-near(max(r.arrival(:)),19147.198852104204,1e-5);
-near(r.z,10:20:690,0); near(r.source_axis,(-8:2:8)/9,0);
+near(max(r.air(:)),0.7067731893335658,1e-12);
+near(max(r.bulk(:)),0.5365897906342934,1e-12);
+near(max(r.arrival(:)),19127.153604395262,1e-5);
+near(r.z,10:20:690,0); near(r.source_axis,linspace(-1,1,9),0);
 near(r.air_defocus,p.defocus+r.z,0);
 q=p; q.defocus=p.defocus+r.z(end);
 shifted=LithoLab('simulate',q);
@@ -77,7 +77,7 @@ near(r.air3d(:,:,end),shifted.air,1e-11);
 near(r.latent,exp(-p.C*p.dose*r.bulk),1e-13);
 near(mean([r.peb(:);r.peb_edges(:)]),mean([r.latent(:);r.latent_edges(:)]),1e-13);
 assert(all(isfinite(r.arrival(:))));
-near(min(r.height(:)),42.83269052855735,1e-5);
+near(min(r.height(:)),66.94406394014277,1e-5);
 v = LithoLab('views',r,'bulk',[22 30 9]);
 near(v.xy,r.bulk(:,:,9),0);
 near(v.xz,squeeze(r.bulk(30,:,:)).',0);
@@ -455,7 +455,7 @@ end
 function testClearField()
 p=LithoLab('defaults'); p.maskType='txt'; p.maskData=ones(2);
 r=LithoLab('simulate',p);
-near(r.bulk(:,:,1),1.0325602860862428*ones(p.N),1e-12);
+near(r.bulk(:,:,1),1.0097895102763468*ones(p.N),1e-12);
 total=zeros(p.N);
 for i=1:size(r.source_rays,1)
     f=LithoLab('fields',r,i,1);
@@ -508,10 +508,11 @@ for n=[8 513 514]
     near(s.weights,rot90(s.weights,2),0);
     near(sum(s.weights(:)),1,1e-10);
 end
-q=p; q.Ns=8; q.sigma_grid=true; q.sigma_o=.6;
+q=p; q.Ns=8; q.sigma_grid=true; q.sigma_i=.4; q.sigma_o=.6;
+check=q; check.Ns=41; check.sourceType='circular'; circle=LithoLab('source',check); assert(nnz(circle.weights)==1257);
 for kind={'circular','annular'}
     q.sourceType=kind{1}; s=LithoLab('source',q);
-    near(s.axis(:),linspace(-.525,.525,8)',1e-12);
+    near(s.axis(:),linspace(-.6,.6,8)',1e-12);
     near(sum(s.weights(:)),1,1e-12);
 end
 q.sourceType='txt'; q.sourceData=ones(3);

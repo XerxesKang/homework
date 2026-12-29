@@ -420,11 +420,12 @@ def make_mask(p):
 
 
 def source_axis(p, ns):
-    if p.source_type != "txt" and p.sigma_grid:
-        if p.sigma_o == 0:
-            return np.zeros(1)
-        return normalized_centers(ns) * p.sigma_o
-    return normalized_centers(ns)
+    if p.source_type == "txt":
+        return normalized_centers(ns)
+    extent = p.sigma_o if p.sigma_grid else 1.0
+    if ns == 1 or (p.sigma_grid and extent == 0):
+        return np.zeros(1)
+    return extent * np.linspace(-1, 1, ns)
 
 
 def illumination(p):

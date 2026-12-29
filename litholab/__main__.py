@@ -239,7 +239,10 @@ class Experiment:
                         )
                     },
                     "Ns": len(data["source"]),
-                    "source_extent": p.sigma_o if p.sigma_grid and p.source_type != "txt" else 1,
+                    "source_step": (
+                        float(data["source_axis"][1] - data["source_axis"][0])
+                        if len(data["source_axis"]) > 1 else 0.0
+                    ),
                 },
                 "height": float(data["height"].max()),
             }

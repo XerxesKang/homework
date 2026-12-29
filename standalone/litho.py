@@ -429,11 +429,12 @@ def make_mask(p):
 
 
 def source_axis(p, ns):
-    if p.source_type != "txt" and p.sigma_grid:
-        if p.sigma_o == 0:
-            return np.zeros(1)
-        return normalized_centers(ns) * p.sigma_o
-    return normalized_centers(ns)
+    if p.source_type == "txt":
+        return normalized_centers(ns)
+    extent = p.sigma_o if p.sigma_grid else 1.0
+    if ns == 1 or (p.sigma_grid and extent == 0):
+        return np.zeros(1)
+    return extent * np.linspace(-1, 1, ns)
 
 
 def illumination(p):
@@ -2410,7 +2411,7 @@ function choose(i){
 }
 function axis(){
  const p=result.settings, key=$('metric').value;
- if(stage===0)return {n:p.Ns,step:2*p.source_extent/p.Ns,mid:(p.Ns-1)/2,unit:'σ'};
+ if(stage===0)return {n:p.Ns,step:p.source_step,mid:(p.Ns-1)/2,unit:'σ'};
  if(stage===2||stage===3){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
@@ -2967,7 +2968,10 @@ class Experiment:
                         )
                     },
                     "Ns": len(data["source"]),
-                    "source_extent": p.sigma_o if p.sigma_grid and p.source_type != "txt" else 1,
+                    "source_step": (
+                        float(data["source_axis"][1] - data["source_axis"][0])
+                        if len(data["source_axis"]) > 1 else 0.0
+                    ),
                 },
                 "height": float(data["height"].max()),
             }

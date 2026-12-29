@@ -143,7 +143,9 @@ if __name__ == "__main__":
     for ns in [41, 40, 61, 81]:
         result = audit(replace(p, Ns=ns), ns == 41)
         if ns == 41:
-            np.testing.assert_allclose(result.max(), 1.0533197283484694, rtol=1e-11)
+            np.testing.assert_allclose(result.max(), 1.052940644498248, rtol=1e-11)
+
+    audit(replace(p, sigma_grid=True))
 
     # Estimate circular source edge coverage using 32x32 subcells.
     x, y = np.meshgrid(np.arange(41) - 20, np.arange(41) - 20)

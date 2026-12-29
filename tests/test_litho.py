@@ -135,7 +135,7 @@ class Imaging(unittest.TestCase):
         p = Settings(mask_type="txt", mask_data=((1.0,),))
         r = aerial_bulk(p)
         assert_allclose(np.ptp(r["bulk"], axis=(1, 2)), 0, atol=1e-13)
-        assert_allclose(r["bulk"][0], 1.0325602860862428, atol=1e-12, rtol=0)
+        assert_allclose(r["bulk"][0], 1.0097895102763468, atol=1e-12, rtol=0)
         # Apodization preserves the normal flux of the clear-field rays.
         rays = r["uniform_orders"]
         s2 = p.wavelength**2 * np.sum(rays[:, 2:4].real ** 2, axis=1)

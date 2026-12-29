@@ -541,9 +541,12 @@ else
     ns=p.Ns;
     assert(isfinite(ns) && ns>=1 && fix(ns)==ns,'光源网格 Ns 须为正整数');
 end
-s = 2*cellCenters(ns)/ns;
-if ~strcmp(p.sourceType,'txt') && isfield(p,'sigma_grid') && p.sigma_grid
-    if p.sigma_o==0, s=0; else, s=p.sigma_o*s; end
+if strcmp(p.sourceType,'txt')
+    s=2*cellCenters(ns)/ns;
+else
+    extent=1;
+    if isfield(p,'sigma_grid') && p.sigma_grid, extent=p.sigma_o; end
+    if ns==1 || extent==0, s=0; else, s=linspace(-extent,extent,ns); end
 end
 [sx,sy] = meshgrid(s);
 rho = hypot(sx,sy);

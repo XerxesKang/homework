@@ -280,7 +280,7 @@ class Inputs(unittest.TestCase):
             p = Settings(N=33, Ns=5, dx=60, dz=300, defocus=-110, mask_type=kind)
             r = aerial_bulk(p)
             assert_allclose(r["z"], (np.arange(3) + 0.5) * 700 / 3)
-            assert_allclose(r["source_axis"], [-0.8, -0.4, 0, 0.4, 0.8])
+            assert_allclose(r["source_axis"], [-1, -0.5, 0, 0.5, 1])
             assert_array_equal(r["air_defocus"], p.defocus + r["z"])
             for i in (0, 1, -1):
                 ref = aerial_bulk(replace(p, defocus=float(p.defocus + r["z"][i])))
@@ -312,11 +312,13 @@ class Inputs(unittest.TestCase):
         self.assertGreater(np.max(live["amplitude"]), 1)
 
     def test_sigma_grid(self):
-        p = Settings(N=24, Ns=8, dz=350, sigma_o=0.6, sigma_grid=True)
+        grid = Settings(source_type="circular", sigma_grid=True, sigma_o=0.6, Ns=41)
+        self.assertEqual(np.count_nonzero(source_fields(grid)[0]["source"]), 1257)
+        p = Settings(N=24, Ns=8, dz=350, sigma_i=0.4, sigma_o=0.6, sigma_grid=True)
         for kind in ("circular", "annular"):
             q = replace(p, source_type=kind)
             r = aerial_bulk(q)
-            assert_allclose(r["source_axis"], np.linspace(-0.525, 0.525, 8))
+            assert_allclose(r["source_axis"], np.linspace(-0.6, 0.6, 8))
             self.assertAlmostEqual(r["source"].sum(), 1)
             old = replace(q, sigma_grid=False)
             replay = aerial_bulk(q, previous=(old, aerial_bulk(old)))
@@ -738,7 +740,7 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 19468)
+                self.assertEqual(reached.sum(), 18852)
                 assert_allclose(cut["height"], full["height"], atol=0.414)
             if not seconds:
                 assert_allclose(cut["height"], 700)
