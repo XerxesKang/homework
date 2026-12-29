@@ -2132,10 +2132,10 @@ restorePlotTarget(fig,priorFigure);
         cla(stackAx); axis(stackAx,'off');
         if isempty(n) || any(~isfinite(n) | n<=0), return; end
         t=(n-min(n))/max(eps,max(n)-min(n));
-        colors=(1-t)*[.89 .94 1]+t*[.1 .32 .55];
-        ramp=linspace(0,1,256).';
-        if min(n)==max(n), ramp(:)=0; end
-        previewScale(stackAx,[min(n) max(n)],(1-ramp)*[.89 .94 1]+ramp*[.1 .32 .55]);
+        ramp=lithoMap();
+        colors=ramp(1+round(255*t),:);
+        if min(n)==max(n), ramp=repmat(ramp(1,:),256,1); end
+        previewScale(stackAx,[min(n) max(n)],ramp);
         d=max(0,config.films(:,3));
         edges=[0;cumsum(d)];
         total=edges(end);
@@ -2149,7 +2149,7 @@ restorePlotTarget(fig,priorFigure);
                 'YData',edges(j)+[0 0 d(j) d(j)], ...
                 'FaceColor',colors(j,:),'EdgeColor',edge,'LineWidth',2,'Tag',sprintf('layer%d',j));
             if d(j)/total>=.18
-                color=ink; if t(j)>.55, color=[1 1 1]; end
+                color=ink; if colors(j,:)*[.299;.587;.114]<.5, color=[1 1 1]; end
                 text(stackAx,.5,edges(j)+d(j)/2,sprintf('n %.4g',n(j)),'HorizontalAlignment','center','Color',color,'FontSize',8);
             end
         end
@@ -2597,6 +2597,5 @@ end
 
 function map = lithoMap()
 % Fixed scale for all three axes, independent of the installed release.
-map = interp1(linspace(0,1,6),[10 21 52;24 60 128;23 111 162;25 168 174; ...
-    113 212 166;255 213 86]/255,linspace(0,1,256));
+map = jet(256);
 end
