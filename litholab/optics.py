@@ -569,12 +569,13 @@ def objective(p, fx, fy):
     if p.imaging == "scalar":
         obj = img = np.broadcast_to(np.eye(3), (len(fx), 3, 3))
         ci = np.sqrt(np.maximum(0, 1 - (w * np.hypot(fx, fy) / n0) ** 2))
-        apodization = np.ones_like(ci)
+        co = np.sqrt(np.maximum(0, 1 - (w * p.mag * np.hypot(fx, fy)) ** 2))
     else:
         obj = Jones_Polar_ex(fx * p.mag, fy * p.mag, w, mode=p.ez_mode)
         img = Jones_Polar_ex(fx, fy, w, n0, p.ez_mode)
         ci = _pupil_cosine(img)
-        apodization = np.sqrt(_pupil_cosine(obj) / ci)
+        co = _pupil_cosine(obj)
+    apodization = np.sqrt(co / ci)
     # Inverse-map the pupil into the unrotated aberration coordinates.
     a = np.deg2rad(p.wave_rotation % 360)
     c, sn = np.cos(a), np.sin(a)

@@ -274,7 +274,9 @@ p=LithoLab('defaults'); p.N=64; p.dz=140; p.fullDevelopment=false;
 p.imaging='scalar'; p.defocus=90;
 for kind={'isolatedHole','denseLines','denseHoles'}
     p.maskType=kind{1}; r=LithoLab('simulate',p);
-    near(abs(r.pupil(r.aperture)),ones(nnz(r.aperture),1),1e-12);
+    q=p; q.imaging='vector'; vec=LithoLab('simulate',q);
+    near(r.pupil,vec.pupil,1e-12);
+    assert(max(abs(r.pupil(:)))>1);
     q=p; q.ez_mode='B'; q.polarization='p';
     other=LithoLab('simulate',q,r);
     near(other.air3d,r.air3d,0); near(other.bulk,r.bulk,0);

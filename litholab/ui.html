@@ -251,11 +251,11 @@ const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
+ ['物镜',{mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
- imaging:{vector:'矢量模型',scalar:'Abbe 标量'},
+ imaging:{vector:'Vector SPK',sp:'Vector SP',scalar:'Abbe 标量'},
  ez_mode:{A:'A · SPK',B:'B · SP'},
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
  source_type:{annular:'环形',circular:'圆形',txt:'TXT 权重矩阵'},
@@ -426,8 +426,8 @@ function adapt(){
  const m=entry('mask_type').value,s=entry('source_type').value;
  const lines=m.endsWith('Line')||m==='denseLines',holes=m.includes('Hole'),repeat=m.startsWith('dense');
  const model=entry('model').value,enh=model==='ENHANCED MACK';
- const vector=entry('imaging').value==='vector';
- const show={polarization:vector,ez_mode:vector,r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
+ const vector=entry('imaging').value!=='scalar';
+ const show={polarization:vector,r_base:enh,k_enh:enh,k_inh:enh,inhibition:enh,r_max:!enh,r_min:!enh,
   threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat||lines,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
   offset_x:m!=='txt',offset_y:m!=='txt',lineDirection:lines,rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
@@ -436,6 +436,9 @@ function adapt(){
  const full=entry('full_development').checked;
  $('scope').textContent=full?'全量计算':'限时计算';
  $('scopeHint').textContent=full?'改变显影时间时可复用完整到达时间场。':'达到指定时间即停止传播，未到达区域显示为灰色。胶厚为前沿插值估计。';
+}
+function modelKey(p){
+ return p.imaging==='vector'&&p.ez_mode==='B'?'sp':p.imaging;
 }
 function setForm(p,sampling=false,exact=false){
  for(const k of fields){
@@ -446,6 +449,8 @@ function setForm(p,sampling=false,exact=false){
   else el.value=p[k];
  }
  if(!sampling){
+  entry('imaging').value=modelKey(p);
+  entry('imaging').dataset.mode=p.ez_mode||'A';
   buildLayers(entry("films").value);
   p.zernike.forEach((v,j)=>$('coeff'+j).value=v);
   for(const key of ['source_data','mask_data','wave_data'])entry(key).oninput();
@@ -465,6 +470,8 @@ function parameters(all=false){
   if(!all&&$('wrap_'+k)?.hidden)continue;
   p[k]=el.type==='checkbox'?el.checked:el.type==='number'?num(el):el.value;
  }
+ p.ez_mode=p.imaging==='scalar'?entry('imaging').dataset.mode:(p.imaging==='sp'?'B':'A');
+ if(p.imaging==='sp')p.imaging='vector';
  p.zernike=Array.from($('zlist').querySelectorAll('input'),num);
  return p;
 }
@@ -683,7 +690,7 @@ async function run(incremental=false){
     summary.textContent=incremental?(s.changes.length?'已修改 '+s.changes.join('、')+' · 更新 '+s.stages.join(' → '):'参数未变化，沿用上次结果'):'';
     result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=choices.imaging[p.imaging]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=choices.imaging[modelKey(p)]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -836,7 +843,7 @@ async function render(){
   const limited=!result.settings.full_development;
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
-  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，使用光瞳振幅变迹，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
   if(fits)$('hint').textContent+=' 当前 CD 区间 '+result.settings.cd_low_pct+'%–'+result.settings.cd_high_pct+'%，侧壁角高度 '+result.settings.angle_pct+'%。';
   $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;

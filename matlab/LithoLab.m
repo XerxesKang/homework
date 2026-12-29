@@ -679,12 +679,12 @@ w=p.wavelength; n0=p.films(1,1);
 if strcmp(p.imaging,'scalar')
     obj=repmat(eye(3),1,1,numel(fx)); img=obj;
     ci=sqrt(max(0,1-(w*hypot(fx,fy)/n0).^2));
-    apodization=ones(size(ci));
+    co=sqrt(max(0,1-(w*p.mag*hypot(fx,fy)).^2));
 else
     [obj,co] = Jones_Polar_ex(fx*p.mag,fy*p.mag,w,1,p.ez_mode);
     [img,ci] = Jones_Polar_ex(fx,fy,w,n0,p.ez_mode);
-    apodization=sqrt(co./ci);
 end
+apodization=sqrt(co./ci);
 % Rotate the combined wavefront by inverse-mapping pupil coordinates.
 ca=cosd(p.waveRotation); sa=sind(p.waveRotation);
 u=(ca*fx+sa*fy)*w/p.NA; v=(-sa*fx+ca*fy)*w/p.NA;
@@ -1626,8 +1626,8 @@ fieldBox(page,'sigma_i','内环  σ in',0,.563);
 fieldBox(page,'sigma_o','外环  σ out',1,.563);
 fieldBox(page,'pol_deg','偏振角  / °',0,.422);
 control(page,'pushbutton',[.52 .421 .48 .078],'导入光源 TXT','Callback',@(~,~) importFile(true));
-imagingBox=control(page,'popupmenu',[0 .332 .48 .074],{'矢量模型','Abbe 标量'}, ...
-    'Tag','imaging','Callback',@dirty);
+imagingBox=control(page,'popupmenu',[0 .332 .48 .074],{'Vector SPK','Vector SP','Abbe 标量'}, ...
+    'Tag','imaging','UserData','A','Callback',@dirty);
 sourceInfo=label(page,[.52 .332 .48 .074],sourceFile,9,muted);
 
 % Mask geometry is specified at mask scale, before projection.
@@ -1670,9 +1670,7 @@ end
 % Objective: coefficient names include radial order and azimuthal sign.
 page=pages{3};
 fieldBox(page,'mag','缩小倍率',0,.856);
-label(page,[.52 .925 .48 .052],'三处变迹模型',9,muted);
-ezBox=control(page,'popupmenu',[.52 .856 .48 .069],{'A · SPK','B · SP'}, ...
-    'Tag','ez_mode','Callback',@dirty);
+label(page,[.52 .856 .48 .12],'振幅变迹已启用',9,muted);
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
 fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
 control(page,'pushbutton',[.62 .608 .38 .065],'清零 Z1–Z37','Callback',@clearWave);
@@ -1866,9 +1864,11 @@ restorePlotTarget(fig,priorFigure);
         for ii=1:numel(keys)
             config.(keys{ii})=str2double(get(edits.(keys{ii}),'String'));
         end
-        modelsOpt={'vector','scalar'}; config.imaging=modelsOpt{get(imagingBox,'Value')};
-        modesEz='AB';
-        config.ez_mode=modesEz(get(ezBox,'Value'));
+        idx=get(imagingBox,'Value');
+        modelsOpt={'vector','vector','scalar'};
+        config.imaging=modelsOpt{idx};
+        modesEz={'A','B',get(imagingBox,'UserData')};
+        config.ez_mode=modesEz{idx};
         config.model=models{get(modelBox,'Value')};
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
@@ -1908,8 +1908,9 @@ restorePlotTarget(fig,priorFigure);
                 set(edits.(key),'String',sprintf('%.17g',cfg.(key)));
             end
             denseMode=cfg.dense;
-            set(imagingBox,'Value',find(strcmp(cfg.imaging,{'vector','scalar'})));
-            set(ezBox,'Value',find(cfg.ez_mode=='AB'));
+            idx=find(cfg.ez_mode=='AB');
+            if strcmp(cfg.imaging,'scalar'), idx=3; end
+            set(imagingBox,'Value',idx,'UserData',cfg.ez_mode);
             set(modelBox,'Value',find(strcmp(cfg.model,models)));
             set(pol,'Value',find(strcmp(cfg.polarization,polarizations)));
             set(sourceKind,'Value',find(strcmp(cfg.sourceType,sourceTypes)));
@@ -2018,7 +2019,7 @@ restorePlotTarget(fig,priorFigure);
         toggleFields({'sigma_i'},ns==2);
         vector=strcmp(config.imaging,'vector');
         toggleFields({'pol_deg'},vector && get(pol,'Value')==5);
-        if vector, set([pol ezBox],'Enable','on'); else, set([pol ezBox],'Enable','off'); end
+        if vector, set(pol,'Enable','on'); else, set(pol,'Enable','off'); end
         toggleFields({'cd','length'},kind<=2);
         toggleFields({'holeX','holeY'},kind==3 || kind==4);
         toggleFields({'periods'},kind==1 || kind==4);
@@ -2379,7 +2380,7 @@ restorePlotTarget(fig,priorFigure);
     function unlockForm()
         if ~isgraphics(fig), return; end
         set(controls,'Enable','on'); set(stopButton,'Enable','off');
-        if get(imagingBox,'Value')==2, set([pol ezBox],'Enable','off'); end
+        if get(imagingBox,'Value')==3, set(pol,'Enable','off'); end
         set(zTable,'ColumnEditable',true);
         set(rectTable,'ColumnEditable',true(1,5));
         set(films,'ColumnEditable',true(1,3));

@@ -241,7 +241,9 @@ class Inputs(unittest.TestCase):
             )
             with patch("litholab.optics.Jones_Polar_ex", side_effect=AssertionError):
                 r = simulate(p)
-            assert_allclose(abs(r["pupil"][r["aperture"]]), 1)
+            vector = aerial_bulk(replace(p, imaging="vector"))
+            assert_allclose(r["pupil"], vector["pupil"], atol=1e-12)
+            self.assertGreater(abs(r["pupil"]).max(), 1)
             alt = aerial_bulk(replace(p, polarization="p", ez_mode="B"))
             assert_array_equal(alt["air3d"], r["air3d"])
             assert_array_equal(alt["bulk"], r["bulk"])
@@ -265,7 +267,10 @@ class Inputs(unittest.TestCase):
                 vector = simulate(replace(p, imaging="vector"), previous=(p, r))
                 self.assertGreater(abs(vector["air"] - ref).max(), 1e-5)
             if kind == "txt":
-                assert_allclose(r["air3d"], 1, atol=1e-12)
+                sx, sy, weights = r["source_rays"][:, :3].T
+                rho = p.wavelength * np.hypot(sx, sy)
+                gain = np.sqrt((1 - rho**2) / (1 - (rho / p.mag) ** 2))
+                assert_allclose(r["air3d"], weights @ gain, atol=1e-12)
 
     def test_air_sweep(self):
         for kind in ("denseLines", "denseHoles", "isolatedHole"):

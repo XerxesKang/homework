@@ -55,9 +55,9 @@ close(app)            % 或直接点击工作台右上角关闭按钮
 
 ## 设置条件和看图
 
-光源栏可选择矢量或 Abbe 标量模型。标量模式忽略偏振和变迹，保留光瞳相位和薄膜干涉。脚本示例为 `p=LithoLab('defaults'); p.imaging='scalar'; r=LithoLab('simulate',p);`。详见[成像模型与标量导出约定](../README.md#选择成像模型)。
+光源栏可选择 Vector SPK、Vector SP 或 Abbe 标量，均使用振幅变迹 `sqrt(cos(θ物) / cos(θ像))`。标量模式跳过 Jones 变换，保留光瞳相位和 TE 薄膜干涉。脚本示例为 `p=LithoLab('defaults'); p.imaging='scalar'; r=LithoLab('simulate',p);`。详见[成像模型与标量导出约定](../README.md#选择成像模型)。
 
-「物镜 → 三处变迹模型」统一切换照明出瞳、物镜入瞳和物镜出瞳。设置 `p.ez_mode='A'` 使用 SPK，设置 `p.ez_mode='B'` 使用 SP。两版均保留全局 Ez。用 `compareEz` 查看对照图，用 `LithoLab('jones',fx,fy,lambda,n,'B')` 查看 SP 出瞳矩阵。详见[矩阵定义与导出约定](../README.md#三处变迹矩阵的-ab-对照)。
+「光源 → 成像模型」统一切换照明出瞳、物镜入瞳和物镜出瞳。设置 `p.ez_mode='A'` 使用 SPK，设置 `p.ez_mode='B'` 使用 SP。两版均保留全局 Ez。用 `compareEz` 查看对照图，用 `LithoLab('jones',fx,fy,lambda,n,'B')` 查看 SP 出瞳矩阵。详见[矩阵定义与导出约定](../README.md#三处变迹矩阵的-ab-对照)。
 
 修改参数时，光源、掩膜和物镜预览会自动刷新，完整仿真结果保留到下次运行成功。物镜页显示含离焦的波前和光瞳振幅。膜层表旁的色带按当前膜系折射率实部的范围着色，蓝色越深表示实部越大，橙框标出目标胶层。各层高度与设置的厚度成正比。厚度为零的入射介质和衬底保留在表格中，不占图中高度。
 
