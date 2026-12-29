@@ -30,6 +30,7 @@ class Settings:
     NA: float = 0.9
     mag: float = 0.25
     sigma_i: float = 0.5
+    sigma_grid: bool = False
     sigma_o: float = 0.8
     defocus: float = 0
     wave_rotation: float = 0
@@ -95,7 +96,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("full_development", "ellipse", "invert"):
+            if name in ("sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -427,6 +428,14 @@ def make_mask(p):
     return axis, 1.0 - mask if p.invert else mask.astype(float)
 
 
+def source_axis(p, ns):
+    if p.source_type != "txt" and p.sigma_grid:
+        if p.sigma_o == 0:
+            return np.zeros(1)
+        return normalized_centers(ns) * p.sigma_o
+    return normalized_centers(ns)
+
+
 def illumination(p):
     if p.source_type == "txt":
         a = np.asarray(p.source_data, float)
@@ -443,7 +452,7 @@ def illumination(p):
         ns = p.Ns
         if type(ns) is not int or ns < 1:
             raise ValueError("光源网格 Ns 须为正整数")
-    s = normalized_centers(ns)
+    s = source_axis(p, ns)
     x, y = np.meshgrid(s, s)
     rho = np.hypot(x, y)
     if p.source_type == "txt":
@@ -818,7 +827,7 @@ def normalized_centers(n):
 
 def source_fields_used(p):
     keys = ["source_type", "NA", "wavelength", "mag", "imaging"]
-    keys += ["source_data"] if p.source_type == "txt" else ["Ns", "sigma_o"]
+    keys += ["source_data"] if p.source_type == "txt" else ["Ns", "sigma_o", "sigma_grid"]
     if p.source_type == "annular":
         keys.append("sigma_i")
     if p.imaging == "vector":
@@ -1058,7 +1067,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     return {
         **source,
         **extra,
-        "source_axis": normalized_centers(ns),
+        "source_axis": source_axis(p, ns),
         "source_rays": source_rays,
         "polarization": p.polarization,
         "mask_axis": x,
@@ -2078,7 +2087,7 @@ $('scale').style.backgroundImage='linear-gradient(to right,'+lut.map(rgb).join('
 let presets, result, stage=5, requestId=0, slice, busy=false, changed=false;
 const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
- ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
+ ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',sigma_grid:'仅在 ±σₒ 范围采样（默认 ±1）',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
@@ -2155,7 +2164,7 @@ function buildControls(){
      }
      input.placeholder='选择本机 TXT 或直接粘贴矩阵';
     }
-   }else if(['invert','ellipse'].includes(key)){
+   }else if(['invert','ellipse','sigma_grid'].includes(key)){
     input.type='checkbox';caption.className='check';caption.prepend(input);
     label.className='wide';
    }else{input.type='number';input.step='any';}
@@ -2260,7 +2269,7 @@ function adapt(){
   threshold:!enh,notch:model.endsWith('NORCH'),S:model==='ENHANCED NORCH',cd:lines,length:lines,hole_x:holes,hole_y:holes,ellipse:holes,
   pitch:repeat||lines,periods:repeat,pitch_x:m==='denseHoles',count_x:m==='denseHoles',
   offset_x:m!=='txt',offset_y:m!=='txt',lineDirection:lines,rotation:m!=='txt',rectangles:m==='custom',mask_data:m==='txt',
-  source_data:s==='txt',sigma_i:s==='annular',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:vector&&entry('polarization').value==='linear'};
+  source_data:s==='txt',sigma_i:s==='annular',sigma_grid:s!=='txt',sigma_o:s!=='txt',Ns:s!=='txt',pol_deg:vector&&entry('polarization').value==='linear'};
  for(const [k,visible] of Object.entries(show))$('wrap_'+k).hidden=!visible;
  const full=entry('full_development').checked;
  $('scope').textContent=full?'全量计算':'限时计算';
@@ -2401,7 +2410,7 @@ function choose(i){
 }
 function axis(){
  const p=result.settings, key=$('metric').value;
- if(stage===0)return {n:p.Ns,step:2/p.Ns,mid:(p.Ns-1)/2,unit:'σ'};
+ if(stage===0)return {n:p.Ns,step:2*p.source_extent/p.Ns,mid:(p.Ns-1)/2,unit:'σ'};
  if(stage===2||stage===3){
   const r=Math.floor(p.N*p.dx*p.NA/p.wavelength);
   return {n:2*r+1,step:1000/(p.N*p.dx),mid:r,unit:'μm⁻¹'};
@@ -2831,7 +2840,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
@@ -2958,6 +2967,7 @@ class Experiment:
                         )
                     },
                     "Ns": len(data["source"]),
+                    "source_extent": p.sigma_o if p.sigma_grid and p.source_type != "txt" else 1,
                 },
                 "height": float(data["height"].max()),
             }

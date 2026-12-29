@@ -311,6 +311,21 @@ class Inputs(unittest.TestCase):
         )
         self.assertGreater(np.max(live["amplitude"]), 1)
 
+    def test_sigma_grid(self):
+        p = Settings(N=24, Ns=8, dz=350, sigma_o=0.6, sigma_grid=True)
+        for kind in ("circular", "annular"):
+            q = replace(p, source_type=kind)
+            r = aerial_bulk(q)
+            assert_allclose(r["source_axis"], np.linspace(-0.525, 0.525, 8))
+            self.assertAlmostEqual(r["source"].sum(), 1)
+            old = replace(q, sigma_grid=False)
+            replay = aerial_bulk(q, previous=(old, aerial_bulk(old)))
+            assert_allclose(replay["bulk"], r["bulk"])
+        txt = replace(p, source_type="txt", source_data=np.ones((3, 3)))
+        assert_allclose(aerial_bulk(txt)["source_axis"], [-2 / 3, 0, 2 / 3])
+        point = replace(p, source_type="circular", sigma_o=0)
+        assert_array_equal(aerial_bulk(point)["source_axis"], [0])
+
     def test_source_grid_parity_and_size(self):
         for ns in (8, 513, 514):
             p = Settings(N=17, Ns=ns, dz=700)

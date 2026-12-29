@@ -21,6 +21,7 @@ class Settings:
     NA: float = 0.9
     mag: float = 0.25
     sigma_i: float = 0.5
+    sigma_grid: bool = False
     sigma_o: float = 0.8
     defocus: float = 0
     wave_rotation: float = 0
@@ -86,7 +87,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("full_development", "ellipse", "invert"):
+            if name in ("sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -418,6 +419,14 @@ def make_mask(p):
     return axis, 1.0 - mask if p.invert else mask.astype(float)
 
 
+def source_axis(p, ns):
+    if p.source_type != "txt" and p.sigma_grid:
+        if p.sigma_o == 0:
+            return np.zeros(1)
+        return normalized_centers(ns) * p.sigma_o
+    return normalized_centers(ns)
+
+
 def illumination(p):
     if p.source_type == "txt":
         a = np.asarray(p.source_data, float)
@@ -434,7 +443,7 @@ def illumination(p):
         ns = p.Ns
         if type(ns) is not int or ns < 1:
             raise ValueError("光源网格 Ns 须为正整数")
-    s = normalized_centers(ns)
+    s = source_axis(p, ns)
     x, y = np.meshgrid(s, s)
     rho = np.hypot(x, y)
     if p.source_type == "txt":
@@ -809,7 +818,7 @@ def normalized_centers(n):
 
 def source_fields_used(p):
     keys = ["source_type", "NA", "wavelength", "mag", "imaging"]
-    keys += ["source_data"] if p.source_type == "txt" else ["Ns", "sigma_o"]
+    keys += ["source_data"] if p.source_type == "txt" else ["Ns", "sigma_o", "sigma_grid"]
     if p.source_type == "annular":
         keys.append("sigma_i")
     if p.imaging == "vector":
@@ -1049,7 +1058,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     return {
         **source,
         **extra,
-        "source_axis": normalized_centers(ns),
+        "source_axis": source_axis(p, ns),
         "source_rays": source_rays,
         "polarization": p.polarization,
         "mask_axis": x,

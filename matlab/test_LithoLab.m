@@ -508,6 +508,14 @@ for n=[8 513 514]
     near(s.weights,rot90(s.weights,2),0);
     near(sum(s.weights(:)),1,1e-10);
 end
+q=p; q.Ns=8; q.sigma_grid=true; q.sigma_o=.6;
+for kind={'circular','annular'}
+    q.sourceType=kind{1}; s=LithoLab('source',q);
+    near(s.axis(:),linspace(-.525,.525,8)',1e-12);
+    near(sum(s.weights(:)),1,1e-12);
+end
+q.sourceType='txt'; q.sourceData=ones(3);
+s=LithoLab('source',q); near(s.axis(:),[-2/3;0;2/3],1e-12);
 p.sourceType='circular'; p.sigma_o=.004;
 r=LithoLab('simulate',p);
 assert(size(r.source_rays,1)==4 && all(isfinite(r.air(:))));

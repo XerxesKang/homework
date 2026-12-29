@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -136,7 +136,7 @@ if isfield(doc.parameters,'open_frame')
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'cd_low_pct','cd_high_pct','angle_pct'}
+for field={'sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -181,7 +181,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -241,7 +241,7 @@ end
 
 function keys=sourceKeys(p)
 keys={'sourceType','NA','wavelength','mag','imaging'};
-if strcmp(p.sourceType,'txt'), keys{end+1}='sourceData'; else, keys=[keys {'Ns','sigma_o'}]; end
+if strcmp(p.sourceType,'txt'), keys{end+1}='sourceData'; else, keys=[keys {'Ns','sigma_o','sigma_grid'}]; end
 if strcmp(p.sourceType,'annular'), keys{end+1}='sigma_i'; end
 if strcmp(p.imaging,'vector')
     keys=[keys {'ez_mode','polarization'}];
@@ -542,6 +542,9 @@ else
     assert(isfinite(ns) && ns>=1 && fix(ns)==ns,'光源网格 Ns 须为正整数');
 end
 s = 2*cellCenters(ns)/ns;
+if ~strcmp(p.sourceType,'txt') && isfield(p,'sigma_grid') && p.sigma_grid
+    if p.sigma_o==0, s=0; else, s=p.sigma_o*s; end
+end
 [sx,sy] = meshgrid(s);
 rho = hypot(sx,sy);
 switch p.sourceType
@@ -1632,6 +1635,8 @@ fieldBox(page,'pol_deg','偏振角  / °',0,.422);
 control(page,'pushbutton',[.52 .421 .48 .078],'导入光源 TXT','Callback',@(~,~) importFile(true));
 imagingBox=control(page,'popupmenu',[0 .332 .48 .074],{'Vector SPK','Vector SP','Abbe 标量'}, ...
     'Tag','imaging','UserData','A','Callback',@dirty);
+sigmaGrid=control(page,'checkbox',[.52 .332 .48 .074],'按 ±σ 外环采样', ...
+    'Tag','sigma_grid','Callback',@dirty,'TooltipString','关闭时按 ±1 采样');
 sourceInfo=label(page,[.52 .332 .48 .074],sourceFile,9,muted);
 
 % Mask geometry is specified at mask scale, before projection.
@@ -1880,6 +1885,7 @@ restorePlotTarget(fig,priorFigure);
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
         config.polarization = polarizations{get(pol,'Value')};
+        config.sigma_grid=logical(get(sigmaGrid,'Value'));
         config.sourceType = sourceTypes{get(sourceKind,'Value')};
         config.sourceData=sourceData;
         config.maskType=maskTypes{get(maskKind,'Value')};
@@ -1914,6 +1920,7 @@ restorePlotTarget(fig,priorFigure);
             denseMode=cfg.dense;
             idx=find(cfg.ez_mode=='AB');
             if strcmp(cfg.imaging,'scalar'), idx=3; end
+            set(sigmaGrid,'Value',cfg.sigma_grid);
             set(imagingBox,'Value',idx,'UserData',cfg.ez_mode);
             set(modelBox,'Value',find(strcmp(cfg.model,models)));
             set(pol,'Value',find(strcmp(cfg.polarization,polarizations)));
@@ -2039,11 +2046,8 @@ restorePlotTarget(fig,priorFigure);
         show(rectTable,kind==5); show(addRect,kind==5); show(delRect,kind==5);
         show(maskImport,kind==6); show(maskInfo,kind==6);
         set(maskInfo,'String',{maskFile,'0–1 振幅矩阵，按网格最近邻采样'});
-        if ns==3
-            set(sourceInfo,'String',sourceFile);
-        else
-            if vector, set(sourceInfo,'String','箭头为偏振方向'); else, set(sourceInfo,'String','仅光源权重'); end
-        end
+        show(sigmaGrid,ns~=3); show(sourceInfo,ns==3);
+        set(sourceInfo,'String',sourceFile);
         if config.fullDevelopment
             set(fullDev,'String','计算全胶到达时间场');
         else
@@ -2496,6 +2500,7 @@ restorePlotTarget(fig,priorFigure);
             take=1:max(1,ceil(numel(xx)/240)):numel(xx);
             ind=sub2ind(size(result.source),yy(take),xx(take));
             len=max(.08,1/max(1,numel(xy)-1));
+            if numel(xy)>1, len=len*max(xy)*numel(xy)/(numel(xy)-1); end
             ux=len*result.jx(ind); uy=len*result.jy(ind);
             hold(mainAx,'on');
             quiver(mainAx,reshape(xy(xx(take)),[],1)-ux(:)/2, ...
