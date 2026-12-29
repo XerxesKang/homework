@@ -323,6 +323,21 @@ class Inputs(unittest.TestCase):
         assert_allclose(aligned["bulk"], simulate(q)["bulk"])
         assert_allclose(simulate(p, previous=(q, aligned))["bulk"], raw["bulk"])
 
+    def test_relative_rc(self):
+        for imaging in ("vector", "scalar"):
+            p = Settings(N=24, Ns=5, dz=350, source_type="circular", imaging=imaging,
+                         polarization="unpolarized")
+            raw = aerial_bulk(p)
+            q = replace(p, relative_rc=True)
+            r = aerial_bulk(q, previous=(p, raw))
+            rays = raw["source_rays"]
+            u = p.wavelength * np.hypot(*rays[:, :2].T)
+            ratio = np.sqrt(1 - (u / (p.mag * p.films[0][0]))**2) / np.sqrt(1 - u**2)
+            assert_allclose(r["source_rays"][:, 2], rays[:, 2] * ratio)
+            assert_allclose(r["bulk"], aerial_bulk(q)["bulk"])
+            assert r["bulk_factor"] == 1
+            assert r["air"].max() < raw["air"].max()
+
     def test_sigma_grid(self):
         grid = Settings(source_type="circular", sigma_grid=True, sigma_o=0.6, Ns=41)
         self.assertEqual(np.count_nonzero(source_fields(grid)[0]["source"]), 1257)

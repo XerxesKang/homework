@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -136,7 +136,7 @@ if isfield(doc.parameters,'open_frame')
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -181,7 +181,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -270,7 +270,8 @@ end
 function plan=updatePlan(old,p)
 % A changed input invalidates the current module and its descendants only.
 changed=@(keys) isempty(old) || any(cellfun(@(k) ~isfield(old,k) || ~isequal(old.(k),p.(k)),keys));
-plan.source=changed(sourceKeys(p));
+plan.source=changed(sourceKeys(p)) || changed({'relative_rc'}) || ...
+    (p.relative_rc && old.films(1,1)~=p.films(1,1));
 plan.mask=changed(maskKeys(p));
 plan.objective=changed(objectiveKeys(p)) || old.films(1,1)~=p.films(1,1);
 depth=changed({'dz'}) || old.films(old.m,3)~=p.films(p.m,3);
@@ -935,6 +936,11 @@ else
     r.source_axis=illum.axis;
     modes=numel(sx)/numel(weight);
     weight=repelem(weight,modes,1)/modes;
+    if p.relative_rc
+        % Divide each coherent field by its own zero-order RC via intensity weights.
+        q=p.wavelength*hypot(sx,sy);
+        weight=weight.*sqrt((1-(q/(p.mag*p.films(1,1))).^2)./(1-q.^2));
+    end
     r.source_rays=[sx sy weight js];
 end
 isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
@@ -1698,7 +1704,8 @@ end
 % Objective: coefficient names include radial order and azimuthal sign.
 page=pages{3};
 fieldBox(page,'mag','缩小倍率',0,.856);
-label(page,[.52 .856 .48 .12],'振幅变迹已启用',9,muted);
+relativeRC=control(page,'checkbox',[.52 .856 .48 .12],'相对 RC', ...
+    'Tag','relative_rc','Callback',@dirty,'TooltipString','按各光源点零级修正，关闭时使用绝对 RC');
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
 fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
 control(page,'pushbutton',[.62 .608 .38 .065],'清零 Z1–Z37','Callback',@clearWave);
@@ -1905,6 +1912,7 @@ restorePlotTarget(fig,priorFigure);
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
         config.polarization = polarizations{get(pol,'Value')};
+        config.relative_rc=logical(get(relativeRC,'Value'));
         config.sigma_grid=logical(get(sigmaGrid,'Value'));
         config.sourceType = sourceTypes{get(sourceKind,'Value')};
         config.sourceData=sourceData;
@@ -1940,6 +1948,7 @@ restorePlotTarget(fig,priorFigure);
             denseMode=cfg.dense;
             idx=find(cfg.ez_mode=='AB');
             if strcmp(cfg.imaging,'scalar'), idx=3; end
+            set(relativeRC,'Value',cfg.relative_rc);
             set(sigmaGrid,'Value',cfg.sigma_grid);
             set(imagingBox,'Value',idx,'UserData',cfg.ez_mode);
             set(modelBox,'Value',find(strcmp(cfg.model,models)));

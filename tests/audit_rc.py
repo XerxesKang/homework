@@ -82,6 +82,10 @@ def audit(p, variants=False):
         print("incident net, exit net, absorption", flux[0], flux[1], absorbed)
     active = src["source"][src["source"] > 0]
     weights = {"model": np.repeat(active / active.mean(), 2)}
+    if p.relative_rc:
+        # Independent reference: cancel the zero-order pupil intensity.
+        zero = _basis(p, sx / p.mag, sy / p.mag)[2]
+        weights["model"] /= abs(zero)**2
     if variants:
         weights.update(
             illum=cs, inv_illum=1 / cs, solid_angle=(1 / cs) / np.mean(1 / cs)
@@ -146,6 +150,11 @@ if __name__ == "__main__":
             np.testing.assert_allclose(result.max(), 1.052940644498248, rtol=1e-11)
 
     audit(replace(p, sigma_grid=True))
+    relative = audit(replace(p, sigma_grid=True, relative_rc=True))
+    np.testing.assert_allclose(relative.max(), 1.0137125720232358, rtol=1e-11)
+    np.testing.assert_array_equal(
+        np.argwhere(abs(relative - relative.max()) < 1e-12) + 1, [[5, 35], [5, 606]]
+    )
 
     # Estimate circular source edge coverage using 32x32 subcells.
     x, y = np.meshgrid(np.arange(41) - 20, np.arange(41) - 20)

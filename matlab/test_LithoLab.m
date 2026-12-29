@@ -27,6 +27,12 @@ disp('PASS   Jones, Snell, Fresnel, absorption and energy balance');
 
 p.useMex = false;
 r = LithoLab('simulate',p);
+q=p; q.relative_rc=true;
+rel=LithoLab('simulate',q,r);
+u=p.wavelength*hypot(r.source_rays(:,1),r.source_rays(:,2));
+ratio=sqrt(1-(u/(p.mag*p.films(1,1))).^2)./sqrt(1-u.^2);
+near(rel.source_rays(:,3),r.source_rays(:,3).*ratio,1e-13);
+assert(rel.bulk_factor==1 && max(rel.air(:))<max(r.air(:)));
 assert(isequal(r.x,((1:p.N)-(p.N+1)/2)*p.dx) && r.frequency(p.N/2+1)==0);
 assert(nnz(r.source)==28 && isequal(size(r.bulk),[96 96 35]));
 folder=tempname;

@@ -112,7 +112,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
@@ -230,6 +230,7 @@ class Experiment:
                             "wavelength",
                             "mag",
                             "bulk_target",
+                            "relative_rc",
                             "imaging",
                             "polarization",
                             "ez_mode",

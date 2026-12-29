@@ -21,6 +21,7 @@ class Settings:
     NA: float = 0.9
     mag: float = 0.25
     sigma_i: float = 0.5
+    relative_rc: bool = False
     sigma_grid: bool = False
     sigma_o: float = 0.8
     defocus: float = 0
@@ -88,7 +89,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("sigma_grid", "full_development", "ellipse", "invert"):
+            if name in ("relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -873,7 +874,9 @@ def optical_changes(old, p):
     def changed(keys):
         return old is None or any(getattr(old, k) != getattr(p, k) for k in keys)
 
-    source = changed(source_fields_used(p))
+    source = changed(source_fields_used(p) + ["relative_rc"]) or (
+        p.relative_rc and old.films[0][0] != p.films[0][0]
+    )
     mask = changed(mask_fields_used(p))
     objective = changed(objective_fields_used(p)) or old.films[0][0] != p.films[0][0]
     depth = changed(["dz"]) or old.films[old.m - 1][2] != p.films[p.m - 1][2]
@@ -931,6 +934,10 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         modes = len(js) // len(source_order)
         source_order = (source_order[:, None] * modes + np.arange(modes)).ravel()
         ray_weight = np.repeat(weights[weights > 0] / modes, modes)
+        if p.relative_rc:
+            # Divide each coherent field by its own zero-order RC via intensity weights.
+            q = p.wavelength * np.hypot(sx, sy)
+            ray_weight *= np.sqrt((1 - (q / (p.mag * p.films[0][0])) ** 2) / (1 - q**2))
         source_rays = np.column_stack((sx, sy, ray_weight, js))[source_order]
         js = js * np.sqrt(ray_weight[:, None])
         source["jones_ill"] = np.moveaxis(source["jones_ill"][source_order], 0, -1)
