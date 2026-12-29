@@ -76,7 +76,6 @@ p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
 p.cd_low_pct=5; p.cd_high_pct=15; p.angle_pct=10;
 p.fullDevelopment = true;
-p.open_frame = false;
 p.imaging = 'vector';
 p.ez_mode = 'A';  % A: SPK, B: SP at all three pupils.
 p.waveData = [];
@@ -131,9 +130,13 @@ doc=jsondecode(json);
 assert(isstruct(doc) && isscalar(doc) && isfield(doc,'schema') && ...
     strcmp(doc.schema,'LithoLab/settings/1') && isfield(doc,'parameters') && ...
     isstruct(doc.parameters) && isscalar(doc.parameters),'请选择 LithoLab 参数 JSON 文件');
+% Discard the retired field before validating legacy snapshots.
+if isfield(doc.parameters,'open_frame')
+    doc.parameters=rmfield(doc.parameters,'open_frame');
+end
 p=defaults(false);
 names=fieldnames(p);
-for field={'open_frame','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -178,7 +181,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'open_frame','dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -272,7 +275,7 @@ plan.mask=changed(maskKeys(p));
 plan.objective=changed(objectiveKeys(p)) || old.films(1,1)~=p.films(1,1);
 depth=changed({'dz'}) || old.films(old.m,3)~=p.films(p.m,3);
 plan.films=changed({'films','m','NA','N','dx','wavelength','imaging'});
-plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense','open_frame'});
+plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense'});
 plan.bulk=plan.air || plan.films;
 plan.latent=plan.bulk || changed({'dose','C'});
 plan.peb=plan.latent || changed({'diffusion'});
@@ -291,7 +294,6 @@ plan.profile=plan.height || changed({'cd_low_pct','cd_high_pct','angle_pct'});
 end
 
 function r = simulate(p, previous, progress)
-if ~isfield(p,'open_frame'), p.open_frame=false; end
 if ~isfield(p,'imaging'), p.imaging='vector'; end
 if ~isfield(p,'ez_mode'), p.ez_mode='A'; end
 if nargin<2, previous = []; end
@@ -851,7 +853,7 @@ else
         out(:,:,h)=real((ey.*modes(:,h).')*ex.');
     end
 end
-r.fft_size=max(nx,ny);
+r.fft_size=max(nx,ny); r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
 if ~reuseAir
     r.air3d=r.air_scale*max(out(:,:,1:nz),0);
     r.air=r.air3d(:,:,1);
@@ -913,15 +915,6 @@ else
     weight=repelem(weight,modes,1)/modes;
     r.source_rays=[sx sy weight js];
 end
-% Independent unit-transmission mask reference, before the film stack.
-% Only the zero order survives and Jones transport preserves its norm.
-rho=w*hypot(sx,sy);
-gain=sqrt((1-rho.^2)./(1-(rho/(p.mag*n0)).^2));
-r.clear_intensity=n0*sum(weight.*gain);
-reference=1;
-if p.open_frame, reference=r.clear_intensity; end
-r.air_scale=n0/reference;
-r.bulk_scale=hypot(p.films(m,1),p.films(m,2))/reference;
 isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
 % Diagnostic of the displayed raster, independent of the diffraction orders.
 if reuseMask
@@ -1053,7 +1046,7 @@ for i = 1:numel(sx)
     end
 end
 scale = (L/N)^4;
-r.fft_size=L;
+r.fft_size=L; r.air_scale=n0; r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
 if ~reuseAir
     r.air3d = r.air_scale*scale*interpolateIntensity(air,N);
     r.air = r.air3d(:,:,1);
@@ -1681,8 +1674,7 @@ end
 % Objective: coefficient names include radial order and azimuthal sign.
 page=pages{3};
 fieldBox(page,'mag','缩小倍率',0,.856);
-openFrame=control(page,'checkbox',[.52 .856 .48 .12],'全透空场为剂量基准', ...
-    'Tag','open_frame','Callback',@dirty);
+label(page,[.52 .856 .48 .12],'振幅变迹已启用',9,muted);
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
 fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
 control(page,'pushbutton',[.62 .608 .38 .065],'清零 Z1–Z37','Callback',@clearWave);
@@ -1884,7 +1876,6 @@ restorePlotTarget(fig,priorFigure);
         config.model=models{get(modelBox,'Value')};
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
-        config.open_frame=logical(get(openFrame,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
@@ -1928,7 +1919,6 @@ restorePlotTarget(fig,priorFigure);
             set(pol,'Value',find(strcmp(cfg.polarization,polarizations)));
             set(sourceKind,'Value',find(strcmp(cfg.sourceType,sourceTypes)));
             set(maskKind,'Value',find(strcmp(cfg.maskType,maskTypes)));
-            set(openFrame,'Value',cfg.open_frame);
             set(useMex,'Value',cfg.useMex); set(fullDev,'Value',cfg.fullDevelopment);
             set(ellipse,'Value',cfg.ellipse); set(invert,'Value',cfg.invert);
             set(films,'Data',cfg.films); set(rectTable,'Data',cfg.rectangles);

@@ -59,7 +59,6 @@ class Settings:
     cd_high_pct: float = 15
     angle_pct: float = 10
 
-    open_frame: bool = False
     full_development: bool = True
     source_type: str = "annular"
     source_data: tuple = ()
@@ -96,7 +95,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("open_frame", "full_development", "ellipse", "invert"):
+            if name in ("full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -877,7 +876,7 @@ def optical_changes(old, p):
     objective = changed(objective_fields_used(p)) or old.films[0][0] != p.films[0][0]
     depth = changed(["dz"]) or old.films[old.m - 1][2] != p.films[p.m - 1][2]
     films = changed(["films", "m", "NA", "N", "dx", "wavelength", "imaging"])
-    air = source or mask or objective or depth or changed(["open_frame"])
+    air = source or mask or objective or depth
     return {
         "source": source,
         "mask": mask,
@@ -1055,15 +1054,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     else:
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
-    # Clear mask: only the undiffracted order passes for each source.
-    # Jones transport preserves its norm. Evaluate before film transmission.
-    rho = p.wavelength * np.hypot(*source_rays[:, :2].T)
-    gain = np.sqrt((1 - rho**2) / (1 - (rho / (p.mag * n[0])) ** 2))
-    clear = float(n[0] * (source_rays[:, 2] @ gain))
-    reference = clear if p.open_frame else 1.0
-    air_scale = n[0] / reference
-    bulk_scale = abs(n[m] + 1j * k[m]) / reference
-    bulk *= bulk_scale
+    bulk *= abs(n[m] + 1j * k[m])
     return {
         **source,
         **extra,
@@ -1084,9 +1075,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "apodization": grid(apodization),
         "ez_mode": p.ez_mode,
         "imaging": p.imaging,
-        "clear_intensity": clear,
-        "air_scale": air_scale,
-        "bulk_scale": bulk_scale,
+        "air_scale": n[0],
+        "bulk_scale": abs(n[m] + 1j * k[m]),
         "interface_rs": s.interface_r.T[order],
         "interface_rp": pp.interface_r.T[order],
         "interface_ts": s.interface_t.T[order],
@@ -1111,8 +1101,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "tp": grid(pp.t[m]),
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
-        "air": cache["air"] if reuse_air else air_scale * air[0],
-        "air3d": cache["air3d"] if reuse_air else air_scale * air[1::2],
+        "air": cache["air"] if reuse_air else n[0] * air[0],
+        "air3d": cache["air3d"] if reuse_air else n[0] * air[1::2],
         "air_defocus": p.defocus + z[1::2],
         "bulk": bulk[1::2],
         "bulk_edges": bulk[::2],
@@ -2090,7 +2080,7 @@ const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{mag:'缩小倍率',open_frame:'全透空场为剂量基准',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
+ ['物镜',{mag:'缩小倍率',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
@@ -2165,7 +2155,7 @@ function buildControls(){
      }
      input.placeholder='选择本机 TXT 或直接粘贴矩阵';
     }
-   }else if(['invert','ellipse','open_frame'].includes(key)){
+   }else if(['invert','ellipse'].includes(key)){
     input.type='checkbox';caption.className='check';caption.prepend(input);
     label.className='wide';
    }else{input.type='number';input.step='any';}
@@ -2529,7 +2519,7 @@ async function run(incremental=false){
     summary.textContent=incremental?(s.changes.length?'已修改 '+s.changes.join('、')+' · 更新 '+s.stages.join(' → '):'参数未变化，沿用上次结果'):'';
     result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=choices.imaging[modelKey(p)]+(p.open_frame?" · 空场基准":"")+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=choices.imaging[modelKey(p)]+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -2841,7 +2831,8 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"open_frame": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
     options = obj.get("matlab", {"dense": False, "use_mex": True})
@@ -2955,7 +2946,6 @@ class Experiment:
                             "dx",
                             "wavelength",
                             "mag",
-                            "open_frame",
                             "imaging",
                             "polarization",
                             "ez_mode",

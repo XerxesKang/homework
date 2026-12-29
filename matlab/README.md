@@ -330,5 +330,3 @@ end
 ![空间像与中心截线](../docs/air-fft.png)
 
 「更新」按[参数依赖表](../README.md#参数依赖与增量更新)复用上次成功结果。「全量运行」重新计算全部模块。用 `LithoLab('updateplan', old, p)` 查询两组参数对应的更新范围。
-
-物镜栏的「全透空场为剂量基准」与 Python 使用相同的 `open_frame` 参数。参见[365.3 nm 密集暗线对照](../README.md#3653-nm-密集暗线对照)和[参数文件](../examples/slitho-365nm.json)。

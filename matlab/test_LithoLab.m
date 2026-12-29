@@ -271,14 +271,11 @@ end
 
 function testAbbe()
 p=LithoLab('defaults'); p.N=64; p.dz=140; p.fullDevelopment=false;
-q=p; q.polarization='unpolarized'; raw=LithoLab('simulate',q);
-q.open_frame=true; ref=LithoLab('simulate',q,raw);
-near(ref.bulk.*ref.clear_intensity,raw.bulk,1e-12);
-q.maskType='txt'; q.maskData=1; clearField=LithoLab('simulate',q);
-near(clearField.air,ones(q.N),1e-12);
-assert(clearField.clear_intensity>1);
-disp('PASS   clear-mask dose reference');
 p.imaging='scalar'; p.defocus=90;
+raw=LithoLab('simulate',p);
+assert(raw.air_scale==p.films(1,1));
+near(raw.bulk_scale,hypot(p.films(p.m,1),p.films(p.m,2)),1e-12);
+near(raw.latent,exp(-p.C*p.dose*raw.bulk),1e-12);
 for kind={'isolatedHole','denseLines','denseHoles'}
     p.maskType=kind{1}; r=LithoLab('simulate',p);
     q=p; q.imaging='vector'; vec=LithoLab('simulate',q);
