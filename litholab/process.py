@@ -4,6 +4,7 @@ import time
 
 import numpy as np
 import skfmm
+from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter
 
 if __package__:
@@ -144,6 +145,9 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if previous is not None:
         old, results = previous
         changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
+    changed -= {"cd_low_pct", "cd_high_pct", "angle_pct"}
+    if previous is not None and not changed:
+        return dict(results, elapsed=time.perf_counter() - started)
     if previous is None or not changed.issubset(PROCESS_FIELDS):
         stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
         data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
@@ -201,7 +205,9 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     return data
 
 
-def fit_profile(x, height, index, thickness):
+def fit_profile(
+    x, height, index, thickness, cd_low_pct=5, cd_high_pct=15, angle_pct=10
+):
     """Trace one ridge or opening from its half-height crossings. Units are nm."""
     x, h = np.asarray(x), np.asarray(height)
     if not 0 <= index < len(x):
@@ -212,45 +218,52 @@ def fit_profile(x, height, index, thickness):
     j = np.searchsorted(edges, index)
     if not 0 < j < len(edges):
         return None
-    # Stop before the neighbouring feature, including in a periodic pattern.
-    lo = edges[j - 2] + 1 if j >= 2 else 0
-    hi = edges[j + 1] + 1 if j + 1 < len(edges) else len(x)
-    a, b = edges[j - 1] + 1, edges[j] + 1
-    sign = 1 if ridge else -1
-    peak = a + np.argmax(sign * h[a:b])
-    levels = thickness * np.arange(1, 10) / 10
-    sides = []
-    for ids in (np.arange(peak, lo - 1, -1), np.arange(peak, hi)):
-        u, v = x[ids], h[ids]
-        points = []
-        for z in levels:
-            crossings = np.flatnonzero(
-                (sign * (v[:-1] - z) >= 0) & (sign * (v[1:] - z) < 0)
-            )
-            if len(crossings) != 1:
-                return None
-            i = crossings[0]
-            points.append(u[i] + (z - v[i]) * (u[i + 1] - u[i]) / (v[i + 1] - v[i]))
-        sides.append(points)
-    walls = np.array(sides).T
-    if np.any(walls[:, 1] <= walls[:, 0]):
+    if not (
+        0 <= cd_low_pct < cd_high_pct <= 100 and 0 <= angle_pct <= 100 and thickness > 0
+    ):
+        raise ValueError("无效的轮廓测量高度")
+    low, high, target = thickness * np.array([cd_low_pct, cd_high_pct, angle_pct]) / 100
+    levels = np.linspace(low, high, 51)
+    walls, means, slopes, points = [], [], [], []
+    for edge in edges[j - 1 : j + 1]:
+        # Isolate the monotone sidewall at this crossing, excluding flat terraces.
+        sign = 1 if h[edge + 1] > h[edge] else -1
+        a, b = edge, edge + 1
+        while a > 0 and sign * (h[a] - h[a - 1]) > 0:
+            a -= 1
+        while b + 1 < len(h) and sign * (h[b + 1] - h[b]) > 0:
+            b += 1
+        v, u = h[a : b + 1][::sign], x[a : b + 1][::sign]
+        if v[0] > min(low, target) or v[-1] < max(high, target):
+            return None
+        curve = PchipInterpolator(v, u)
+        walls.append(curve(levels))
+        means.append(curve.integrate(low, high) / (high - low))
+        slopes.append(float(curve(target, 1)))
+        points.append(float(curve(target)))
+    walls = np.array(walls).T
+    if np.any(walls[:, 1] <= walls[:, 0]) or points[0] >= points[1]:
         return None
-    # Regress lateral position against height so vertical walls remain well posed.
-    slope, intercept = np.polyfit(levels[1:-1], walls[1:-1], 1)
-    fitted = levels[:, None] * slope + intercept
+    tangent = points + (levels[:, None] - target) * slopes
     return {
         "ridge": ridge,
         "levels": levels.tolist(),
         "walls": walls.tolist(),
-        "fitted": fitted.tolist(),
-        "angles": np.degrees(np.arctan2(1, abs(slope))).tolist(),
+        "tangent": tangent.tolist(),
+        "angle_height": float(target),
+        "angle_points": points,
+        "angles": np.degrees(np.arctan2(1, np.abs(slopes))).tolist(),
         "cd": (walls[:, 1] - walls[:, 0]).tolist(),
+        "mean_cd": float(means[1] - means[0]),
     }
 
 
-def cursor_profiles(data, column, row):
+def cursor_profiles(data, column, row, p):
     x, h = data["x"], data["height"]
     if not (0 <= column < len(x) and 0 <= row < len(x)):
         raise ValueError("截线位置越界")
-    d = data["z_edges"][-1]
-    return [fit_profile(x, h[row, :], column, d), fit_profile(x, h[:, column], row, d)]
+    args = (data["z_edges"][-1], p.cd_low_pct, p.cd_high_pct, p.angle_pct)
+    return [
+        fit_profile(x, h[row, :], column, *args),
+        fit_profile(x, h[:, column], row, *args),
+    ]

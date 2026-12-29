@@ -105,6 +105,8 @@ def parameter_file(obj):
     if not isinstance(obj, dict) or obj.get("schema") != "LithoLab/settings/1":
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
+    if isinstance(values, dict):
+        values = {"cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
     options = obj.get("matlab", {"dense": False, "use_mex": True})
@@ -195,6 +197,9 @@ class Experiment:
                             "polarization",
                             "ez_mode",
                             "defocus",
+                            "cd_low_pct",
+                            "cd_high_pct",
+                            "angle_pct",
                             "seconds",
                             "full_development",
                         )
@@ -278,7 +283,9 @@ class Handler(BaseHTTPRequestHandler):
             p, data = exp.result
             if url.path == "/profile":
                 q = parse_qs(url.query)
-                return self.reply(cursor_profiles(data, int(q["x"][0]), int(q["y"][0])))
+                return self.reply(
+                    cursor_profiles(data, int(q["x"][0]), int(q["y"][0]), p)
+                )
             if url.path == "/view":
                 query = parse_qs(url.query)
                 buf = view(

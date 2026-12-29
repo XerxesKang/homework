@@ -55,6 +55,9 @@ class Settings:
     notch: float = 20.67
     S: float = 201.6
     seconds: float = 60
+    cd_low_pct: float = 5
+    cd_high_pct: float = 15
+    angle_pct: float = 10
 
     full_development: bool = True
     source_type: str = "annular"
@@ -115,6 +118,11 @@ class Settings:
                 raise ValueError(f"{name} 必须是有限数值")
         if any(type(v) is not int for v in (self.N, self.Ns, self.m, self.periods)):
             raise ValueError("N、Ns、m、periods 必须为整数")
+        if not (
+            0 <= self.cd_low_pct < self.cd_high_pct <= 100
+            and 0 <= self.angle_pct <= 100
+        ):
+            raise ValueError("CD 高度下限须小于上限，测量高度须在 0–100% 之间")
         if self.N < 1:
             raise ValueError("掩膜与晶圆共用的网格点数 N 须为正整数")
         if self.Ns < 1:
@@ -779,7 +787,9 @@ def _order_fields(data, j, h, weight, z):
         scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, None)
         bulk = scalar.T * r[:, 5:8]
     else:
-        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, np.arctan2(fy, fx))
+        transfer = _film_transfer(
+            *r[:, 10:].T, z[h - 1 : h], thickness, np.arctan2(fy, fx)
+        )
         bulk = np.einsum("cpf,fp->fc", transfer[0], sp)
     return {
         "source_index": j,
@@ -1043,6 +1053,7 @@ import time
 
 import numpy as np
 import skfmm
+from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter
 
 
@@ -1180,6 +1191,9 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if previous is not None:
         old, results = previous
         changed = {key for key in vars(p) if getattr(old, key) != getattr(p, key)}
+    changed -= {"cd_low_pct", "cd_high_pct", "angle_pct"}
+    if previous is not None and not changed:
+        return dict(results, elapsed=time.perf_counter() - started)
     if previous is None or not changed.issubset(PROCESS_FIELDS):
         stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
         data = aerial_bulk(p, lambda i, total: progress(stage, i, total), dense=dense)
@@ -1237,7 +1251,9 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     return data
 
 
-def fit_profile(x, height, index, thickness):
+def fit_profile(
+    x, height, index, thickness, cd_low_pct=5, cd_high_pct=15, angle_pct=10
+):
     """Trace one ridge or opening from its half-height crossings. Units are nm."""
     x, h = np.asarray(x), np.asarray(height)
     if not 0 <= index < len(x):
@@ -1248,48 +1264,55 @@ def fit_profile(x, height, index, thickness):
     j = np.searchsorted(edges, index)
     if not 0 < j < len(edges):
         return None
-    # Stop before the neighbouring feature, including in a periodic pattern.
-    lo = edges[j - 2] + 1 if j >= 2 else 0
-    hi = edges[j + 1] + 1 if j + 1 < len(edges) else len(x)
-    a, b = edges[j - 1] + 1, edges[j] + 1
-    sign = 1 if ridge else -1
-    peak = a + np.argmax(sign * h[a:b])
-    levels = thickness * np.arange(1, 10) / 10
-    sides = []
-    for ids in (np.arange(peak, lo - 1, -1), np.arange(peak, hi)):
-        u, v = x[ids], h[ids]
-        points = []
-        for z in levels:
-            crossings = np.flatnonzero(
-                (sign * (v[:-1] - z) >= 0) & (sign * (v[1:] - z) < 0)
-            )
-            if len(crossings) != 1:
-                return None
-            i = crossings[0]
-            points.append(u[i] + (z - v[i]) * (u[i + 1] - u[i]) / (v[i + 1] - v[i]))
-        sides.append(points)
-    walls = np.array(sides).T
-    if np.any(walls[:, 1] <= walls[:, 0]):
+    if not (
+        0 <= cd_low_pct < cd_high_pct <= 100 and 0 <= angle_pct <= 100 and thickness > 0
+    ):
+        raise ValueError("无效的轮廓测量高度")
+    low, high, target = thickness * np.array([cd_low_pct, cd_high_pct, angle_pct]) / 100
+    levels = np.linspace(low, high, 51)
+    walls, means, slopes, points = [], [], [], []
+    for edge in edges[j - 1 : j + 1]:
+        # Isolate the monotone sidewall at this crossing, excluding flat terraces.
+        sign = 1 if h[edge + 1] > h[edge] else -1
+        a, b = edge, edge + 1
+        while a > 0 and sign * (h[a] - h[a - 1]) > 0:
+            a -= 1
+        while b + 1 < len(h) and sign * (h[b + 1] - h[b]) > 0:
+            b += 1
+        v, u = h[a : b + 1][::sign], x[a : b + 1][::sign]
+        if v[0] > min(low, target) or v[-1] < max(high, target):
+            return None
+        curve = PchipInterpolator(v, u)
+        walls.append(curve(levels))
+        means.append(curve.integrate(low, high) / (high - low))
+        slopes.append(float(curve(target, 1)))
+        points.append(float(curve(target)))
+    walls = np.array(walls).T
+    if np.any(walls[:, 1] <= walls[:, 0]) or points[0] >= points[1]:
         return None
-    # Regress lateral position against height so vertical walls remain well posed.
-    slope, intercept = np.polyfit(levels[1:-1], walls[1:-1], 1)
-    fitted = levels[:, None] * slope + intercept
+    tangent = points + (levels[:, None] - target) * slopes
     return {
         "ridge": ridge,
         "levels": levels.tolist(),
         "walls": walls.tolist(),
-        "fitted": fitted.tolist(),
-        "angles": np.degrees(np.arctan2(1, abs(slope))).tolist(),
+        "tangent": tangent.tolist(),
+        "angle_height": float(target),
+        "angle_points": points,
+        "angles": np.degrees(np.arctan2(1, np.abs(slopes))).tolist(),
         "cd": (walls[:, 1] - walls[:, 0]).tolist(),
+        "mean_cd": float(means[1] - means[0]),
     }
 
 
-def cursor_profiles(data, column, row):
+def cursor_profiles(data, column, row, p):
     x, h = data["x"], data["height"]
     if not (0 <= column < len(x) and 0 <= row < len(x)):
         raise ValueError("截线位置越界")
-    d = data["z_edges"][-1]
-    return [fit_profile(x, h[row, :], column, d), fit_profile(x, h[:, column], row, d)]
+    args = (data["z_edges"][-1], p.cd_low_pct, p.cd_high_pct, p.angle_pct)
+    return [
+        fit_profile(x, h[row, :], column, *args),
+        fit_profile(x, h[:, column], row, *args),
+    ]
 
 
 # export.py
@@ -1582,18 +1605,26 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
 
     if key in SOURCE_KEYS or key in PUPIL_KEYS:
         column = row = p.N // 2
-    for axis, fit in zip("xy", cursor_profiles(data, column, row)):
+    for axis, fit in zip("xy", cursor_profiles(data, column, row, p)):
         if fit:
             csv(
                 "profile_" + axis,
-                "height_nm,left_nm,right_nm,fit_left_nm,fit_right_nm,cd_nm,left_deg,right_deg,ridge",
+                "height_nm,left_nm,right_nm,tangent_left_nm,tangent_right_nm,cd_nm,left_deg,right_deg,ridge,mean_cd_nm,angle_height_nm",
                 np.column_stack(
                     (
                         fit["levels"],
                         fit["walls"],
-                        fit["fitted"],
+                        fit["tangent"],
                         fit["cd"],
-                        np.tile([*fit["angles"], int(fit["ridge"])], (9, 1)),
+                        np.tile(
+                            [
+                                *fit["angles"],
+                                int(fit["ridge"]),
+                                fit["mean_cd"],
+                                fit["angle_height"],
+                            ],
+                            (len(fit["cd"]), 1),
+                        ),
                     )
                 ),
             )
@@ -1864,7 +1895,7 @@ const stages=[
  ['显影速率',{rate:'局部溶解速率'},'正性光刻胶显影模型。亮区的局部溶解速度较快。'],
  ['到达时间',{arrival:'显影液到达时间'},'使用一阶快速行进法，从胶层顶部沿三维空间传播。'],
  ['剩余胶',{remaining:'显影后胶形'},'亮区表示保留的光刻胶，暗区表示显影液已到达。'],
- ['胶厚',{height:'剩余胶厚 · 轮廓拟合'},'点击胶线或开口。绿线拟合原胶厚 20%–80% 区间，圆点为 90%、50%、10% 高度的边界。']
+ ['胶厚',{height:'剩余胶厚 · 轮廓拟合'},'点击胶线或开口。绿线为 CD 平均区间内的拟合曲线，圆点标出切线角测量位置。高度从胶底起算，可在 Wafer 侧调整。']
 ];
 const colors=['#0a1534','#183c80','#176fa2','#19a8ae','#71d4a6','#e3ea7a','#ffce52'];
 $('scale').style.background='linear-gradient(to right,'+colors.join(',')+')';
@@ -1879,7 +1910,7 @@ const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
  imaging:{vector:'矢量模型',scalar:'Abbe 标量'},
@@ -2367,10 +2398,8 @@ function lineChart(canvas,vals,index,fit){
   const xx=v=>position(v/slice.a.step+slice.a.mid),yy=v=>bottom-(bottom-top)*(v-lo)/(hi-lo);
   g.setLineDash([]);g.strokeStyle='#00836e';g.fillStyle='#00836e';g.lineWidth=2.5;
   for(const side of [0,1]){
-   g.beginPath();for(const i of [1,7])g.lineTo(xx(fit.fitted[i][side]),yy(fit.levels[i]));g.stroke();
-   for(const i of [0,4,8]){
-    g.beginPath();g.arc(xx(fit.walls[i][side]),yy(fit.levels[i]),3,0,2*Math.PI);g.fill();
-   }
+   g.beginPath();fit.levels.forEach((z,i)=>g.lineTo(xx(fit.walls[i][side]),yy(z)));g.stroke();
+   g.beginPath();g.arc(xx(fit.angle_points[side]),yy(fit.angle_height),3,0,2*Math.PI);g.fill();
   }
  }
 }
@@ -2428,7 +2457,7 @@ function drawCharts(){
   }else lineChart(el,vals,k?y:x,slice.fits?.[k]);
   if(slice.fits){
    const fit=slice.fits[k];
-   $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 上/中/下 CD '+[8,4,0].map(i=>fmt(fit.cd[i])).join(' / ')+' nm':'无完整双侧轮廓';
+   $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 平均 CD '+fmt(fit.mean_cd)+' nm':'无双侧轮廓或测量高度未覆盖';
    if(fit)$(id+'Label').textContent=axisName+' · 左/右 '+fit.angles.map(v=>v.toFixed(1)+'°').join(' / ');
   }
   setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ 0 – '+fmt(result.z.at(-1))+' nm':''),right);
@@ -2450,6 +2479,7 @@ async function render(){
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
   $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  if(fits)$('hint').textContent+=' 当前 CD 区间 '+result.settings.cd_low_pct+'%–'+result.settings.cd_high_pct+'%，侧壁角高度 '+result.settings.angle_pct+'%。';
   $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);
@@ -2556,6 +2586,8 @@ def parameter_file(obj):
     if not isinstance(obj, dict) or obj.get("schema") != "LithoLab/settings/1":
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
+    if isinstance(values, dict):
+        values = {"cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
     options = obj.get("matlab", {"dense": False, "use_mex": True})
@@ -2646,6 +2678,9 @@ class Experiment:
                             "polarization",
                             "ez_mode",
                             "defocus",
+                            "cd_low_pct",
+                            "cd_high_pct",
+                            "angle_pct",
                             "seconds",
                             "full_development",
                         )
@@ -2729,7 +2764,9 @@ class Handler(BaseHTTPRequestHandler):
             p, data = exp.result
             if url.path == "/profile":
                 q = parse_qs(url.query)
-                return self.reply(cursor_profiles(data, int(q["x"][0]), int(q["y"][0])))
+                return self.reply(
+                    cursor_profiles(data, int(q["x"][0]), int(q["y"][0]), p)
+                )
             if url.path == "/view":
                 query = parse_qs(url.query)
                 buf = view(

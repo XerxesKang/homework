@@ -46,6 +46,9 @@ class Settings:
     notch: float = 20.67
     S: float = 201.6
     seconds: float = 60
+    cd_low_pct: float = 5
+    cd_high_pct: float = 15
+    angle_pct: float = 10
 
     full_development: bool = True
     source_type: str = "annular"
@@ -106,6 +109,11 @@ class Settings:
                 raise ValueError(f"{name} 必须是有限数值")
         if any(type(v) is not int for v in (self.N, self.Ns, self.m, self.periods)):
             raise ValueError("N、Ns、m、periods 必须为整数")
+        if not (
+            0 <= self.cd_low_pct < self.cd_high_pct <= 100
+            and 0 <= self.angle_pct <= 100
+        ):
+            raise ValueError("CD 高度下限须小于上限，测量高度须在 0–100% 之间")
         if self.N < 1:
             raise ValueError("掩膜与晶圆共用的网格点数 N 须为正整数")
         if self.Ns < 1:
@@ -770,7 +778,9 @@ def _order_fields(data, j, h, weight, z):
         scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, None)
         bulk = scalar.T * r[:, 5:8]
     else:
-        transfer = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, np.arctan2(fy, fx))
+        transfer = _film_transfer(
+            *r[:, 10:].T, z[h - 1 : h], thickness, np.arctan2(fy, fx)
+        )
         bulk = np.einsum("cpf,fp->fc", transfer[0], sp)
     return {
         "source_index": j,

@@ -471,12 +471,12 @@ class Development(unittest.TestCase):
             fit = fit_profile(x, h if ridge else 4 - h, 5, 4)
             self.assertEqual(fit["ridge"], ridge)
             assert_allclose(fit["angles"], [45, 45])
-            assert_allclose(fit["walls"], fit["fitted"], atol=1e-12)
-            expected = [9.2, 6, 2.8]
-            assert_allclose(fit["cd"][::4], expected if ridge else expected[::-1])
+            assert_allclose(fit["walls"], fit["tangent"], atol=1e-12)
+            self.assertAlmostEqual(fit["mean_cd"], 9.2 if ridge else 2.8)
+            self.assertAlmostEqual(fit["angle_height"], 0.4)
         self.assertIsNone(fit_profile(x, h, 0, 4))
         self.assertIsNone(fit_profile(x, h * 0, 5, 4))
-        self.assertIsNone(fit_profile(x, h * 0.75, 5, 4))
+        self.assertIsNone(fit_profile(x, h * 0.75, 5, 4, 5, 15, 85))
 
     def test_identical_sections_match_full_grid(self):
         rng = np.random.default_rng(42)
@@ -621,6 +621,19 @@ class Development(unittest.TestCase):
             assert_allclose(r["rate"], development_rate(r["peb"], q))
             if model != p.model:
                 self.assertIsNot(r["arrival"], baseline["arrival"])
+
+    def test_curved_profile(self):
+        t = np.arange(-4.0, 5.0)
+        x, h = t * abs(t), 4 - abs(t)
+        fit = fit_profile(x, h, 4, 4)
+        self.assertAlmostEqual(fit["mean_cd"], 25.91555555555556)
+        self.assertNotAlmostEqual(fit["mean_cd"], fit["cd"][25])
+        assert_allclose(fit["angles"], 7.849749245)
+        alt = fit_profile(x, h, 4, 4, 5, 30, 25)
+        self.assertAlmostEqual(alt["mean_cd"], 21.92353333333333)
+        assert_allclose(alt["angles"], 9.7275785514)
+        with self.assertRaises(ValueError):
+            Settings(cd_low_pct=16).validate()
 
     def test_cutoff_and_cache(self):
         p = Settings(length=8000, periods=3)

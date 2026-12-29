@@ -223,7 +223,7 @@ const stages=[
  ['显影速率',{rate:'局部溶解速率'},'正性光刻胶显影模型。亮区的局部溶解速度较快。'],
  ['到达时间',{arrival:'显影液到达时间'},'使用一阶快速行进法，从胶层顶部沿三维空间传播。'],
  ['剩余胶',{remaining:'显影后胶形'},'亮区表示保留的光刻胶，暗区表示显影液已到达。'],
- ['胶厚',{height:'剩余胶厚 · 轮廓拟合'},'点击胶线或开口。绿线拟合原胶厚 20%–80% 区间，圆点为 90%、50%、10% 高度的边界。']
+ ['胶厚',{height:'剩余胶厚 · 轮廓拟合'},'点击胶线或开口。绿线为 CD 平均区间内的拟合曲线，圆点标出切线角测量位置。高度从胶底起算，可在 Wafer 侧调整。']
 ];
 const colors=['#0a1534','#183c80','#176fa2','#19a8ae','#71d4a6','#e3ea7a','#ffce52'];
 $('scale').style.background='linear-gradient(to right,'+colors.join(',')+')';
@@ -238,7 +238,7 @@ const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',ez_mode:'三处变迹模型',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
  imaging:{vector:'矢量模型',scalar:'Abbe 标量'},
@@ -726,10 +726,8 @@ function lineChart(canvas,vals,index,fit){
   const xx=v=>position(v/slice.a.step+slice.a.mid),yy=v=>bottom-(bottom-top)*(v-lo)/(hi-lo);
   g.setLineDash([]);g.strokeStyle='#00836e';g.fillStyle='#00836e';g.lineWidth=2.5;
   for(const side of [0,1]){
-   g.beginPath();for(const i of [1,7])g.lineTo(xx(fit.fitted[i][side]),yy(fit.levels[i]));g.stroke();
-   for(const i of [0,4,8]){
-    g.beginPath();g.arc(xx(fit.walls[i][side]),yy(fit.levels[i]),3,0,2*Math.PI);g.fill();
-   }
+   g.beginPath();fit.levels.forEach((z,i)=>g.lineTo(xx(fit.walls[i][side]),yy(z)));g.stroke();
+   g.beginPath();g.arc(xx(fit.angle_points[side]),yy(fit.angle_height),3,0,2*Math.PI);g.fill();
   }
  }
 }
@@ -787,7 +785,7 @@ function drawCharts(){
   }else lineChart(el,vals,k?y:x,slice.fits?.[k]);
   if(slice.fits){
    const fit=slice.fits[k];
-   $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 上/中/下 CD '+[8,4,0].map(i=>fmt(fit.cd[i])).join(' / ')+' nm':'无完整双侧轮廓';
+   $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 平均 CD '+fmt(fit.mean_cd)+' nm':'无双侧轮廓或测量高度未覆盖';
    if(fit)$(id+'Label').textContent=axisName+' · 左/右 '+fit.angles.map(v=>v.toFixed(1)+'°').join(' / ');
   }
   setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ 0 – '+fmt(result.z.at(-1))+' nm':''),right);
@@ -809,6 +807,7 @@ async function render(){
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
   $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，光瞳内振幅为 1，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
+  if(fits)$('hint').textContent+=' 当前 CD 区间 '+result.settings.cd_low_pct+'%–'+result.settings.cd_high_pct+'%，侧壁角高度 '+result.settings.angle_pct+'%。';
   $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
   $('xleft').textContent=fmt(-a.mid*a.step);$('xright').textContent=fmt((n-1-a.mid)*a.step);

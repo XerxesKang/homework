@@ -291,18 +291,26 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
 
     if key in SOURCE_KEYS or key in PUPIL_KEYS:
         column = row = p.N // 2
-    for axis, fit in zip("xy", cursor_profiles(data, column, row)):
+    for axis, fit in zip("xy", cursor_profiles(data, column, row, p)):
         if fit:
             csv(
                 "profile_" + axis,
-                "height_nm,left_nm,right_nm,fit_left_nm,fit_right_nm,cd_nm,left_deg,right_deg,ridge",
+                "height_nm,left_nm,right_nm,tangent_left_nm,tangent_right_nm,cd_nm,left_deg,right_deg,ridge,mean_cd_nm,angle_height_nm",
                 np.column_stack(
                     (
                         fit["levels"],
                         fit["walls"],
-                        fit["fitted"],
+                        fit["tangent"],
                         fit["cd"],
-                        np.tile([*fit["angles"], int(fit["ridge"])], (9, 1)),
+                        np.tile(
+                            [
+                                *fit["angles"],
+                                int(fit["ridge"]),
+                                fit["mean_cd"],
+                                fit["angle_height"],
+                            ],
+                            (len(fit["cd"]), 1),
+                        ),
                     )
                 ),
             )

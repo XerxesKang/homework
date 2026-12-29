@@ -72,6 +72,7 @@ p.model = 'ENHANCED NORCH';
 p.r_base = 1; p.k_enh = 114.6; p.k_inh = 1/0.036-1; p.inhibition = 2;
 p.r_max = 115.6; p.r_min = 0.036; p.threshold = 0.65;
 p.exponent = 1.97; p.notch = 20.67; p.S = 201.6; p.seconds = 60;
+p.cd_low_pct=5; p.cd_high_pct=15; p.angle_pct=10;
 p.fullDevelopment = true;
 p.imaging = 'vector';
 p.ez_mode = 'A';  % A: SPK, B: SP at all three pupils.
@@ -129,6 +130,10 @@ assert(isstruct(doc) && isscalar(doc) && isfield(doc,'schema') && ...
     isstruct(doc.parameters) && isscalar(doc.parameters),'请选择 LithoLab 参数 JSON 文件');
 p=defaults(false);
 names=fieldnames(p);
+for field={'cd_low_pct','cd_high_pct','angle_pct'}
+    key=field{1};
+    if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
+end
 assert(numel(fieldnames(doc.parameters))==numel(names)-2,'参数字段缺失或不兼容');
 for j=1:numel(names)
     key=names{j};
@@ -214,6 +219,8 @@ assert(min([p.dx p.dz p.mag p.pitch p.wavelength p.S p.r_min p.exponent])>0, ...
 assert(min([p.dose p.C p.seconds p.diffusion p.r_max])>=0 && ...
     p.notch>1 && p.threshold>0 && p.threshold<1,'请检查曝光、烘烤及显影参数');
 
+assert(p.cd_low_pct>=0 && p.cd_low_pct<p.cd_high_pct && p.cd_high_pct<=100 && ...
+    p.angle_pct>=0 && p.angle_pct<=100,'CD 高度下限须小于上限，测量高度须在 0–100% 之间');
 checkFilms(p.films);
 assert(p.m==fix(p.m) && p.m>1 && p.m<size(p.films,1),'胶层序号须为中间层编号');
 assert(p.NA>0 && p.NA<min(p.films(1,1),1/p.mag),'NA 超出传播范围');
@@ -1196,41 +1203,48 @@ elseif v.range(1)==v.range(2)
 end
 end
 
-function fit=fitProfile(x,h,index,d)
-% Follow one half-height feature, stopping before each neighbouring feature.
+function fit=fitProfile(x,h,index,d,cdLow,cdHigh,anglePct)
+if nargin<5, cdLow=5; end
+if nargin<6, cdHigh=15; end
+if nargin<7, anglePct=10; end
+assert(0<=cdLow && cdLow<cdHigh && cdHigh<=100 && anglePct>=0 && anglePct<=100 && d>0,'无效的轮廓测量高度');
 x=x(:); h=h(:); fit=[];
-ridge=h(index)>=d/2; signH=2*ridge-1;
+ridge=h(index)>=d/2;
 edges=find(diff(h>=d/2));
 j=find(edges>=index,1);
 if isempty(j) || j==1, return; end
-lo=1; hi=numel(x);
-if j>2, lo=edges(j-2)+1; end
-if j<numel(edges), hi=edges(j+1); end
-[~,peak]=max(signH*h(edges(j-1)+1:edges(j)));
-peak=peak+edges(j-1);
-levels=d*(1:9)'/10; walls=zeros(9,2);
+low=d*cdLow/100; high=d*cdHigh/100; target=d*anglePct/100;
+levels=linspace(low,high,51).'; walls=zeros(51,2);
 for side=1:2
-    if side==1, ids=peak:-1:lo; else, ids=peak:hi; end
-    u=x(ids); v=h(ids);
-    for k=1:9
-        z=levels(k);
-        i=find(signH*(v(1:end-1)-z)>=0 & signH*(v(2:end)-z)<0);
-        if numel(i)~=1, return; end
-        walls(k,side)=u(i)+(z-v(i))*(u(i+1)-u(i))/(v(i+1)-v(i));
-    end
+    a=edges(j-2+side); b=a+1;
+    direction=sign(h(b)-h(a));
+    while a>1 && direction*(h(a)-h(a-1))>0, a=a-1; end
+    while b<numel(h) && direction*(h(b+1)-h(b))>0, b=b+1; end
+    ids=a:b; if direction<0, ids=fliplr(ids); end
+    v=h(ids); u=x(ids);
+    if v(1)>min(low,target) || v(end)<max(high,target), return; end
+    curve=pchip(v,u);
+    walls(:,side)=ppval(curve,levels);
+    points(side)=ppval(curve,target);
+    k=min(numel(v)-1,find(v<=target,1,'last'));
+    slope(side)=polyval(polyder(curve.coefs(k,:)),target-v(k));
+    % Two-point Gauss integration is exact on each cubic interval.
+    cuts=[low;v(v>low & v<high);high];
+    half=diff(cuts)/2; mid=cuts(1:end-1)+half;
+    means(side)=sum(half.*(ppval(curve,mid-half/sqrt(3))+ppval(curve,mid+half/sqrt(3))))/(high-low);
 end
 cd=walls(:,2)-walls(:,1);
-if any(cd<=0), return; end
-design=[levels ones(9,1)];
-coeff=design(2:8,:)\walls(2:8,:);
-fit=struct('ridge',ridge,'levels',levels,'walls',walls,'cd',cd,...
-    'fitted',design*coeff,'angles',atan2d(1,abs(coeff(1,:))));
+if any(cd<=0) || points(1)>=points(2), return; end
+fit=struct('ridge',ridge,'levels',levels,'walls',walls,'cd',cd,'mean_cd',diff(means),...
+    'tangent',points+(levels-target).*slope,'angle_height',target,'angle_points',points,...
+    'angles',atan2d(1,abs(slope)));
 end
 
 function fits=cursorProfiles(r,idx)
-d=r.z_edges(end);
-fits={fitProfile(r.x,r.height(idx(2),:),idx(1),d),...
-      fitProfile(r.x,r.height(:,idx(1)),idx(2),d)};
+p=r.params;
+args={r.z_edges(end),p.cd_low_pct,p.cd_high_pct,p.angle_pct};
+fits={fitProfile(r.x,r.height(idx(2),:),idx(1),args{:}),...
+      fitProfile(r.x,r.height(:,idx(1)),idx(2),args{:})};
 end
 
 function rate = rateModel(peb,p)
@@ -1355,8 +1369,8 @@ for j=1:2
     fit=fits{j};
     if isempty(fit), continue; end
     writeTable(fullfile(folder,['profile_' axesNames(j) '.csv']),...
-        'height_nm,left_nm,right_nm,fit_left_nm,fit_right_nm,cd_nm,left_deg,right_deg,ridge',...
-        [fit.levels fit.walls fit.fitted fit.cd repmat([fit.angles fit.ridge],9,1)]);
+        'height_nm,left_nm,right_nm,tangent_left_nm,tangent_right_nm,cd_nm,left_deg,right_deg,ridge,mean_cd_nm,angle_height_nm',...
+        [fit.levels fit.walls fit.tangent fit.cd repmat([fit.angles fit.ridge fit.mean_cd fit.angle_height],numel(fit.cd),1)]);
 end
 writeTable(fullfile(folder,'sources.csv'),'index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez', ...
     [(1:size(rays,1)).' rays]);
@@ -1575,7 +1589,7 @@ ampAx=axes('Parent',page,'Units','normalized','Position',[.63 .01 .36 .16],'Tag'
 % Wafer: avoid mixing mask coordinates and image-side sampling.
 page=pages{4};
 waferMode = control(page,'popupmenu',[0 .907 1 .085], ...
-    {'采样与膜系','曝光与烘烤','显影速率模型'},'Tag','waferMode','Callback',@waferPage);
+    {'采样与膜系','曝光与烘烤','显影速率模型','轮廓测量'},'Tag','waferMode','Callback',@waferPage);
 fieldBox(page,'N','掩膜与晶圆网格 N',0,.773);
 fieldBox(page,'NA','像方数值孔径 NA',1,.773);
 fieldBox(page,'m','胶层序号  m',0,.504);
@@ -1590,6 +1604,9 @@ stackPanel=uipanel('Parent',page,'Units','normalized','Position',[.72 .268 .28 .
 stackAx=axes('Parent',stackPanel,'Units','normalized','Position',[0 0 1 1],'Tag','filmStack');
 addFilm=control(page,'pushbutton',[0 .184 .48 .07],'+ 插入底层膜','Callback',@(~,~) editFilm(1));
 delFilm=control(page,'pushbutton',[.52 .184 .48 .07],'移除底层膜','Callback',@(~,~) editFilm(-1));
+fieldBox(page,'cd_low_pct','CD 高度下限 / %',0,.773);
+fieldBox(page,'cd_high_pct','CD 高度上限 / %',1,.773);
+fieldBox(page,'angle_pct','侧壁角高度 / %',0,.636);
 fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
 fieldBox(page,'C','曝光常数  C',1,.773);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
@@ -1769,6 +1786,7 @@ restorePlotTarget(fig,priorFigure);
         toggleFields({'N','NA','m','dx','dz'},num==1);
         show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
         toggleFields({'dose','C','diffusion'},num==2);
+        toggleFields({'cd_low_pct','cd_high_pct','angle_pct'},num==4);
         show(modelBox,num==3);
         model=get(modelBox,'Value');
         toggleFields({'exponent'},num==3);
@@ -2318,16 +2336,16 @@ end
 
 function drawFit(ax,fit,label)
 if isempty(fit)
-    title(ax,[label ' · 无完整双侧轮廓']); return
+    title(ax,[label ' · 无双侧轮廓或测量高度未覆盖']); return
 end
 for side=1:2
-    line(ax,fit.fitted([2 8],side),fit.levels([2 8]),'Color',[0 .52 .42],'LineWidth',2);
-    line(ax,fit.walls([1 5 9],side),fit.levels([1 5 9]),'Color',[0 .52 .42],...
+    line(ax,fit.walls(:,side),fit.levels,'Color',[0 .52 .42],'LineWidth',2);
+    line(ax,fit.angle_points(side),fit.angle_height,'Color',[0 .52 .42],...
         'LineStyle','none','Marker','o');
 end
 kind='开口'; if fit.ridge, kind='胶线'; end
 title(ax,{sprintf('%s · %s   左/右侧壁角 %.2f° / %.2f°',label,kind,fit.angles),...
-    sprintf('上/中/下 CD   %.4g / %.4g / %.4g nm',fit.cd([9 5 1]))},'FontSize',9);
+    sprintf('CD %.4g nm (%.4g–%.4g nm) · 角度位置 %.4g nm',fit.mean_cd,fit.levels(1),fit.levels(end),fit.angle_height)},'FontSize',9);
 end
 
 function surfaceView(ax,v,unit,azimuth)
