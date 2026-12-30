@@ -75,20 +75,19 @@ near(LithoLab('rate',[0 .65 1],p),[115.6 7.01690223 .036],1e-8);
 % Baseline from Python litholab.process.simulate(Settings()).
 near(max(r.air(:)),0.7067731893335658,1e-12);
 near(max(r.bulk(:)),0.5365897906342934,1e-12);
-near(max(r.arrival(:)),19127.162729863485,1e-5);
+near(max(r.arrival(:)),18850.18994701176,1e-5);
 near(r.z,10:20:690,0); near(r.source_axis,linspace(-1,1,9),0);
 near(r.air_defocus,p.defocus+r.z,0);
 q=p; q.defocus=p.defocus+r.z(end);
 shifted=LithoLab('simulate',q);
 near(r.air3d(:,:,end),shifted.air,1e-11);
 near(r.latent,exp(-p.C*p.dose*r.bulk),1e-13);
-near(r.latent_edges(:,:,2:end-1),(r.latent(:,:,1:end-1)+r.latent(:,:,2:end))/2,1e-14);
-q=p; q.latent_half_step=true; fine=LithoLab("simulate",q,r);
-near(fine.latent,r.latent,0); near(fine.latent_edges,exp(-p.C*p.dose*r.bulk_edges),1e-13);
-near(min(fine.height(:)),68.30255060903494,1e-5);
-near(mean([r.peb(:);r.peb_edges(:)]),mean([r.latent(:);r.latent_edges(:)]),1e-13);
+near(mean(r.peb(:)),mean(r.latent(:)),1e-13);
+assert(all(all(r.arrival(:,:,1)==0)));
+assert(isequal(r.remaining,r.arrival>p.seconds));
+near(r.height,sum(r.remaining,3)*20,0);
 assert(all(isfinite(r.arrival(:))));
-near(min(r.height(:)),68.09783679651412,1e-5);
+near(min(r.height(:)),80,1e-5);
 v = LithoLab('views',r,'bulk',[22 30 9]);
 near(v.xy,r.bulk(:,:,9),0);
 near(v.xz,squeeze(r.bulk(30,:,:)).',0);
@@ -118,11 +117,11 @@ end
 p.seconds = 0;
 zeroTime = LithoLab('simulate',p,r);
 assert(isequal(r.arrival,zeroTime.arrival));
-near(zeroTime.height,700*ones(p.N),1e-12);
+near(zeroTime.height,680*ones(p.N),1e-12);
 p.dose = 0; p.seconds = 60;
 dark = LithoLab('simulate',p,r);
 near(dark.rate,p.r_min*ones(size(r.rate)),1e-12);
-near(dark.height,(700-p.seconds*p.r_min)*ones(p.N),1e-10);
+near(dark.height,680*ones(p.N),1e-10);
 disp('PASS   caching, zero development time and uniform dissolution');
 
 p = LithoLab('defaults');
@@ -235,7 +234,7 @@ feval(get(control('run'),'Callback'),[],[]);
 waitForRun(fig);
 r = getappdata(fig,'result');
 assert(strcmp(r.params.model,'ENHANCED MACK'));
-assert(r.params.seconds==0 && all(r.height(:)==700) && ~r.params.fullDevelopment);
+assert(r.params.seconds==0 && all(r.height(:)==700-700/numel(r.z)) && ~r.params.fullDevelopment);
 assert(strcmp(r.params.maskType,'denseHoles') && strcmp(r.params.polarization,'s'));
 assert(r.params.waveRotation==37 && isfield(r,'hole_orders'));
 choose(control('stage'),find(strcmp(items(:,1),'arrival')));
@@ -488,7 +487,7 @@ p.Ns=1; p.sigma_i=0; p.dz=365/6;
 p.films=[1 0 0;1.5 0 365/3;1 0 0];
 r=LithoLab('simulate',p);
 near(reshape(r.bulk(1,1,:),1,[]),[13/12 13/12],1e-12);
-near(reshape(r.bulk_edges(1,1,:),1,[]),[1.5 2/3 1.5],1e-12);
+near(reshape(r.bulk_edges(1,1,:),1,[]),[1.5 1.5],1e-12);
 disp('PASS   off-grid illumination and unscaled standing-wave peaks');
 end
 
@@ -500,7 +499,7 @@ for angle=[0 90]
         p.fullDevelopment=full;
         r=LithoLab('simulate',p);
         % Perturb only a seed speed (T=0 by definition) to force the full grid.
-        previous=r; previous.rate_edges(1,1,1)=2*r.rate_edges(1,1,1); previous.timeLimit=-1;
+        previous=r; previous.rate(1,1,1)=2*r.rate(1,1,1); previous.timeLimit=-1;
         ref=LithoLab('simulate',p,previous);
         assert(isequal(r.arrival,ref.arrival) && isequal(r.remaining,ref.remaining));
         assert(isequal(r.height,ref.height));
@@ -702,7 +701,7 @@ for compiled = [false true]
     assert(isequal(cut.remaining,ref.remaining));
     assert(all(isinf(cut.arrival(cut.remaining))));
     near(cut.arrival(~cut.remaining),ref.arrival(~ref.remaining),1e-6);
-    near(cut.height,ref.height,ref.z(2));
+    near(cut.height,ref.height,0);
     fprintf('PASS   %s cutoff %.3f s, %d of %d voxels reached, max height error %.3g nm\n', ...
         cut.solver,cut.timing.development,nnz(~cut.remaining),numel(cut.remaining), ...
         max(abs(cut.height(:)-ref.height(:))));
@@ -710,8 +709,8 @@ for compiled = [false true]
     assert(all(isfinite(v.range)));
     p.seconds=0;
     zero=LithoLab('simulate',p,cut);
-    assert(nnz(isfinite(zero.arrival))==0 && nnz(isfinite(zero.arrival_edges))==p.N^2);
-    near(zero.height,700*ones(p.N),1e-12);
+    assert(nnz(isfinite(zero.arrival))==p.N^2 && all(all(zero.arrival(:,:,1)==0)));
+    near(zero.height,680*ones(p.N),1e-12);
     p.seconds=60;
     later=LithoLab('simulate',p,zero);
     assert(isequal(later.remaining,ref.remaining));

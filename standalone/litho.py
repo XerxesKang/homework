@@ -31,7 +31,6 @@ class Settings:
     mag: float = 0.25
     sigma_i: float = 0.5
     bulk_data: tuple = ()
-    latent_half_step: bool = False
     bulk_xz: bool = False
     relative_rc: bool = False
     sigma_grid: bool = False
@@ -101,7 +100,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("latent_half_step", "bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
+            if name in ("bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -966,7 +965,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         source["jones_ill"] = np.moveaxis(source["jones_ill"][source_order], 0, -1)
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
-    z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
+    edges = np.linspace(0, d[m], max(2, int(np.ceil(d[m] / p.dz))) + 1)
+    # Surface optics are separate diagnostics, never process voxels.
+    z = np.r_[0, (edges[:-1] + edges[1:]) / 2, d[m]]
     N, w = p.N, p.wavelength
     axis = np.arange(N) - N // 2
     ix, iy = np.meshgrid(axis, axis)
@@ -1101,7 +1102,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
-    raw_peak = float(bulk[1::2].max())
+    raw_peak = float(bulk[1:-1].max())
     factor = peak_factor(p.bulk_target, raw_peak)
     if p.bulk_target:
         bulk *= factor
@@ -1154,12 +1155,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
         "air": cache["air"] if reuse_air else n[0] * air[0],
-        "air3d": cache["air3d"] if reuse_air else n[0] * air[1::2],
-        "air_defocus": p.defocus + z[1::2],
-        "bulk": bulk[1::2],
-        "bulk_edges": bulk[::2],
-        "z": z[1::2],
-        "z_edges": z[::2],
+        "air3d": cache["air3d"] if reuse_air else n[0] * air[1:-1],
+        "air_defocus": p.defocus + z[1:-1],
+        "bulk": bulk[1:-1],
+        "bulk_edges": bulk[[0, -1]],
+        "z": z[1:-1],
+        "z_edges": edges,
         "x": x * p.mag,
         "frequency": axis * df,
     }
@@ -1268,7 +1269,7 @@ def development_rate(peb, p):
 
 
 def fmm3d_develop(rate, spacing, limit=None):
-    """First-order isotropic Eikonal solve with an exposed z=0 seed plane."""
+    """First-order isotropic Eikonal solve with the first sampled plane seeded at t=0."""
     if not np.isfinite(rate).all() or rate.min() <= 0:
         raise ValueError("显影速率须为正且有限")
     if limit is not None and (not np.isfinite(limit) or limit < 0):
@@ -1298,59 +1299,10 @@ def fmm3d_develop(rate, spacing, limit=None):
     return arrival
 
 
-def _front_estimates(arrival, rate, spacing, upper, found):
-    """One causal upwind update at first retained points for height interpolation.
-
-    Use only neighbors reached at the cutoff. Trial times never propagate.
-    """
-    y, x = np.nonzero(found)
-    z = upper[y, x]
-    pos = [z, y, x]
-    neighbors = []
-    for axis, n in enumerate(arrival.shape):
-        pair = []
-        for sign in (-1, 1):
-            idx = pos.copy()
-            j = pos[axis] + sign
-            idx[axis] = j.clip(0, n - 1)
-            pair.append(np.where((j >= 0) & (j < n), arrival[tuple(idx)], np.inf))
-        neighbors.append(np.minimum(*pair))
-    a = np.stack(neighbors, axis=1)
-    order = a.argsort(axis=1)
-    a = np.take_along_axis(a, order, axis=1)
-    w = (1 / np.square(spacing))[order]
-    mean = a[:, 0].copy()
-    weight = w[:, 0].copy()
-    residual = 1 / rate[z, y, x] ** 2
-    root = mean + np.sqrt(residual / weight)
-    for k in (1, 2):
-        use = root > a[:, k]
-        gap = a[use, k] - mean[use]
-        wk = w[use, k]
-        total = weight[use] + wk
-        residual[use] -= gap**2 * weight[use] * wk / total
-        mean[use] += gap * wk / total
-        weight[use] = total
-        root[use] = mean[use] + np.sqrt(np.maximum(0, residual[use] / total))
-    return root
-
-
-def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
-    """First retained point in each column, with linear sub-voxel interpolation."""
+def remaining_profile(arrival, z, seconds):
+    """Count intact voxels including disconnected material. No front interpolation."""
     remaining = arrival > seconds
-    upper = remaining.argmax(axis=0)
-    lower = np.maximum(0, upper - 1)
-
-    def sample(index):
-        return np.take_along_axis(arrival, index[None], axis=0)[0]
-
-    a, b = sample(lower), sample(upper)
-    found = remaining.any(axis=0)
-    if rate is not None and found.any():
-        b[found] = _front_estimates(arrival, rate, spacing, upper, found)
-    fraction = np.divide(seconds - a, b - a, out=np.zeros_like(a), where=b > a)
-    surface = z[lower] + fraction * (z[upper] - z[lower])
-    return remaining, np.where(found, z[-1] - surface, 0)
+    return remaining, remaining.sum(axis=0) * (z[1] - z[0])
 
 
 def update_plan(old, p):
@@ -1367,7 +1319,7 @@ def update_plan(old, p):
         )
     elif old and old.bulk_data:
         plan = optical_changes(None, p)
-    plan["latent"] = plan["bulk"] or changed("dose", "C", "latent_half_step")
+    plan["latent"] = plan["bulk"] or changed("dose", "C")
     plan["peb"] = plan["latent"] or changed("diffusion")
     kinetics = ["model", "exponent"]
     if p.model == "ENHANCED MACK":
@@ -1397,7 +1349,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if p is None:
         p = Settings()
     p.validate()
-    if previous is not None and "z_edges" not in previous[1]:
+    if previous is not None and ("z_edges" not in previous[1] or "arrival_edges" in previous[1]):
         previous = None
     old, results = previous or (None, None)
     plan = update_plan(old, p)
@@ -1413,8 +1365,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         # Store a single copy along the invariant lateral direction.
         bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
         edges = np.linspace(0, p.films[p.m - 1][2], len(a) + 1)
-        faces = np.concatenate((bulk[:1], (bulk[1:] + bulk[:-1]) / 2, bulk[-1:]))
-        data = dict(bulk=bulk, bulk_edges=faces, z_edges=edges,
+        data = dict(bulk=bulk, z_edges=edges,
                     z=(edges[1:] + edges[:-1]) / 2, raw_bulk_peak=float(a.max()),
                     bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
     elif plan["bulk"]:
@@ -1429,63 +1380,26 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         )
     else:
         data = results.copy()
-    # Interleave physical cell faces and centers on a uniform half-step mesh.
-    z = np.linspace(0, data["z_edges"][-1], 2 * len(data["z"]) + 1)
-    spacing = (z[1], p.dx, p.dx)
-
-    def mesh(key):
-        values = np.empty((len(z), *data[key].shape[1:]))
-        values[::2], values[1::2] = data[key + "_edges"], data[key]
-        return values
-
-    def save(key, values):
-        data[key], data[key + "_edges"] = values[1::2], values[::2]
-
+    dz = data["z_edges"][-1] / len(data["z"])
+    spacing = (dz, p.dx, p.dx)
     if plan["latent"]:
         progress("曝光潜像", 0, 1)
-        scale = -p.C * p.dose
-        data["latent"] = centers = np.exp(scale * data["bulk"])
-        if p.latent_half_step:
-            data["latent_edges"] = np.exp(scale * data["bulk_edges"])
-        else:
-            # Keep physical surfaces independent. Only PEB needs interior faces.
-            faces = np.empty_like(data["bulk_edges"])
-            faces[[0, -1]] = np.exp(scale * data["bulk_edges"][[0, -1]])
-            np.add(centers[:-1], centers[1:], out=faces[1:-1])
-            faces[1:-1] *= 0.5
-            data["latent_edges"] = faces
+        data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
     if plan["peb"]:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
-        save(
-            "peb",
-            gaussian_filter(
-                mesh("latent"),
-                sigma,
-                mode="reflect",
-                radius=np.ceil(3 * sigma).astype(int),
-            ),
+        data["peb"] = gaussian_filter(
+            data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
         )
     if plan["rate"]:
-        save("rate", development_rate(mesh("peb"), p))
+        data["rate"] = development_rate(data["peb"], p)
     limit = None if p.full_development else p.seconds
-    rate = mesh("rate") if limit is not None else None
     if plan["arrival"]:
         progress("全量显影" if p.full_development else "限时显影", 0, 1)
-        save(
-            "arrival",
-            fmm3d_develop(rate if rate is not None else mesh("rate"), spacing, limit),
-        )
-    remaining, data["height"] = remaining_profile(
-        mesh("arrival"),
-        z,
-        p.seconds,
-        None if p.full_development else rate,
-        spacing,
-    )
+        data["arrival"] = fmm3d_develop(data["rate"], spacing, limit)
+    data["remaining"], data["height"] = remaining_profile(data["arrival"], data["z"], p.seconds)
     if p.bulk_data:
         data["height"] = np.broadcast_to(data["height"], (p.N, p.N))
-    save("remaining", remaining)
     data["solver"] = "scikit-fmm order 1"
     data["timeLimit"] = np.inf if limit is None else limit
     data["elapsed"] = time.perf_counter() - started
@@ -2161,7 +2075,7 @@ const stages=[
  ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
  ['烘烤',{peb:'PEB 后浓度'},'三维高斯扩散使用对称边界。扩散长度由烘烤参数控制。'],
  ['显影速率',{rate:'局部溶解速率'},'正性光刻胶显影模型。亮区的局部溶解速度较快。'],
- ['到达时间',{arrival:'显影液到达时间'},'使用一阶快速行进法，从胶层顶部沿三维空间传播。'],
+ ['到达时间',{arrival:'显影液到达时间'},'使用一阶快速行进法，首层采样点到达时间为 0。'],
  ['剩余胶',{remaining:'显影后胶形'},'亮区表示保留的光刻胶，暗区表示显影液已到达。'],
  ['胶厚',{height:'剩余胶厚 · 轮廓拟合'},'点击胶线或开口。绿线为 CD 平均区间内的拟合曲线，圆点标出切线角测量位置。高度从胶底起算，可在 Wafer 侧调整。']
 ];
@@ -2177,7 +2091,7 @@ const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',sigma_grid:'仅在 ±σₒ 范围采样（默认 ±1）',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',relative_rc:'相对 RC（以各光源点零级为基准）',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',bulk_data:'导入体像 TXT / CSV · 行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',bulk_xz:'截面为 XZ（默认 YZ）',latent_half_step:'潜像按 dz/2 计算（默认 dz）',bulk_target:'体像目标峰值（0 关闭）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',bulk_data:'导入体像 TXT / CSV · 行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',bulk_xz:'截面为 XZ（默认 YZ）',bulk_target:'体像目标峰值（0 关闭）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
  imaging:{vector:'Vector SPK',sp:'Vector SP',scalar:'Abbe 标量'},
@@ -2256,7 +2170,7 @@ function buildControls(){
      }
      input.placeholder='选择本机 TXT 或直接粘贴矩阵';
     }
-   }else if(['invert','ellipse','sigma_grid','relative_rc','bulk_xz','latent_half_step'].includes(key)){
+   }else if(['invert','ellipse','sigma_grid','relative_rc','bulk_xz'].includes(key)){
     input.type='checkbox';caption.className='check';caption.prepend(input);
     label.className='wide';
    }else{input.type='number';input.step='any';}
@@ -2365,7 +2279,7 @@ function adapt(){
  for(const [k,visible] of Object.entries(show))$('wrap_'+k).hidden=!visible;
  const full=entry('full_development').checked;
  $('scope').textContent=full?'全量计算':'限时计算';
- $('scopeHint').textContent=full?'改变显影时间时可复用完整到达时间场。':'达到指定时间即停止传播，未到达区域显示为灰色。胶厚为前沿插值估计。';
+ $('scopeHint').textContent=full?'改变显影时间时可复用完整到达时间场。':'达到指定时间即停止传播，未到达区域显示为灰色。胶厚按剩余体素计数。';
 }
 function modelKey(p){
  return p.imaging==='vector'&&p.ez_mode==='B'?'sp':p.imaging;
@@ -2777,8 +2691,8 @@ async function render(){
   const limited=!result.settings.full_development;
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
-  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，使用光瞳振幅变迹，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 限时模式使用前沿暂估值插值。':'');
-  if(result.section&&key==='bulk')$('hint').textContent='导入 '+result.section+' 截面，正交方向恒定。内部边界取相邻均值，胶顶和胶底使用最近一行。';
+  $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，使用光瞳振幅变迹，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 胶厚按剩余体素计数。':'');
+  if(result.section&&key==='bulk')$('hint').textContent='导入 '+result.section+' 截面，正交方向恒定。工艺沿用输入网格，首层到达时间为 0。';
   if(fits)$('hint').textContent+=' 当前 CD 区间 '+result.settings.cd_low_pct+'%–'+result.settings.cd_high_pct+'%，侧壁角高度 '+result.settings.angle_pct+'%。';
   $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
@@ -2916,11 +2830,11 @@ def preview(p, previous=None):
             amplitude=pupil_map(amplitude),
         )
     slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
-    # Cell faces omit the air sweep. Workspace is additional.
-    volume_mib = p.N**2 * (49 * slices + 41 * (slices + 1)) / 1024**2
+    # Only the optical diagnostics use surface planes. Workspace is additional.
+    volume_mib = p.N**2 * (49 * slices + 24) / 1024**2
     if p.bulk_data:
         slices = len(p.bulk_data)
-        volume_mib = (p.N * (82 * slices + 41) + 8 * p.N**2) / 1024**2
+        volume_mib = (p.N * (41 * slices) + 8 * p.N**2) / 1024**2
     out.update(slices=slices, volume_mib=volume_mib, films=p.films, target=p.m)
     return out
 
@@ -2940,7 +2854,8 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"latent_half_step": False, "bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values.pop("latent_half_step", None)
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")

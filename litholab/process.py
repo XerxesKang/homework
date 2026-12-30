@@ -30,7 +30,7 @@ def development_rate(peb, p):
 
 
 def fmm3d_develop(rate, spacing, limit=None):
-    """First-order isotropic Eikonal solve with an exposed z=0 seed plane."""
+    """First-order isotropic Eikonal solve with the first sampled plane seeded at t=0."""
     if not np.isfinite(rate).all() or rate.min() <= 0:
         raise ValueError("显影速率须为正且有限")
     if limit is not None and (not np.isfinite(limit) or limit < 0):
@@ -60,59 +60,10 @@ def fmm3d_develop(rate, spacing, limit=None):
     return arrival
 
 
-def _front_estimates(arrival, rate, spacing, upper, found):
-    """One causal upwind update at first retained points for height interpolation.
-
-    Use only neighbors reached at the cutoff. Trial times never propagate.
-    """
-    y, x = np.nonzero(found)
-    z = upper[y, x]
-    pos = [z, y, x]
-    neighbors = []
-    for axis, n in enumerate(arrival.shape):
-        pair = []
-        for sign in (-1, 1):
-            idx = pos.copy()
-            j = pos[axis] + sign
-            idx[axis] = j.clip(0, n - 1)
-            pair.append(np.where((j >= 0) & (j < n), arrival[tuple(idx)], np.inf))
-        neighbors.append(np.minimum(*pair))
-    a = np.stack(neighbors, axis=1)
-    order = a.argsort(axis=1)
-    a = np.take_along_axis(a, order, axis=1)
-    w = (1 / np.square(spacing))[order]
-    mean = a[:, 0].copy()
-    weight = w[:, 0].copy()
-    residual = 1 / rate[z, y, x] ** 2
-    root = mean + np.sqrt(residual / weight)
-    for k in (1, 2):
-        use = root > a[:, k]
-        gap = a[use, k] - mean[use]
-        wk = w[use, k]
-        total = weight[use] + wk
-        residual[use] -= gap**2 * weight[use] * wk / total
-        mean[use] += gap * wk / total
-        weight[use] = total
-        root[use] = mean[use] + np.sqrt(np.maximum(0, residual[use] / total))
-    return root
-
-
-def remaining_profile(arrival, z, seconds, rate=None, spacing=None):
-    """First retained point in each column, with linear sub-voxel interpolation."""
+def remaining_profile(arrival, z, seconds):
+    """Count intact voxels including disconnected material. No front interpolation."""
     remaining = arrival > seconds
-    upper = remaining.argmax(axis=0)
-    lower = np.maximum(0, upper - 1)
-
-    def sample(index):
-        return np.take_along_axis(arrival, index[None], axis=0)[0]
-
-    a, b = sample(lower), sample(upper)
-    found = remaining.any(axis=0)
-    if rate is not None and found.any():
-        b[found] = _front_estimates(arrival, rate, spacing, upper, found)
-    fraction = np.divide(seconds - a, b - a, out=np.zeros_like(a), where=b > a)
-    surface = z[lower] + fraction * (z[upper] - z[lower])
-    return remaining, np.where(found, z[-1] - surface, 0)
+    return remaining, remaining.sum(axis=0) * (z[1] - z[0])
 
 
 def update_plan(old, p):
@@ -129,7 +80,7 @@ def update_plan(old, p):
         )
     elif old and old.bulk_data:
         plan = optical_changes(None, p)
-    plan["latent"] = plan["bulk"] or changed("dose", "C", "latent_half_step")
+    plan["latent"] = plan["bulk"] or changed("dose", "C")
     plan["peb"] = plan["latent"] or changed("diffusion")
     kinetics = ["model", "exponent"]
     if p.model == "ENHANCED MACK":
@@ -159,7 +110,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if p is None:
         p = Settings()
     p.validate()
-    if previous is not None and "z_edges" not in previous[1]:
+    if previous is not None and ("z_edges" not in previous[1] or "arrival_edges" in previous[1]):
         previous = None
     old, results = previous or (None, None)
     plan = update_plan(old, p)
@@ -175,8 +126,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         # Store a single copy along the invariant lateral direction.
         bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
         edges = np.linspace(0, p.films[p.m - 1][2], len(a) + 1)
-        faces = np.concatenate((bulk[:1], (bulk[1:] + bulk[:-1]) / 2, bulk[-1:]))
-        data = dict(bulk=bulk, bulk_edges=faces, z_edges=edges,
+        data = dict(bulk=bulk, z_edges=edges,
                     z=(edges[1:] + edges[:-1]) / 2, raw_bulk_peak=float(a.max()),
                     bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
     elif plan["bulk"]:
@@ -191,63 +141,26 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         )
     else:
         data = results.copy()
-    # Interleave physical cell faces and centers on a uniform half-step mesh.
-    z = np.linspace(0, data["z_edges"][-1], 2 * len(data["z"]) + 1)
-    spacing = (z[1], p.dx, p.dx)
-
-    def mesh(key):
-        values = np.empty((len(z), *data[key].shape[1:]))
-        values[::2], values[1::2] = data[key + "_edges"], data[key]
-        return values
-
-    def save(key, values):
-        data[key], data[key + "_edges"] = values[1::2], values[::2]
-
+    dz = data["z_edges"][-1] / len(data["z"])
+    spacing = (dz, p.dx, p.dx)
     if plan["latent"]:
         progress("曝光潜像", 0, 1)
-        scale = -p.C * p.dose
-        data["latent"] = centers = np.exp(scale * data["bulk"])
-        if p.latent_half_step:
-            data["latent_edges"] = np.exp(scale * data["bulk_edges"])
-        else:
-            # Keep physical surfaces independent. Only PEB needs interior faces.
-            faces = np.empty_like(data["bulk_edges"])
-            faces[[0, -1]] = np.exp(scale * data["bulk_edges"][[0, -1]])
-            np.add(centers[:-1], centers[1:], out=faces[1:-1])
-            faces[1:-1] *= 0.5
-            data["latent_edges"] = faces
+        data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
     if plan["peb"]:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
-        save(
-            "peb",
-            gaussian_filter(
-                mesh("latent"),
-                sigma,
-                mode="reflect",
-                radius=np.ceil(3 * sigma).astype(int),
-            ),
+        data["peb"] = gaussian_filter(
+            data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
         )
     if plan["rate"]:
-        save("rate", development_rate(mesh("peb"), p))
+        data["rate"] = development_rate(data["peb"], p)
     limit = None if p.full_development else p.seconds
-    rate = mesh("rate") if limit is not None else None
     if plan["arrival"]:
         progress("全量显影" if p.full_development else "限时显影", 0, 1)
-        save(
-            "arrival",
-            fmm3d_develop(rate if rate is not None else mesh("rate"), spacing, limit),
-        )
-    remaining, data["height"] = remaining_profile(
-        mesh("arrival"),
-        z,
-        p.seconds,
-        None if p.full_development else rate,
-        spacing,
-    )
+        data["arrival"] = fmm3d_develop(data["rate"], spacing, limit)
+    data["remaining"], data["height"] = remaining_profile(data["arrival"], data["z"], p.seconds)
     if p.bulk_data:
         data["height"] = np.broadcast_to(data["height"], (p.N, p.N))
-    save("remaining", remaining)
     data["solver"] = "scikit-fmm order 1"
     data["timeLimit"] = np.inf if limit is None else limit
     data["elapsed"] = time.perf_counter() - started

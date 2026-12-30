@@ -307,7 +307,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(live["slices"], len(r["z"]))
         self.assertGreater(live["wave_range"][1], 0.3)
         self.assertAlmostEqual(
-            live["volume_mib"], 9**2 * (175 * 49 + 176 * 41) / 1024**2
+            live["volume_mib"], 9**2 * (175 * 49 + 24) / 1024**2
         )
         self.assertGreater(np.max(live["amplitude"]), 1)
 
@@ -338,17 +338,20 @@ class Inputs(unittest.TestCase):
             assert r["bulk_factor"] == 1
             assert r["air"].max() < raw["air"].max()
 
-    def test_latent_sampling(self):
+    def test_center_grid(self):
+        from scipy.ndimage import gaussian_filter
         p = Settings(N=16, dz=175, bulk_data=np.linspace(0, 1, 64).reshape(4, 16))
-        a = simulate(p)
-        q = replace(p, latent_half_step=True)
-        b = simulate(q, previous=(p, a))
-        self.assertIs(a["bulk"], b["bulk"])
-        assert_array_equal(a["latent"], b["latent"])
-        assert_allclose(b["latent_edges"], np.exp(-q.C * q.dose * b["bulk_edges"]))
-        assert_array_equal(a["latent_edges"][[0, -1]], b["latent_edges"][[0, -1]])
-        assert_allclose(a["latent_edges"][1:-1], (a["latent"][1:] + a["latent"][:-1]) / 2)
-        assert_allclose(b["height"], simulate(q)["height"])
+        r = simulate(p)
+        for key in ("bulk", "latent", "peb", "rate", "arrival", "remaining"):
+            self.assertEqual(r[key].shape, (4, 16, 1))
+            self.assertNotIn(key + "_edges", r)
+        sigma = p.diffusion / np.array([175, p.dx])
+        ref = gaussian_filter(np.exp(-p.C * p.dose * np.asarray(p.bulk_data)),
+                              sigma, radius=np.ceil(3 * sigma).astype(int))
+        assert_allclose(r["peb"][:, :, 0], ref)
+        assert_array_equal(r["arrival"][0], 0)
+        assert_array_equal(r["remaining"], r["arrival"] > p.seconds)
+        assert_array_equal(r["height"][:, 0], r["remaining"].sum(axis=0)[:, 0] * 175)
 
     def test_imported_section(self):
         a = np.linspace(0, 1.2, 64).reshape(4, 16)
@@ -358,7 +361,7 @@ class Inputs(unittest.TestCase):
             self.assertNotIn("air", r)
             assert_array_equal(r["bulk"][:, :, 0], a)
             assert_allclose(r["latent"][:, :, 0], np.exp(-p.C * p.dose * a))
-            assert_allclose(r["bulk_edges"][1, :, 0], a[:2].mean(axis=0))
+            self.assertNotIn("bulk_edges", r)
             self.assertFalse(any(update_plan(p, replace(p, NA=0.55)).values()))
             q = replace(p, bulk_xz=True)
             s = simulate(q, previous=(p, r))
@@ -804,10 +807,10 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 18752)
-                assert_allclose(cut["height"], full["height"], atol=0.414)
+                self.assertEqual(reached.sum(), 26912)
+                assert_array_equal(cut["height"], full["height"])
             if not seconds:
-                assert_allclose(cut["height"], 700)
+                assert_allclose(cut["height"], 680)
             old = q, cut
         assert_allclose(simulate(p, previous=old)["arrival"], full["arrival"])
 

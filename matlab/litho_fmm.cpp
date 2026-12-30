@@ -54,11 +54,9 @@ class Front {
     void relax(Index i) {
         if (frozen[i]) return;
         const double v = update(i);
-        if (v < t[i]) {
+        if (v <= limit && v < t[i]) {
             t[i] = v;
-            // Keep one tentative layer for sub-voxel interpolation, but
-            // never expand cells beyond the requested development time.
-            if (v <= limit) heap.emplace(v, i);
+            heap.emplace(v, i);
         }
     }
 

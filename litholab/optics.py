@@ -22,7 +22,6 @@ class Settings:
     mag: float = 0.25
     sigma_i: float = 0.5
     bulk_data: tuple = ()
-    latent_half_step: bool = False
     bulk_xz: bool = False
     relative_rc: bool = False
     sigma_grid: bool = False
@@ -92,7 +91,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("latent_half_step", "bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
+            if name in ("bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -957,7 +956,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         source["jones_ill"] = np.moveaxis(source["jones_ill"][source_order], 0, -1)
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
-    z = np.linspace(0, d[m], 2 * max(2, int(np.ceil(d[m] / p.dz))) + 1)
+    edges = np.linspace(0, d[m], max(2, int(np.ceil(d[m] / p.dz))) + 1)
+    # Surface optics are separate diagnostics, never process voxels.
+    z = np.r_[0, (edges[:-1] + edges[1:]) / 2, d[m]]
     N, w = p.N, p.wavelength
     axis = np.arange(N) - N // 2
     ix, iy = np.meshgrid(axis, axis)
@@ -1092,7 +1093,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
-    raw_peak = float(bulk[1::2].max())
+    raw_peak = float(bulk[1:-1].max())
     factor = peak_factor(p.bulk_target, raw_peak)
     if p.bulk_target:
         bulk *= factor
@@ -1145,12 +1146,12 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
         "air": cache["air"] if reuse_air else n[0] * air[0],
-        "air3d": cache["air3d"] if reuse_air else n[0] * air[1::2],
-        "air_defocus": p.defocus + z[1::2],
-        "bulk": bulk[1::2],
-        "bulk_edges": bulk[::2],
-        "z": z[1::2],
-        "z_edges": z[::2],
+        "air3d": cache["air3d"] if reuse_air else n[0] * air[1:-1],
+        "air_defocus": p.defocus + z[1:-1],
+        "bulk": bulk[1:-1],
+        "bulk_edges": bulk[[0, -1]],
+        "z": z[1:-1],
+        "z_edges": edges,
         "x": x * p.mag,
         "frequency": axis * df,
     }

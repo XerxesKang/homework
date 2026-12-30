@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.latent_half_step=false; p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -131,12 +131,13 @@ assert(isstruct(doc) && isscalar(doc) && isfield(doc,'schema') && ...
     strcmp(doc.schema,'LithoLab/settings/1') && isfield(doc,'parameters') && ...
     isstruct(doc.parameters) && isscalar(doc.parameters),'请选择 LithoLab 参数 JSON 文件');
 % Discard the retired field before validating legacy snapshots.
+if isfield(doc.parameters,'latent_half_step'), doc.parameters=rmfield(doc.parameters,'latent_half_step'); end
 if isfield(doc.parameters,'open_frame')
     doc.parameters=rmfield(doc.parameters,'open_frame');
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'latent_half_step','bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -181,7 +182,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'latent_half_step','bulk_xz','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'bulk_xz','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -292,7 +293,7 @@ if ~isempty(p.bulk_data)
 elseif ~isempty(old) && isfield(old,'bulk_data') && ~isempty(old.bulk_data)
     plan=updatePlan([],p); return
 end
-plan.latent=plan.bulk || changed({'dose','C','latent_half_step'});
+plan.latent=plan.bulk || changed({'dose','C'});
 plan.peb=plan.latent || changed({'diffusion'});
 keys={'model','exponent'};
 if strcmp(p.model,'ENHANCED MACK')
@@ -318,7 +319,7 @@ start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 old = [];
-if ~isempty(previous) && isfield(previous,'z_edges')
+if ~isempty(previous) && isfield(previous,'z_edges') && ~isfield(previous,'arrival_edges')
     old = previous.params;
     if ~isfield(old,'imaging'), old.imaging='vector'; end
     if ~isfield(old,'ez_mode'), old.ez_mode='A'; end
@@ -335,38 +336,29 @@ if ~plan.height
     if plan.profile, r.updateStage='轮廓测量'; else, r.updateStage='无需计算'; end
     return
 end
-volumes={'bulk','latent','peb','rate','arrival','remaining'};
 first=find([plan.bulk plan.latent plan.peb plan.rate plan.arrival plan.height],1);
 rescale=isempty(p.bulk_data) && plan.bulk && ~plan.air && ~plan.films && isfield(previous,'raw_bulk_peak');
 if ~plan.bulk || rescale
     r = previous;
-    r.z=linspace(0,r.z_edges(end),2*numel(r.z)+1);
-    for name=volumes(max(1,first-1))
-        key=name{1};
-        a=zeros(size(r.(key),1),size(r.(key),2),numel(r.z),'like',r.(key));
-        a(:,:,1:2:end)=r.([key '_edges']);
-        a(:,:,2:2:end)=r.(key);
-        r.(key)=a;
-    end
 elseif ~isempty(p.bulk_data)
     a=p.bulk_data; nz=size(a,1);
     r.x=((1:p.N)-(p.N+1)/2)*p.dx; r.y=r.x;
-    r.z=linspace(0,p.films(p.m,3),2*nz+1);
-    mesh=zeros(2*nz+1,p.N);
-    mesh(2:2:end,:)=a;
-    mesh(3:2:end-2,:)=(a(1:end-1,:)+a(2:end,:))/2;
-    mesh([1 end],:)=a([1 end],:);
-    r.bulk=permute(mesh,[2 3 1]);
+    r.z_edges=linspace(0,p.films(p.m,3),nz+1);
+    r.z=(r.z_edges(1:end-1)+r.z_edges(2:end))/2;
+    r.bulk=permute(a,[2 3 1]);
     if p.bulk_xz, r.bulk=permute(r.bulk,[2 1 3]); end
 else
     reuseAir=~plan.air;
     r = imageFields(p,progress,previous,plan);
-    if ~reuseAir, r.air3d=r.air3d(:,:,2:2:end); end
-    r.air_defocus=r.air_defocus(2:2:end);
+    if ~reuseAir, r.air3d=r.air3d(:,:,2:end-1); end
+    r.air_defocus=r.air_defocus(2:end-1);
+    r.bulk_edges=r.bulk(:,:,[1 end]);
+    r.bulk=r.bulk(:,:,2:end-1);
+    r.z=r.z(2:end-1);
 end
 if plan.bulk
     if ~rescale
-        r.raw_bulk_peak=max(max(max(r.bulk(:,:,2:2:end))));
+        r.raw_bulk_peak=max(r.bulk(:));
         r.bulk_factor=1;
     end
     factor=1;
@@ -375,25 +367,18 @@ if plan.bulk
         factor=p.bulk_target/r.raw_bulk_peak;
     end
     ratio=factor/r.bulk_factor;
-    if ratio~=1, r.bulk=r.bulk.*ratio; r.bulk_scale=r.bulk_scale*ratio; end
+    if ratio~=1, r.bulk=r.bulk.*ratio; r.bulk_edges=r.bulk_edges.*ratio; r.bulk_scale=r.bulk_scale*ratio; end
     r.bulk_factor=factor;
 end
 opticsTime = toc(start);
 if plan.latent
     progress('曝光潜像',0.70);
-    if p.latent_half_step
-        r.latent = exp(-p.C*p.dose*r.bulk);
-    else
-        % Expose centers and physical surfaces. Interpolate interior faces for PEB.
-        r.latent=zeros(size(r.bulk),'like',r.bulk);
-        r.latent(:,:,2:2:end)=exp(-p.C*p.dose*r.bulk(:,:,2:2:end));
-        r.latent(:,:,[1 end])=exp(-p.C*p.dose*r.bulk(:,:,[1 end]));
-        r.latent(:,:,3:2:end-2)=(r.latent(:,:,2:2:end-3)+r.latent(:,:,4:2:end-1))/2;
-    end
+    r.latent=exp(-p.C*p.dose*r.bulk);
 end
+dz=r.z_edges(end)/numel(r.z);
 if plan.peb
     progress('曝光后烘烤',0.73);
-    r.peb = diffuse(r.latent, p.diffusion./[p.dx p.dx r.z(2)]);
+    r.peb = diffuse(r.latent, p.diffusion./[p.dx p.dx dz]);
 end
 beforeDevelop = toc(start);
 if plan.rate
@@ -402,7 +387,7 @@ if plan.rate
 end
 computeTime=plan.arrival;
 if computeTime
-    spacing = [p.dx p.dx r.z(2)];
+    spacing = [p.dx p.dx dz];
     % Identical speed profiles and the planar seed give identical arrivals.
     % There is no earlier upwind neighbor along a constant axis.
     speed=r.rate;
@@ -422,15 +407,14 @@ if computeTime
         r.solver = 'FMM MEX';
     else
         r.arrival = develop(speed,spacing,progress,limit);
-        r.solver = 'MATLAB FIM';
+        r.solver = 'MATLAB grouped marching';
     end
 end
 r.timeLimit = limit;
 if plan.height
     progress('显影轮廓',0.98);
     r.remaining = r.arrival>p.seconds;
-    r.height = heightProfile(r.arrival,r.remaining,r.z,p.seconds);
-    % Trial values beyond the stop time serve only for front interpolation.
+    r.height = sum(r.remaining,3)*dz;
     if isfinite(limit), r.arrival(r.remaining) = Inf; end
     if computeTime && ~isequal(size(r.arrival),size(r.rate))
         copies=size(r.rate)./size(r.arrival);
@@ -442,14 +426,6 @@ end
 if ~isempty(p.bulk_data)
     r.height=repmat(r.height,p.N./size(r.height));
 end
-% Only cell centers belong to the displayed resist volume.
-r.z_edges=r.z(1:2:end);
-r.z=r.z(2:2:end);
-for name=volumes(max(1,first-1):end)
-    key=name{1};
-    r.([key '_edges'])=r.(key)(:,:,1:2:end);
-    r.(key)=r.(key)(:,:,2:2:end);
-end
 stagesUpdated={'成像','曝光','烘烤','显影速率','到达时间','胶厚'};
 r.updateStage=stagesUpdated{first};
 if first==1 && ~plan.air, r.updateStage='胶内光强'; end
@@ -457,19 +433,6 @@ r.params = p;
 r.timing = struct('optics',opticsTime,'development',toc(start)-beforeDevelop,'total',toc(start));
 r.elapsed=r.timing.total;
 progress('完成',1);
-end
-
-function height = heightProfile(t,remaining,z,seconds)
-[found,upper] = max(remaining,[],3);
-lower = max(1,upper-1);
-plane = size(t,1)*size(t,2);
-idx = reshape(1:plane,size(upper));
-ta = t(idx+(lower-1)*plane);
-tb = t(idx+(upper-1)*plane);
-fraction = zeros(size(ta));
-good = found & tb>ta;
-fraction(good) = (seconds-ta(good))./(tb(good)-ta(good));
-height = (z(end)-(lower-1+fraction)*z(2)).*found;
 end
 
 function [J,c] = Jones_Polar_ex(fx,fy,lambda,n,mode)
@@ -950,7 +913,8 @@ function r = imageFields(p,progress,previous,plan)
 reuseSource=~plan.source; reuseMask=~plan.mask; reuseAir=~plan.air;
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
-r.z = linspace(0,d,2*max(2,ceil(d/p.dz))+1);
+r.z_edges=linspace(0,d,max(2,ceil(d/p.dz))+1);
+r.z=[0 (r.z_edges(1:end-1)+r.z_edges(2:end))/2 d];
 r.air_defocus=p.defocus+r.z;
 r.x = cellCenters(N)*p.dx;
 xm = r.x/p.mag;
@@ -1223,8 +1187,8 @@ end
 end
 
 function T = develop(rate,h,progress,limit)
-% Fast iterative method (FIM) on an active set. Same one-sided Eikonal
-% discretization as the heap-based MEX. Ghost cells stay at infinity.
+% Grouped marching: freeze completed time bands in ascending order.
+% Resolve all upwind dependencies inside a band before advancing the front.
 sz = size(rate)+2;
 T = inf(sz);
 T(2:end-1,2:end-1,2)=0;
@@ -1242,14 +1206,27 @@ else
     last=zeros(sz,'uint32');
 end
 iter = 0;
-while ~isempty(active)
+band=0;
+pending=zeros(0,1);
+while ~isempty(active) || ~isempty(pending)
+    if isempty(active)
+        pending=pending(T(pending)>band);
+        if isempty(pending), break; end
+        first=min(T(pending));
+        band=min(limit,first+max(1,first/4));
+        take=T(pending)<=band;
+        active=pending(take);
+        pending=pending(~take);
+        % Previously tentative points now propagate within this band.
+        T(active)=Inf;
+    end
     iter = iter+1;
     if mod(iter,20)==1
         progress(sprintf('显影迭代 %d · %d 个活动点',iter,numel(active)),0.78);
     end
     lo = min(T(active-stride),T(active+stride));
     % Causality: trials past the requested time cannot drive the front.
-    lo(lo>limit) = Inf;
+    lo(lo>band) = Inf;
     [a,order] = sort(lo,2);
     weights = reshape(axisWeights(order),size(order));
     % Shift by the earliest neighbor before solving the local quadratic.
@@ -1272,11 +1249,15 @@ while ~isempty(active)
         u(three) = meanB+sqrt(max(0,residual./sum(w,2)));
     end
     candidate = a(:,1)+u;
-    changed = candidate+1e-12*max(1,candidate)<T(active);
+    changed = candidate<T(active) & candidate<=limit;
     active = active(changed);
-    T(active) = candidate(changed);
-    active = active(T(active)<=limit);
-    if isempty(active), break; end
+    candidate = candidate(changed);
+    % Queue each new later trial once. A better path may pull it forward.
+    later = candidate>band & isinf(T(active));
+    pending=[pending;active(later)]; %#ok<AGROW>
+    T(active) = candidate;
+    active = active(candidate<=band);
+    if isempty(active), continue; end
     nb = active+offset;
     % Only later arrivals can be decreased by an earlier neighbor.
     next = nb(T(nb)>T(active) & slow(nb)>0);
@@ -1805,7 +1786,6 @@ fieldBox(page,'bulk_target','体像目标峰值 (0 关闭)',1,.636);
 loadBulk=control(page,'pushbutton',[0 .49 .48 .09],'导入体像 TXT / CSV','Tag','loadBulk','Callback',@(~,~) importBulk(true));
 clearBulk=control(page,'pushbutton',[.52 .49 .48 .09],'移除体像','Tag','clearBulk','Callback',@(~,~) importBulk(false));
 bulkXZ=control(page,'checkbox',[0 .39 1 .08],'截面为 XZ（默认 YZ）','Tag','bulk_xz','Callback',@dirty);
-latentHalf=control(page,'checkbox',[0 .31 1 .08],'潜像按 dz/2 计算（默认 dz）','Tag','latent_half_step','Callback',@dirty);
 bulkInfo=label(page,[0 .145 1 .155],'行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',9,muted);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
 fieldBox(page,'r_max','R max  / nm·s⁻¹',0,.773);
@@ -1968,7 +1948,6 @@ restorePlotTarget(fig,priorFigure);
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
-        config.latent_half_step=logical(get(latentHalf,'Value'));
         config.bulk_data=bulkData; config.bulk_xz=logical(get(bulkXZ,'Value'));
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
@@ -2020,7 +1999,6 @@ restorePlotTarget(fig,priorFigure);
             set(ellipse,'Value',cfg.ellipse); set(invert,'Value',cfg.invert);
             set(films,'Data',cfg.films); set(rectTable,'Data',cfg.rectangles);
             set(zTable,'Data',cfg.zernike);
-            set(latentHalf,'Value',cfg.latent_half_step);
             bulkData=cfg.bulk_data; set(bulkXZ,'Value',cfg.bulk_xz); bulkLabel();
             waveData=cfg.waveData; sourceData=cfg.sourceData; maskData=cfg.maskData;
             sourceFile='未导入光源'; maskFile='未导入掩膜';
@@ -2065,7 +2043,7 @@ restorePlotTarget(fig,priorFigure);
         num=get(waferMode,'Value');
         toggleFields({'N','NA','m','dx','dz'},num==1);
         show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
-        show([latentHalf loadBulk clearBulk bulkXZ bulkInfo],num==2);
+        show([loadBulk clearBulk bulkXZ bulkInfo],num==2);
         toggleFields({'dose','C','diffusion','bulk_target'},num==2);
         toggleFields({'cd_low_pct','cd_high_pct','angle_pct'},num==4);
         show(modelBox,num==3);
@@ -2194,10 +2172,10 @@ restorePlotTarget(fig,priorFigure);
     function updateSize(config)
         try
             layers=max(2,ceil(config.films(config.m,3)/config.dz));
-            mib=config.N^2*(49*layers+41*(layers+1))/1024^2;
+            mib=config.N^2*(49*layers+24)/1024^2;
             if ~isempty(config.bulk_data)
                 layers=size(config.bulk_data,1);
-                mib=(config.N*(82*layers+41)+8*config.N^2)/1024^2;
+                mib=(config.N*(41*layers)+8*config.N^2)/1024^2;
                 set(resources,'String',sprintf('导入体像 %d × %d · %.1f MiB · 跳过光学计算',layers,size(config.bulk_data,2),mib));
                 return
             end
@@ -2325,7 +2303,7 @@ restorePlotTarget(fig,priorFigure);
         if isempty(bulkData)
             set(bulkInfo,'String','行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。');
         else
-            set(bulkInfo,'String',sprintf('已导入 %d × %d · 峰值 %.8g · 正交方向恒定，边界取最近行',size(bulkData,1),size(bulkData,2),max(bulkData(:))));
+            set(bulkInfo,'String',sprintf('已导入 %d × %d · 峰值 %.8g · 正交方向恒定，首层 T=0',size(bulkData,1),size(bulkData,2),max(bulkData(:))));
         end
     end
 
