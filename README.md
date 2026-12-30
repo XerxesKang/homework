@@ -150,7 +150,7 @@ path = export_mat("results/run01.mat", p, result)
 
 MAT 和 NPZ 中 `jones_ill` 对应 `source_rays`，`jones_obj` 和 `jones_img` 对应 `pupil_rays`。三个数组均按 3×3×光线数保存。物镜入瞳实际使用 `jones_obj` 各页的转置。周期级次路径按实际衍射方向另算矩阵，归档的物镜矩阵为采样光瞳上的诊断值。
 
-MATLAB 在 matlab 目录运行 [compareEz](matlab/compareEz.m) 可直接查看 A、B 和差值图。运行 `r=compareEz(p)` 使用自定义参数获取两套完整结果。单文件版本也可直接设置 `p.ez_mode='B'`，Python 使用 `Settings(ez_mode="B")`。默认对照算例使用快速预览的二维孤立孔、100 nm 离焦和三层折射率均为 1 的无损介质。只有在这种匹配条件下才用胶面空间像和胶面边界值 `bulk_edges` 第一层的一致性检验 B。
+MATLAB 在 matlab 目录运行 [compareEz](matlab/compareEz.m) 可直接查看 A、B 和差值图。运行 `r=compareEz(p)` 使用自定义参数获取两套完整结果。单文件版本也可直接设置 `p.ez_mode='B'`，Python 使用 `Settings(ez_mode="B")`。默认对照算例使用快速预览的二维孤立孔、100 nm 离焦和三层折射率均为 1 的无损介质。可在相同的 z 采样位置对比 B 的 `air3d` 和 `bulk`。
 
 ### 胶内体像为何可能大于 1
 
@@ -202,7 +202,7 @@ MATLAB 在 matlab 目录运行 [compareEz](matlab/compareEz.m) 可直接查看 A
 
 **3D 空间像** 在第 05 步选择离焦扫描，可查看 XY、XZ、YZ 截面。取目标胶层厚度 D 和深度步长 dz，等分成 `K=max(2,ceil(D/dz))` 格，取 `z=(j+0.5)D/K`，j 从 0 到 K−1。每层等效离焦量 `air_defocus = defocus + z`（nm）。例如胶厚 700 nm、步长 10 nm、初始离焦 −350 nm 对应从 −345 到 +345 nm 的 70 层扫描。
 
-对每个光源点，给胶面光瞳乘以 `exp(2πi n₀ z (1−cosθ)/λ)`，再对三分量求光强并按光源权重累加。这里 n₀ 为入射介质折射率。完整体数据 `air3d` 在 Python 中按 Z、Y、X 排列，在 MATLAB 中按 Y、X、Z 排列。`air` 保留胶面二维值。胶内体像 `bulk` 与 `air3d` 共用中心坐标 `z`，不含胶面和胶底。显影首层中心到达时间为零。MAT 中 `z_edges` 只记录坐标，直接光学计算的 `bulk_edges` 仅保留胶顶、胶底两张诊断图，均不参与工艺计算。
+对每个光源点，给胶面光瞳乘以 `exp(2πi n₀ z (1−cosθ)/λ)`，再对三分量求光强并按光源权重累加。这里 n₀ 为入射介质折射率。完整体数据 `air3d` 在 Python 中按 Z、Y、X 排列，在 MATLAB 中按 Y、X、Z 排列。`air` 单独显示设定离焦下的二维空间像。胶内体像 `bulk` 与 `air3d` 共用中心坐标 `z`，不含胶面和胶底。显影首层中心到达时间为零。不再另算或导出胶层边界。剩余胶厚为未显影点数乘以 z 间距。CD 和侧壁角的百分比高度从底部向上量取，以最后一个 z 值为基准。700 nm 胶厚、2.5 nm 间距时，z 为 1.25 至 698.75 nm，10% 高度为 69.875 nm。
 
 胶层深度区间数、PEB 扩散长度与深度步长的比值、膜层数均无固定上限。深度步长大于胶厚时保留两层胶内采样。界面估算主要体数据时，每个中心体素计 49 字节，另计表面光学数据。实际峰值还取决于光源、缓存及中间数组。
 

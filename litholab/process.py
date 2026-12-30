@@ -110,7 +110,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if p is None:
         p = Settings()
     p.validate()
-    if previous is not None and ("z_edges" not in previous[1] or "arrival_edges" in previous[1]):
+    if previous is not None and ("z" not in previous[1] or "arrival_edges" in previous[1]):
         previous = None
     old, results = previous or (None, None)
     plan = update_plan(old, p)
@@ -125,9 +125,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         a = np.asarray(p.bulk_data)
         # Store a single copy along the invariant lateral direction.
         bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
-        edges = np.linspace(0, p.films[p.m - 1][2], len(a) + 1)
-        data = dict(bulk=bulk, z_edges=edges,
-                    z=(edges[1:] + edges[:-1]) / 2, raw_bulk_peak=float(a.max()),
+        z = (np.arange(len(a)) + 0.5) * (p.films[p.m - 1][2] / len(a))
+        data = dict(bulk=bulk, z=z, raw_bulk_peak=float(a.max()),
                     bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
     elif plan["bulk"]:
         if old and old.bulk_data:
@@ -141,7 +140,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         )
     else:
         data = results.copy()
-    dz = data["z_edges"][-1] / len(data["z"])
+    dz = data["z"][1] - data["z"][0]
     spacing = (dz, p.dx, p.dx)
     if plan["latent"]:
         progress("曝光潜像", 0, 1)
@@ -224,7 +223,7 @@ def cursor_profiles(data, column, row, p):
     x, h = data["x"], data["height"]
     if not (0 <= column < len(x) and 0 <= row < len(x)):
         raise ValueError("截线位置越界")
-    args = (data["z_edges"][-1], p.cd_low_pct, p.cd_high_pct, p.angle_pct)
+    args = (data["z"][-1], p.cd_low_pct, p.cd_high_pct, p.angle_pct)
     return [
         fit_profile(x, h[row, :], column, *args),
         fit_profile(x, h[:, column], row, *args),

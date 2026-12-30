@@ -293,7 +293,7 @@ direct=LithoLab('simulate',q);
 near(max(aligned.bulk(:)),q.bulk_target,1e-12);
 near(aligned.bulk,direct.bulk,1e-12);
 near(aligned.air,raw.air,0);
-near(aligned.bulk_edges,raw.bulk_edges.*aligned.bulk_factor,1e-12);
+assert(~isfield(aligned,'bulk_edges'));
 near(aligned.latent,exp(-p.C*p.dose*aligned.bulk),1e-12);
 restored=LithoLab('simulate',p,aligned);
 near(restored.bulk,raw.bulk,1e-12);
@@ -338,7 +338,7 @@ for kind={'isolatedHole','denseLines','denseHoles'}
         near(reshape(sum(ja(:,3,:).^2,1),[],1),ones(size(ja,3),1),1e-12);
     end
     assert(isequal(a.pupil,b.pupil) && isequal(a.source_rays,b.source_rays));
-    near(b.air,b.bulk_edges(:,:,1),1e-12);
+    assert(~isfield(b,'z_edges'));
     assert(isequal(a.bulk,b.bulk) && max(abs(a.air(:)-b.air(:)))>1e-6);
     for item={a,b}
         data=item{1};
@@ -457,7 +457,7 @@ for kind={'denseLines','isolatedHole','denseHoles'}
     p.polarization='x'; x=LithoLab('simulate',p);
     p.polarization='y'; y=LithoLab('simulate',p,x);
     p.polarization='unpolarized'; r=LithoLab('simulate',p,y);
-    for name={'air','air3d','bulk','bulk_edges'}
+    for name={'air','air3d','bulk'}
         k=name{1}; near(r.(k),(x.(k)+y.(k))/2,1e-12);
     end
     near(sum(r.source_rays(:,3)),1,1e-12);
@@ -487,7 +487,7 @@ p.Ns=1; p.sigma_i=0; p.dz=365/6;
 p.films=[1 0 0;1.5 0 365/3;1 0 0];
 r=LithoLab('simulate',p);
 near(reshape(r.bulk(1,1,:),1,[]),[13/12 13/12],1e-12);
-near(reshape(r.bulk_edges(1,1,:),1,[]),[1.5 1.5],1e-12);
+assert(~isfield(r,'bulk_edges'));
 disp('PASS   off-grid illumination and unscaled standing-wave peaks');
 end
 

@@ -726,7 +726,7 @@ def _order_image(p, rays, z, progress, uniform=None, reuse_air=False):
         coeff[idx] *= np.exp(-1j * np.pi * axis / size)
     dims = tuple(range(-len(shape), 0))
     m = p.m - 1
-    total = np.zeros(((1 if reuse_air else 2) * len(z), size))
+    total = np.zeros((len(z) if reuse_air else 2 * len(z) + 1, size))
     records = []
     for i, (sx, sy, weight, *incident) in enumerate(rays):
         fx, fy = (np.array([[sx], [sy]]) + delta) / p.mag
@@ -740,19 +740,19 @@ def _order_image(p, rays, z, progress, uniform=None, reuse_air=False):
             air = np.zeros((3, len(k)), complex)
             air[0] = amplitude
             sp = air[:2]
-            bulk = _film_transfer(*film, z, z[-1], None)[:, None, :] * amplitude
+            bulk = _film_transfer(*film, z, p.films[m][2], None)[:, None, :] * amplitude
         else:
             field = np.einsum("fji,j->fi", obj, incident) * amplitude[:, None]
             air = np.einsum("fij,fj->if", img, field)
             px, py = field[:, :2].T
             sn, c = np.sin(phi), np.cos(phi)
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
-            bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, z[-1], phi), sp)
+            bulk = np.einsum("zcpf,pf->zcf", _film_transfer(*film, z, p.films[m][2], phi), sp)
         channels = bulk.shape[1]
         fields = bulk
         if not reuse_air:
             sweep = air[None, :channels] * _focus_sweep(p, fx, fy, z)[:, None, :]
-            fields = np.concatenate((sweep, bulk))
+            fields = np.concatenate((air[None, :channels], sweep, bulk))
         batch = max(1, 500000 // size)
         for start in range(0, len(fields), batch):
             block = fields[start : start + batch]
@@ -814,7 +814,7 @@ def _order_fields(data, j, h, weight, z):
     def spatial(values):
         return np.stack([(ey * col) @ ex.T for col in values.T], axis=-1)
 
-    thickness = np.ravel(data.get("z_edges", z))[-1]
+    thickness = z[0] + z[-1]
     sp = r[:, 8:10]
     if data.get("imaging") == "scalar":
         scalar = _film_transfer(*r[:, 10:].T, z[h - 1 : h], thickness, None)
@@ -931,7 +931,6 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         factor = peak_factor(p.bulk_target, cache["raw_bulk_peak"])
         ratio = factor / cache["bulk_factor"]
         return dict(cache, bulk=cache["bulk"] * ratio,
-                    bulk_edges=cache["bulk_edges"] * ratio,
                     bulk_scale=cache["bulk_scale"] * ratio, bulk_factor=factor)
     reuse_mask = not changed["mask"]
     reuse_air = not changed["air"]
@@ -965,9 +964,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         source["jones_ill"] = np.moveaxis(source["jones_ill"][source_order], 0, -1)
     n, k, d = np.asarray(p.films, float).T
     m = p.m - 1
-    edges = np.linspace(0, d[m], max(2, int(np.ceil(d[m] / p.dz))) + 1)
-    # Surface optics are separate diagnostics, never process voxels.
-    z = np.r_[0, (edges[:-1] + edges[1:]) / 2, d[m]]
+    nz = max(2, int(np.ceil(d[m] / p.dz)))
+    z = (np.arange(nz) + 0.5) * (d[m] / nz)
     N, w = p.N, p.wavelength
     axis = np.arange(N) - N // 2
     ix, iy = np.meshgrid(axis, axis)
@@ -1043,6 +1041,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         size = N if dense else min(N, next_fast_len(4 * int(cols.max()) + 1))
         bulk = np.zeros((len(z), size, size))
         air = None if reuse_air else np.zeros_like(bulk)
+        if not reuse_air:
+            nominal = np.zeros((size, size))
         focus = None if reuse_air else _focus_sweep(p, fx, fy, z)
         spectra = _spectra(mask, x, sx[::modes], sy[::modes], rows, cols)
         sn, c = np.sin(phi), np.cos(phi)
@@ -1052,6 +1052,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
                 spectrum = next(spectra)
             if p.imaging == "scalar":
                 amplitude = pupil * spectrum * incident[0]
+                if not reuse_air:
+                    nominal += _intensity(amplitude[None, :], rows, cols, size, N)
                 for start in range(0, len(z), batch):
                     block = slice(start, start + batch)
                     for dest, factors in ((air, focus), (bulk, transfer)):
@@ -1063,6 +1065,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
                 continue
             field = np.einsum("fji,j->fi", obj, incident) * (pupil * spectrum)[:, None]
             projected = np.einsum("fij,fj->if", img, field)
+            if not reuse_air:
+                nominal += _intensity(projected, rows, cols, size, N)
             px, py = field[:, :2].T
             sp = np.array([-sn * px + c * py, -c * px - sn * py])
             # Bound memory of frequency and spatial arrays for large depth stacks.
@@ -1081,7 +1085,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
             return np.maximum(a, 0)
 
         if not reuse_air:
-            air = expand(air)
+            air = expand(np.concatenate((nominal[None], air)))
         bulk = expand(bulk)
 
     def grid(values):
@@ -1102,7 +1106,7 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
     bulk *= abs(n[m] + 1j * k[m])
-    raw_peak = float(bulk[1:-1].max())
+    raw_peak = float(bulk.max())
     factor = peak_factor(p.bulk_target, raw_peak)
     if p.bulk_target:
         bulk *= factor
@@ -1155,12 +1159,10 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
         "air": cache["air"] if reuse_air else n[0] * air[0],
-        "air3d": cache["air3d"] if reuse_air else n[0] * air[1:-1],
-        "air_defocus": p.defocus + z[1:-1],
-        "bulk": bulk[1:-1],
-        "bulk_edges": bulk[[0, -1]],
-        "z": z[1:-1],
-        "z_edges": edges,
+        "air3d": cache["air3d"] if reuse_air else n[0] * air[1:],
+        "air_defocus": p.defocus + z,
+        "bulk": bulk,
+        "z": z,
         "x": x * p.mag,
         "frequency": axis * df,
     }
@@ -1213,7 +1215,7 @@ def ray_fields(data, source_index=None, z_index=None):
     transfer = _film_transfer(
         *(data[key][idx] for key in ("theta", "kz", "ts", "tp", "rs", "rp")),
         z[z_index - 1 : z_index],
-        np.ravel(data.get("z_edges", z))[-1],
+        z[0] + z[-1],
         None if scalar else phi,
     )
     if scalar:
@@ -1349,7 +1351,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     if p is None:
         p = Settings()
     p.validate()
-    if previous is not None and ("z_edges" not in previous[1] or "arrival_edges" in previous[1]):
+    if previous is not None and ("z" not in previous[1] or "arrival_edges" in previous[1]):
         previous = None
     old, results = previous or (None, None)
     plan = update_plan(old, p)
@@ -1364,9 +1366,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         a = np.asarray(p.bulk_data)
         # Store a single copy along the invariant lateral direction.
         bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
-        edges = np.linspace(0, p.films[p.m - 1][2], len(a) + 1)
-        data = dict(bulk=bulk, z_edges=edges,
-                    z=(edges[1:] + edges[:-1]) / 2, raw_bulk_peak=float(a.max()),
+        z = (np.arange(len(a)) + 0.5) * (p.films[p.m - 1][2] / len(a))
+        data = dict(bulk=bulk, z=z, raw_bulk_peak=float(a.max()),
                     bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
     elif plan["bulk"]:
         if old and old.bulk_data:
@@ -1380,7 +1381,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         )
     else:
         data = results.copy()
-    dz = data["z_edges"][-1] / len(data["z"])
+    dz = data["z"][1] - data["z"][0]
     spacing = (dz, p.dx, p.dx)
     if plan["latent"]:
         progress("曝光潜像", 0, 1)
@@ -1463,7 +1464,7 @@ def cursor_profiles(data, column, row, p):
     x, h = data["x"], data["height"]
     if not (0 <= column < len(x) and 0 <= row < len(x)):
         raise ValueError("截线位置越界")
-    args = (data["z_edges"][-1], p.cd_low_pct, p.cd_high_pct, p.angle_pct)
+    args = (data["z"][-1], p.cd_low_pct, p.cd_high_pct, p.angle_pct)
     return [
         fit_profile(x, h[row, :], column, *args),
         fit_profile(x, h[:, column], row, *args),
@@ -2070,7 +2071,7 @@ const stages=[
  ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
  ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
  ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。各层复数系数保留在完整归档、MAT 和 NPZ 中。'],
- ['空间像',{air3d:'3D 空间像 · 离焦扫描',air:'空间像 · 胶面'},'胶面为 z = 0，等效离焦量为设定离焦量 + z。空间像不含膜系反射与吸收。'],
+ ['空间像',{air3d:'3D 空间像 · 离焦扫描',air:'空间像 · 设定离焦'},'扫描等效离焦量为设定离焦量 + z。空间像不含膜系反射与吸收。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
  ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
  ['烘烤',{peb:'PEB 后浓度'},'三维高斯扩散使用对称边界。扩散长度由烘烤参数控制。'],
@@ -2673,7 +2674,7 @@ function drawCharts(){
    $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 平均 CD '+fmt(fit.mean_cd)+' nm':'无双侧轮廓或测量高度未覆盖';
    if(fit)$(id+'Label').textContent=axisName+' · 左/右 '+fit.angles.map(v=>v.toFixed(1)+'°').join(' / ');
   }
-  setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ 0 – '+fmt(result.z.at(-1))+' nm':''),right);
+  setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ '+fmt(result.z[0])+' – '+fmt(result.z.at(-1))+' nm':''),right);
  });
 }
 async function render(){
@@ -2830,8 +2831,8 @@ def preview(p, previous=None):
             amplitude=pupil_map(amplitude),
         )
     slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
-    # Only the optical diagnostics use surface planes. Workspace is additional.
-    volume_mib = p.N**2 * (49 * slices + 24) / 1024**2
+    # Include the nominal aerial image. Workspace is additional.
+    volume_mib = p.N**2 * (49 * slices + 8) / 1024**2
     if p.bulk_data:
         slices = len(p.bulk_data)
         volume_mib = (p.N * (41 * slices) + 8 * p.N**2) / 1024**2

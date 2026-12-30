@@ -91,8 +91,8 @@ def preview(p, previous=None):
             amplitude=pupil_map(amplitude),
         )
     slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
-    # Only the optical diagnostics use surface planes. Workspace is additional.
-    volume_mib = p.N**2 * (49 * slices + 24) / 1024**2
+    # Include the nominal aerial image. Workspace is additional.
+    volume_mib = p.N**2 * (49 * slices + 8) / 1024**2
     if p.bulk_data:
         slices = len(p.bulk_data)
         volume_mib = (p.N * (41 * slices) + 8 * p.N**2) / 1024**2

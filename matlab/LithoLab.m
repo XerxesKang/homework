@@ -319,7 +319,7 @@ start = tic;
 validate(p);
 % Keep the cache explicit, so independent simulations do not share state.
 old = [];
-if ~isempty(previous) && isfield(previous,'z_edges') && ~isfield(previous,'arrival_edges')
+if ~isempty(previous) && isfield(previous,'z') && ~isfield(previous,'arrival_edges')
     old = previous.params;
     if ~isfield(old,'imaging'), old.imaging='vector'; end
     if ~isfield(old,'ez_mode'), old.ez_mode='A'; end
@@ -343,18 +343,12 @@ if ~plan.bulk || rescale
 elseif ~isempty(p.bulk_data)
     a=p.bulk_data; nz=size(a,1);
     r.x=((1:p.N)-(p.N+1)/2)*p.dx; r.y=r.x;
-    r.z_edges=linspace(0,p.films(p.m,3),nz+1);
-    r.z=(r.z_edges(1:end-1)+r.z_edges(2:end))/2;
+    r.z=((1:nz)-0.5)*(p.films(p.m,3)/nz);
     r.bulk=permute(a,[2 3 1]);
     if p.bulk_xz, r.bulk=permute(r.bulk,[2 1 3]); end
 else
     reuseAir=~plan.air;
     r = imageFields(p,progress,previous,plan);
-    if ~reuseAir, r.air3d=r.air3d(:,:,2:end-1); end
-    r.air_defocus=r.air_defocus(2:end-1);
-    r.bulk_edges=r.bulk(:,:,[1 end]);
-    r.bulk=r.bulk(:,:,2:end-1);
-    r.z=r.z(2:end-1);
 end
 if plan.bulk
     if ~rescale
@@ -367,7 +361,7 @@ if plan.bulk
         factor=p.bulk_target/r.raw_bulk_peak;
     end
     ratio=factor/r.bulk_factor;
-    if ratio~=1, r.bulk=r.bulk.*ratio; r.bulk_edges=r.bulk_edges.*ratio; r.bulk_scale=r.bulk_scale*ratio; end
+    if ratio~=1, r.bulk=r.bulk.*ratio; r.bulk_scale=r.bulk_scale*ratio; end
     r.bulk_factor=factor;
 end
 opticsTime = toc(start);
@@ -375,7 +369,7 @@ if plan.latent
     progress('曝光潜像',0.70);
     r.latent=exp(-p.C*p.dose*r.bulk);
 end
-dz=r.z_edges(end)/numel(r.z);
+dz=r.z(2)-r.z(1);
 if plan.peb
     progress('曝光后烘烤',0.73);
     r.peb = diffuse(r.latent, p.diffusion./[p.dx p.dx dz]);
@@ -806,7 +800,7 @@ elseif mod(L,2)==0
     coeff(bins)=coeff(bins).*exp(-1i*pi*orders/L);
 end
 m=p.m; nz=numel(r.z);
-planes=nz*(2-reuseAir); total=zeros(L,planes);
+planes=nz*(2-reuseAir)+~reuseAir; total=zeros(L,planes);
 nr=size(r.source_rays,1);
 records=cell(nr,1);
 for i=1:nr
@@ -821,18 +815,18 @@ for i=1:nr
     if strcmp(p.imaging,'scalar')
         air=[amplitude zeros(numel(idx),2)];
         sp=air(:,1:2);
-        es=filmTransfer(film(:,1),film(:,2),film(:,3),film(:,4),film(:,5),film(:,6),r.z,r.z(end));
-        if reuseAir, fields=amplitude.*es; else, fields=amplitude.*[focusSweep(p,fx,fy,r.z) es]; end
+        es=filmTransfer(film(:,1),film(:,2),film(:,3),film(:,4),film(:,5),film(:,6),r.z,p.films(m,3));
+        if reuseAir, fields=amplitude.*es; else, fields=amplitude.*[ones(size(fx)) focusSweep(p,fx,fy,r.z) es]; end
     else
         field=rotateRays(obj,ray(4:6),true).*amplitude;
         air=rotateRays(img,field,false);
         phi=atan2(fy,fx); sn=sin(phi); c=cos(phi);
         sp=[-sn.*field(:,1)+c.*field(:,2), -c.*field(:,1)-sn.*field(:,2)];
-        bulk=lineBulk(phi,sp,film,r.z,r.z(end));
+        bulk=lineBulk(phi,sp,film,r.z,p.films(m,3));
         fields=reshape(bulk,[],nz,3);
         if ~reuseAir
             sweep=reshape(air,[],1,3).*focusSweep(p,fx,fy,r.z);
-            fields=cat(2,sweep,fields);
+            fields=cat(2,reshape(air,[],1,3),sweep,fields);
         end
     end
     channels=size(fields,3);
@@ -877,8 +871,8 @@ else
 end
 r.fft_size=max(nx,ny); r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
 if ~reuseAir
-    r.air3d=r.air_scale*max(out(:,:,1:nz),0);
-    r.air=r.air3d(:,:,1);
+    r.air=r.air_scale*max(out(:,:,1),0);
+    r.air3d=r.air_scale*max(out(:,:,2:nz+1),0);
 end
 r.bulk=r.bulk_scale*max(out(:,:,end-nz+1:end),0);
 end
@@ -913,8 +907,8 @@ function r = imageFields(p,progress,previous,plan)
 reuseSource=~plan.source; reuseMask=~plan.mask; reuseAir=~plan.air;
 N = p.N; w = p.wavelength; m = p.m;
 n0 = p.films(1,1); d = p.films(m,3);
-r.z_edges=linspace(0,d,max(2,ceil(d/p.dz))+1);
-r.z=[0 (r.z_edges(1:end-1)+r.z_edges(2:end))/2 d];
+nz=max(2,ceil(d/p.dz));
+r.z=((1:nz)-0.5)*(d/nz);
 r.air_defocus=p.defocus+r.z;
 r.x = cellCenters(N)*p.dx;
 xm = r.x/p.mag;
@@ -1032,7 +1026,7 @@ fftIdx = 1+mod(iy,L)+L*mod(ix,L);
 rows = 1+mod(iy,N); cols = 1+mod(ix,N);
 nz = numel(r.z);
 batch = max(1,floor(500000/L^2));
-if ~reuseAir, focus=focusSweep(p,fx,fy,r.z); air=zeros(L,L,nz); end
+if ~reuseAir, focus=focusSweep(p,fx,fy,r.z); air=zeros(L,L,nz); nominal=zeros(L); end
 bulk = zeros(L,L,nz);
 for i = 1:numel(sx)
     if modes==2 && mod(i,2)==0
@@ -1047,6 +1041,7 @@ for i = 1:numel(sx)
     spec = spec*sqrt(weight(i));
     if strcmp(p.imaging,'scalar')
         amplitude=pupil.*spec;
+        if ~reuseAir, nominal=nominal+intensity(amplitude,fftIdx,L,1); end
         for start=1:batch:nz
             b=start:min(nz,start+batch-1);
             if ~reuseAir, air(:,:,b)=air(:,:,b)+intensity(amplitude.*focus(:,b),fftIdx,L,numel(b)); end
@@ -1055,6 +1050,7 @@ for i = 1:numel(sx)
     else
         field = rotateRays(obj,js(i,:),true).*(pupil.*spec);
         projected = rotateRays(img,field,false);
+        if ~reuseAir, nominal=nominal+intensity(projected,fftIdx,L,1); end
         ps = -sn.*field(:,1)+c.*field(:,2);
         pp = -c.*field(:,1)-sn.*field(:,2);
         for start = 1:batch:nz
@@ -1077,7 +1073,7 @@ scale = (L/N)^4;
 r.fft_size=L; r.air_scale=n0; r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
 if ~reuseAir
     r.air3d = r.air_scale*scale*interpolateIntensity(air,N);
-    r.air = r.air3d(:,:,1);
+    r.air = r.air_scale*scale*interpolateIntensity(nominal,N);
 end
 r.bulk = r.bulk_scale*scale*interpolateIntensity(bulk,N);
 end
@@ -1289,7 +1285,7 @@ items = {
     'rs',      '04   膜系 · s 反射振幅',  '|rs|'
     'rp',      '04   膜系 · p 反射振幅',  '|rp|'
     'air3d',   '05   3D 空间像 · 离焦扫描', '相对光强'
-    'air',     '05   空间像 · 胶面',             '相对光强'
+    'air',     '05   空间像 · 设定离焦',             '相对光强'
     'bulk',    '06   胶内光强',           '相对光强'
     'latent',  '07   曝光潜像',           '浓度'
     'peb',     '08   曝光后烘烤',         '浓度'
@@ -1404,7 +1400,7 @@ end
 
 function fits=cursorProfiles(r,idx)
 p=r.params;
-args={r.z_edges(end),p.cd_low_pct,p.cd_high_pct,p.angle_pct};
+args={r.z(end),p.cd_low_pct,p.cd_high_pct,p.angle_pct};
 fits={fitProfile(r.x,r.height(idx(2),:),idx(1),args{:}),...
       fitProfile(r.x,r.height(:,idx(1)),idx(2),args{:})};
 end
@@ -2172,7 +2168,7 @@ restorePlotTarget(fig,priorFigure);
     function updateSize(config)
         try
             layers=max(2,ceil(config.films(config.m,3)/config.dz));
-            mib=config.N^2*(49*layers+24)/1024^2;
+            mib=config.N^2*(49*layers+8)/1024^2;
             if ~isempty(config.bulk_data)
                 layers=size(config.bulk_data,1);
                 mib=(config.N*(41*layers)+8*config.N^2)/1024^2;

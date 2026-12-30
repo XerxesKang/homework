@@ -160,7 +160,7 @@ class Inputs(unittest.TestCase):
             )
             r = simulate(p)
             x, y = [aerial_bulk(replace(p, polarization=pol)) for pol in ("x", "y")]
-            for key in ("air", "air3d", "bulk", "bulk_edges"):
+            for key in ("air", "air3d", "bulk"):
                 assert_allclose(r[key], (x[key] + y[key]) / 2, atol=1e-12)
             assert_allclose(
                 r["latent"],
@@ -220,7 +220,7 @@ class Inputs(unittest.TestCase):
             assert_array_equal(a["pupil"], b["pupil"])
             assert_array_equal(a["bulk"], b["bulk"])
             self.assertGreater(abs(a["air"] - b["air"]).max(), 1e-6)
-            assert_allclose(b["air"], b["bulk_edges"][0], atol=1e-12)
+            self.assertNotIn("z_edges", b)
             for result in (a, b):
                 total = np.zeros_like(result["air"])
                 longitudinal = 0
@@ -307,7 +307,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(live["slices"], len(r["z"]))
         self.assertGreater(live["wave_range"][1], 0.3)
         self.assertAlmostEqual(
-            live["volume_mib"], 9**2 * (175 * 49 + 24) / 1024**2
+            live["volume_mib"], 9**2 * (175 * 49 + 8) / 1024**2
         )
         self.assertGreater(np.max(live["amplitude"]), 1)
 
@@ -317,7 +317,7 @@ class Inputs(unittest.TestCase):
         raw = simulate(p)
         aligned = simulate(q, previous=(p, raw))
         self.assertAlmostEqual(aligned["bulk"].max(), q.bulk_target)
-        assert_allclose(aligned["bulk_edges"], raw["bulk_edges"] * aligned["bulk_factor"])
+        self.assertNotIn("bulk_edges", aligned)
         assert_array_equal(raw["air"], aligned["air"])
         assert_allclose(aligned["latent"], np.exp(-p.C * p.dose * aligned["bulk"]))
         assert_allclose(aligned["bulk"], simulate(q)["bulk"])

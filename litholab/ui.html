@@ -231,7 +231,7 @@ const stages=[
  ['掩膜',{mask:'振幅透过率'},'掩膜面坐标，亮区透光，灰度代表振幅透过率。'],
  ['光瞳',{pupil:'光瞳振幅',pupil_angle:'总相位',wavefront:'总像差波前',jones_zx:'Jones · Jzx'},'横纵轴为像方空间频率。光瞳外为零，Jzx 表示 x 偏振向 z 分量的耦合。'],
  ['膜系',{ts:'|tₛ|',tp:'|tₚ|',rs:'|rₛ|',rp:'|rₚ|',theta:'折射角实部',alpha:'轴向吸收系数',phase:'单程衰减 |a|'},'目标层顶面的有效透射场与底面的有效反射场均以振幅表示。各层复数系数保留在完整归档、MAT 和 NPZ 中。'],
- ['空间像',{air3d:'3D 空间像 · 离焦扫描',air:'空间像 · 胶面'},'胶面为 z = 0，等效离焦量为设定离焦量 + z。空间像不含膜系反射与吸收。'],
+ ['空间像',{air3d:'3D 空间像 · 离焦扫描',air:'空间像 · 设定离焦'},'扫描等效离焦量为设定离焦量 + z。空间像不含膜系反射与吸收。'],
  ['胶内光强',{bulk:'胶内光强'},'前向波与反射波相干叠加。点击左图选择截线，点击纵向截面切换深度。'],
  ['潜像',{latent:'曝光后潜像'},'显示剩余感光组分的归一化浓度，曝光越强，浓度越低。'],
  ['烘烤',{peb:'PEB 后浓度'},'三维高斯扩散使用对称边界。扩散长度由烘烤参数控制。'],
@@ -834,7 +834,7 @@ function drawCharts(){
    $(id+'Note').textContent=fit?(fit.ridge?'胶线':'开口')+' · 平均 CD '+fmt(fit.mean_cd)+' nm':'无双侧轮廓或测量高度未覆盖';
    if(fit)$(id+'Label').textContent=axisName+' · 左/右 '+fit.angles.map(v=>v.toFixed(1)+'°').join(' / ');
   }
-  setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ 0 – '+fmt(result.z.at(-1))+' nm':''),right);
+  setAxis(id+'Axis',left,axisName.toLowerCase()+' / '+a.unit+(volume?'　·　z ↓ '+fmt(result.z[0])+' – '+fmt(result.z.at(-1))+' nm':''),right);
  });
 }
 async function render(){

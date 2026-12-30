@@ -154,7 +154,7 @@ class Imaging(unittest.TestCase):
         )
         wave = aerial_bulk(q)
         assert_allclose(wave["bulk"][:, 0, 0], 13 / 12, atol=1e-13)
-        assert_allclose(wave["bulk_edges"][:, 0, 0], [1.5, 1.5], atol=1e-13)
+        self.assertNotIn("bulk_edges", wave)
         assert_allclose(aerial_bulk(replace(q, invert=True))["bulk"], 0)
 
     def test_uniform_mask_no_contrast(self):
