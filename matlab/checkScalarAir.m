@@ -31,4 +31,38 @@ assert(max(abs(a(:,3)/stats.disk441-a(:,8)))<1e-10);
 assert(max(abs(a(:,3)/stats.continuous-a(:,9)))<1e-10);
 fprintf('Diagnostic divisors: 441 points %.9f, continuous disk %.9f\n', ...
     stats.disk441,stats.continuous);
+clear r
+stats.probes=singleSourceChecks(base,p);
+stats.referencePeak=-log(0.13836918)/(p.C*p.dose);
+fprintf('On-axis reference peak from latent minimum %.10f\n',stats.referencePeak);
+end
+
+function probes=singleSourceChecks(base,p)
+% One ray on axis and two at the same radius, parallel and normal to the lines.
+fid=fopen(fullfile(base,'docs','scalar-probes-365nm.csv'),'rt');
+assert(fid>=0,'Missing scalar-probes-365nm.csv');
+cleanup=onCleanup(@() fclose(fid)); %#ok<NASGU>
+rows=textscan(fid,'%s%f%f%f%f%f%f','Delimiter',',','HeaderLines',1);
+locations=[0 0; .4 0; 0 .4];
+labels={'axis','x','y'};
+for k=1:numel(labels)
+    key=labels{k};
+    cfg=p;
+    if k==1
+        cfg.sigma_o=0;
+    else
+        cfg.sourceType='txt';
+        cfg.sourceData=LithoLab('readtxt',fullfile(base,'examples',['source-' key '04.txt']));
+    end
+    r=LithoLab('simulate',cfg);
+    assert(size(r.source_rays,1)==1);
+    uv=r.source_rays(1,1:2)*p.wavelength/(p.mag*p.NA);
+    assert(max(abs(uv-locations(k,:)))<1e-12);
+    actual=[max(r.air(:)),max(r.bulk(:)),min(r.latent(:)),max(r.latent(:)),max(r.rate(:))];
+    idx=strcmp(rows{1},key);
+    expected=cellfun(@(col) col(idx),rows(2:6));
+    assert(max(abs(actual-expected))<1e-9);
+    probes.(key)=actual;
+    fprintf('%s: air %.9f bulk %.9f latent [%.9f, %.9f] rate %.8f nm/s\n',key,actual);
+end
 end

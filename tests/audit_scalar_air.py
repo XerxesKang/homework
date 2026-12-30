@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -62,7 +63,7 @@ def continuous(n=16):
     return total / (np.pi * SIGMA**2)
 
 
-def resist(settings, u, v, pupil_values):
+def resist(settings, u, v, pupil_values, *, sampled=True, real_index=False):
     # Solve all three interfaces simultaneously rather than recursing through
     # effective coefficients. Only the nonzero transmitted orders need a solve.
     src, order = np.nonzero(pupil_values)
@@ -73,15 +74,16 @@ def resist(settings, u, v, pupil_values):
     field = np.zeros((len(z), *pupil_values.shape), complex)
     field[:, src, order] = pupil_values[src, order] * (forward * phase + backward / phase)
     matrix = field.conj().transpose(0, 2, 1) @ field / len(u)
-    return z, abs(1.72 + 0.024j) * image(matrix)
+    scale = 1.72 if real_index else abs(1.72 + 0.024j)
+    return z, scale * image(matrix, sampled=sampled)
 
 
-def rate(bulk):
+def rate(bulk, *, round_radius=np.ceil):
     """Independent YZ check. X is uniform, so a normalized X kernel is identity."""
     m = np.exp(-0.008 * 206.4626 * bulk)
     for axis, step in enumerate((10, 20)):
         sigma = 36.2 / step
-        r = int(np.ceil(3 * sigma))
+        r = int(round_radius(3 * sigma))
         kernel = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
         m = convolve1d(m, kernel / kernel.sum(), axis=axis, mode="reflect")
     a = (21.67 / 19.67) * 0.35**20.67
@@ -104,14 +106,68 @@ def divisor_intervals(air_peak, bulk):
     ])
 
 
-def check():
-    preset = ROOT / "examples/scalar-air-365nm.json"
-    settings = Settings(**json.loads(preset.read_text())["parameters"])
-    result = simulate(settings)
+def preset():
+    path = ROOT / "examples/scalar-air-365nm.json"
+    return Settings(**json.loads(path.read_text())["parameters"])
+
+
+def disk441():
     # Exact integer disk for linspace(-1,1,41), including all four axial tips.
     i, j = np.indices((41, 41)) - 20
     disk = i**2 + j**2 <= 12**2
-    u, v = i[disk] / 20, j[disk] / 20
+    return i[disk] / 20, j[disk] / 20
+
+
+def probe_cases():
+    """Absolute peaks and latent minima, without using any fitted scale."""
+    settings = preset()
+    cases = {}
+
+    def add(key, u, v, p, *, sampled=True, real_index=False, production=None):
+        air = image(p.T @ p / len(p), sampled=sampled)
+        _, bulk = resist(settings, u, v, p, sampled=sampled, real_index=real_index)
+        latent = np.exp(-settings.C * settings.dose * bulk)
+        speed = rate(bulk)
+        if production is not None:
+            r = simulate(production)
+            assert len(r["source_rays"]) == 1
+            np.testing.assert_allclose(
+                r["source_rays"][0, :2] * settings.wavelength / (MAG * NA),
+                [u[0], v[0]], atol=1e-14,
+            )
+            for field, expected in (("air", air), ("bulk", bulk), ("latent", latent), ("rate", speed)):
+                np.testing.assert_allclose(r[field][..., 0], expected, rtol=0, atol=1e-11)
+        cases[key] = (air.max(), bulk.max(), latent.min(), latent.max(),
+                      speed.max(), rate(bulk, round_radius=np.floor).max())
+
+    u = v = np.zeros(1)
+    p = pupil(u, v)
+    add("axis", u, v, p, production=replace(settings, sigma_o=0))
+    add("axis_ideal", u, v, p, sampled=False)
+    add("axis_ideal_real", u, v, p, sampled=False, real_index=True)
+    add("axis_no_rc", u, v, (p > 0).astype(float))
+    for axis, x, y in (("x", 0.4, 0.0), ("y", 0.0, 0.4)):
+        u, v = np.array([x]), np.array([y])
+        p = pupil(u, v)
+        source = np.loadtxt(ROOT / f"examples/source-{axis}04.txt")
+        txt = replace(settings, source_type="txt", source_data=source.tolist())
+        add(axis, u, v, p, production=txt)
+        add(axis + "_projected", u, v, p * (1 - (NA * 0.4)**2)**0.25)
+        add(axis + "_relative", u, v, p / p[:, 2:3])
+
+    # Keep the same mask and intensity conventions when returning to sigma=0.6.
+    u, v = disk441()
+    p = pupil(u, v)
+    add("disk_ideal_real", u, v, p, sampled=False, real_index=True)
+    projected = p * (1 - NA**2 * (u**2 + v**2))[:, None]**0.25
+    add("disk_ideal_real_projected", u, v, projected, sampled=False, real_index=True)
+    return cases
+
+
+def check():
+    settings = preset()
+    result = simulate(settings)
+    u, v = disk441()
     p = pupil(u, v)
     assert np.array_equal(np.count_nonzero(p, axis=0), [167, 441, 441, 441, 167])
     discrete = p.T @ p / len(p)
@@ -170,7 +226,7 @@ def table(x, columns):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv-dir", type=Path, help="directory for air and depth CSVs")
+    parser.add_argument("--csv-dir", type=Path, help="directory for air, depth and single-source CSVs")
     args = parser.parse_args()
     curves, z, depths, peaks, intervals, errors = check()
     print("Max |standalone - direct|: air %.3g, bulk %.3g, rate %.3g" % errors)
@@ -186,13 +242,16 @@ if __name__ == "__main__":
     print("Inferred intensity divisors for four-decimal references (diagnostic only)")
     for key, (low, center, high) in zip(("air", "bulk", "rate"), intervals):
         print(f"{key:10} {center:.9f} [{low:.9f}, {high:.9f}]")
-    center = pupil(np.zeros(1), np.zeros(1))
-    stop = (center > 0).astype(float)
-    print("On-axis air peaks: sampled %.9f, ideal stripe %.9f, sampled without RC %.9f"
-          % (image(center.T @ center).max(), image(center.T @ center, False).max(),
-             image(stop.T @ stop).max()))
+    print("On-axis bulk peak inferred from latent minimum: %.10f"
+          % (-np.log(0.13836918) / (0.008 * 206.4626)))
+    probes = probe_cases()
+    header = "case,air_max,bulk_max,latent_min,latent_max,rate_max_ceil,rate_max_floor"
+    rows = [header] + [key + "," + ",".join(f"{v:.12f}" for v in values)
+                       for key, values in probes.items()]
+    print("\n".join(rows))
     if args.csv_dir:
         args.csv_dir.mkdir(parents=True, exist_ok=True)
+        (args.csv_dir / "scalar-probes-365nm.csv").write_text("\n".join(rows) + "\n")
         for name, axis, x, columns in [("air", "y", Y, curves), ("depth", "z", z, depths)]:
             np.savetxt(
                 args.csv_dir / f"scalar-{name}-365nm.csv",

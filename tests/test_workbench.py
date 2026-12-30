@@ -231,6 +231,16 @@ class Inputs(unittest.TestCase):
                 self.assertGreater(longitudinal, 0)
                 assert_allclose(total, result["air"], atol=1e-12)
 
+    def test_scalar_single_source_probes(self):
+        from tests.audit_scalar_air import ROOT, probe_cases
+
+        cases = probe_cases()
+        path = ROOT / "docs/scalar-probes-365nm.csv"
+        saved = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf8")
+        self.assertEqual(list(saved["case"]), list(cases))
+        for row in saved:
+            assert_allclose(tuple(row)[1:], cases[row["case"]], atol=1e-10, rtol=0)
+
     def test_scalar_dense_line_benchmark(self):
         from tests.audit_scalar_air import ROOT, Y, check, table
 
