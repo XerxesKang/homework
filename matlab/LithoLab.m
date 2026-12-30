@@ -1436,7 +1436,8 @@ switch p.model
     case 'NORCH'
         rate=p.r_max*x.^p.exponent.*(a+1).*g./(a+g)+p.r_min;
     case 'ENHANCED NORCH'
-        rate=p.r_max*x.^p.exponent.*(a+1).*g./(a+g)+p.r_min*p.S.^x;
+        G=(a+1).*g./(a+g);
+        rate=p.r_max*x.^p.exponent.*G + p.r_min*p.S.^x.*(1-G).^2;
     otherwise
         error('未知显影速率模型');
 end

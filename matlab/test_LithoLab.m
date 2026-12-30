@@ -71,6 +71,7 @@ for model={'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'}
     near(curve(1),p.r_min,1e-12);
     assert(all(diff(curve)>0));
 end
+near(LithoLab('rate',[0 .65 1],p),[115.6 7.01690223 .036],1e-8);
 % Baseline from Python litholab.process.simulate(Settings()).
 near(max(r.air(:)),0.7067731893335658,1e-12);
 near(max(r.bulk(:)),0.5365897906342934,1e-12);
@@ -83,7 +84,7 @@ near(r.air3d(:,:,end),shifted.air,1e-11);
 near(r.latent,exp(-p.C*p.dose*r.bulk),1e-13);
 near(mean([r.peb(:);r.peb_edges(:)]),mean([r.latent(:);r.latent_edges(:)]),1e-13);
 assert(all(isfinite(r.arrival(:))));
-near(min(r.height(:)),66.94406394014277,1e-5);
+near(min(r.height(:)),68.30255060903494,1e-5);
 v = LithoLab('views',r,'bulk',[22 30 9]);
 near(v.xy,r.bulk(:,:,9),0);
 near(v.xz,squeeze(r.bulk(30,:,:)).',0);

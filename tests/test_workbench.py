@@ -683,13 +683,15 @@ class Development(unittest.TestCase):
             self.assertEqual(prev, path.read_bytes())
 
     def test_models(self):
+        assert_allclose(development_rate(np.array([0, .65, 1]), Settings()),
+                        [115.6, 7.01690223, .036], atol=1e-8, rtol=0)
         p = example()
         baseline = simulate(p)
         for model, top in (
             ("MACK", p.r_max + p.r_min),
             ("NORCH", p.r_max + p.r_min),
             ("ENHANCED MACK", p.r_base * (1 + p.k_enh)),
-            ("ENHANCED NORCH", p.r_max + p.r_min * p.S),
+            ("ENHANCED NORCH", p.r_max),
         ):
             q = replace(p, model=model)
             curve = development_rate(np.linspace(1, 0, 101), q)
@@ -790,7 +792,7 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 18852)
+                self.assertEqual(reached.sum(), 18748)
                 assert_allclose(cut["height"], full["height"], atol=0.414)
             if not seconds:
                 assert_allclose(cut["height"], 700)

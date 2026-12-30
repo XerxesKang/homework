@@ -116,7 +116,7 @@ Ez = f.bulk(:,:,3);
 
 结果区的「当前 TXT」可选择 XY、XZ、YZ 或二维图的 X、Y 剖面。只需 TXT 时也可调用 `LithoLab('exporttxt',r,'bulk',[ix iy iz],folder)`，目录需已存在，脚本写入会覆盖同名文件。坐标和单位在首行注释中。
 
-在 Wafer 侧选择「显影速率模型」，或设置 `p.model='ENHANCED MACK'`。独立计算曲线可用 `rate=LithoLab('rate',linspace(1,0,101),p)`。默认 ENHANCED NORCH 保留原公式。参见[四种模型的公式和标定说明](../README.md#显影速率模型)。
+在 Wafer 侧选择「显影速率模型」，或设置 `p.model='ENHANCED MACK'`。独立计算曲线可用 `rate=LithoLab('rate',linspace(1,0,101),p)`。默认 ENHANCED NORCH 的背景项乘以缺口函数补值的平方。参见[四种模型的公式和标定说明](../README.md#显影速率模型)。
 
 ## 显影时间上限
 

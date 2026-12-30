@@ -23,8 +23,10 @@ def development_rate(peb, p):
     g = x**n
     if p.model == "MACK":
         return p.r_max * (a + 1) * g / (a + g) + p.r_min
-    baseline = p.r_min * p.S**x if p.model == "ENHANCED NORCH" else p.r_min
-    return p.r_max * x**p.exponent * (a + 1) * g / (a + g) + baseline
+    if p.model == "ENHANCED NORCH":
+        gate = (a + 1) * g / (a + g)
+        return p.r_max * x**p.exponent * gate + p.r_min * p.S**x * (1 - gate)**2
+    return p.r_max * x**p.exponent * (a + 1) * g / (a + g) + p.r_min
 
 
 def fmm3d_develop(rate, spacing, limit=None):

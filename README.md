@@ -181,9 +181,9 @@ MATLAB 在 matlab 目录运行 [compareEz](matlab/compareEz.m) 可直接查看 A
 | MACK | Rmax G(n) + Rmin，要求 n > 1 |
 | ENHANCED MACK | Rbase (1 + k_enh x^n) / (1 + k_inh m^inhibition) |
 | NORCH | Rmax x^n G(h) + Rmin |
-| ENHANCED NORCH | Rmax x^n G(h) + Rmin S^x，原公式，默认 |
+| ENHANCED NORCH | Rmax x^n G(h) + Rmin S^x (1 − G(h))²，默认 |
 
-沿用指定的 NORCH 拼写表示缺口模型，普通版采用常量基线。Rmax 是公式里的幅值，充分曝光后的总速率还包括基线。ENHANCED MACK 的示例参数 Rbase=1、k_enh=114.6、k_inh=1/0.036−1、抑制指数=2，使两个端点分别为 0.036 和 115.6 nm/s。新模型参数未针对实际材料拟合，定量使用前应以显影速率曲线标定。
+沿用指定的 NORCH 拼写表示缺口模型，普通版采用常量基线。ENHANCED NORCH 在 m=0 时背景项为零，速率为 Rmax，在 m=1 时速率为 Rmin。ENHANCED MACK 的示例参数 Rbase=1、k_enh=114.6、k_inh=1/0.036−1、抑制指数=2，使两个端点分别为 0.036 和 115.6 nm/s。新模型参数未针对实际材料拟合，定量使用前应以显影速率曲线标定。
 
 ### 导入矩阵
 
