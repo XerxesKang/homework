@@ -315,6 +315,10 @@ Python 在结果区点击「放大主图」，或右键单击预览图、膜层�
 
 MATLAB 在「放大查看」菜单选择图像，在独立窗口使用「放大」「缩小」「平移」「复位」。两版查看的都是打开时的图像快照，参数更新后请重新打开。放大不增加频率采样点，不改变仿真和导出数据。
 
+## 365.3 nm 标量空间像、体像与显影速率复核
+
+导入 [240 点参数](examples/scalar-air-365nm.json)，或查看[三项峰值与独立计算的对照](docs/scalar-air-365nm.md)。在项目根目录运行 `python -m tests.audit_scalar_air`，或在 MATLAB 的 `matlab` 目录运行 `stats=checkScalarAir()`。这些检查不改变仿真值。
+
 ## 365.3 nm 密集暗线复核
 
 两版均可导入[参数 JSON](examples/slitho-365nm.json)。采用 Vector SPK 无偏振、圆形照明 σ=0.6、NA=0.65、掩模周期 6400 nm、暗线宽 3200 nm、4 倍缩小。晶圆横向 640 点，胶内 280 个深度点，步长均为 2.5 nm。

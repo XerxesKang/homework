@@ -169,6 +169,7 @@ near(g.mean_cd,21.92353333333333,1e-11); near(g.angles,[1 1]*9.7275785514,1e-8);
 disp('PASS   trapezoid, opening, clipped and incomplete profiles');
 testEzModes();
 testAbbe();
+checkScalarAir();
 testFeatures();
 testLargeSettings();
 testSourceGrid();

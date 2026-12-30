@@ -231,6 +231,23 @@ class Inputs(unittest.TestCase):
                 self.assertGreater(longitudinal, 0)
                 assert_allclose(total, result["air"], atol=1e-12)
 
+    def test_scalar_dense_line_benchmark(self):
+        from tests.audit_scalar_air import ROOT, Y, check, table
+
+        curves, z, depths, peaks, intervals, _ = check()
+        air, bulk, rate = intervals
+        self.assertLess(air[2], bulk[0])
+        self.assertTrue(bulk[0] < rate[0] < rate[2] < bulk[2])
+        for name, axis, data in [("air", Y, curves), ("depth", z, depths)]:
+            path = ROOT / f"docs/scalar-{name}-365nm.csv"
+            saved = np.loadtxt(path, delimiter=",", skiprows=1)
+            assert_allclose(saved, table(axis, data), atol=1e-11, rtol=0)
+        assert_allclose(
+            peaks["absolute_rc"],
+            [1.185993404642575, 1.048301648593224, 77.67245309398456],
+            atol=1e-10, rtol=0,
+        )
+
     def test_scalar_abbe(self):
         for kind in ("isolatedHole", "denseLines", "denseHoles", "txt"):
             p = Settings(
