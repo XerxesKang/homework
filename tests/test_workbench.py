@@ -338,6 +338,29 @@ class Inputs(unittest.TestCase):
             assert r["bulk_factor"] == 1
             assert r["air"].max() < raw["air"].max()
 
+    def test_imported_section(self):
+        a = np.linspace(0, 1.2, 64).reshape(4, 16)
+        p = Settings(N=16, dz=175, bulk_data=a)
+        with patch("litholab.process.aerial_bulk", side_effect=AssertionError):
+            r = simulate(p)
+            self.assertNotIn("air", r)
+            assert_array_equal(r["bulk"][:, :, 0], a)
+            assert_allclose(r["latent"][:, :, 0], np.exp(-p.C * p.dose * a))
+            assert_allclose(r["bulk_edges"][1, :, 0], a[:2].mean(axis=0))
+            self.assertFalse(any(update_plan(p, replace(p, NA=0.55)).values()))
+            q = replace(p, bulk_xz=True)
+            s = simulate(q, previous=(p, r))
+            assert_allclose(s["height"], r["height"].T)
+            out = BytesIO()
+            export_text(out, q, s, "bulk", 0, 0, 0, "all")
+            with zipfile.ZipFile(out) as z:
+                assert_array_equal(np.loadtxt(z.open("bulk_XZ.txt")), a)
+                self.assertNotIn("fields.mat", z.namelist())
+        self.assertIn("air", simulate(replace(p, bulk_data=()), previous=(p, r)))
+        for invalid in (replace(p, N=15), replace(p, bulk_data=-a), replace(p, dz=2)):
+            with self.assertRaises(ValueError):
+                simulate(invalid)
+
     def test_sigma_grid(self):
         grid = Settings(source_type="circular", sigma_grid=True, sigma_o=0.6, Ns=41)
         self.assertEqual(np.count_nonzero(source_fields(grid)[0]["source"]), 1257)

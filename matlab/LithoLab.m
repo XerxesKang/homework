@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -136,7 +136,7 @@ if isfield(doc.parameters,'open_frame')
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -181,7 +181,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'bulk_xz','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -212,7 +212,7 @@ names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
     if any(strcmp(key,{'imaging','ez_mode','model','films','zernike','waveData','sourceType','sourceData','polarization', ...
-            'maskType','rectangles','maskData'})), continue; end
+            'maskType','rectangles','maskData','bulk_data'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
         '参数 %s 必须是有限实数', key);
@@ -229,6 +229,14 @@ assert(p.cd_low_pct>=0 && p.cd_low_pct<p.cd_high_pct && p.cd_high_pct<=100 && ..
     p.angle_pct>=0 && p.angle_pct<=100,'CD 高度下限须小于上限，测量高度须在 0–100% 之间');
 checkFilms(p.films);
 assert(p.m==fix(p.m) && p.m>1 && p.m<size(p.films,1),'胶层序号须为中间层编号');
+if ~isempty(p.bulk_data)
+    a=p.bulk_data;
+    assert(isnumeric(a) && isreal(a) && ismatrix(a) && min(size(a))>=2 && ...
+        all(isfinite(a(:))) && min(a(:))>=0,'体像至少 2×2，光强须为非负有限实数');
+    d=p.films(p.m,3);
+    assert(size(a,2)==p.N && abs(size(a,1)*p.dz-d)<=1e-8*d,'请检查体像列数 N 和行数 × dz 是否对应胶厚');
+    assert(p.bulk_target==0,'导入体像时请将目标峰值设为 0');
+end
 assert(p.NA>0 && p.NA<min(p.films(1,1),1/p.mag),'NA 超出传播范围');
 assert(4*p.dx*p.NA < p.wavelength, '防止强度混叠需要 dx < 波长/(4 NA)');
 end
@@ -278,6 +286,12 @@ depth=changed({'dz'}) || old.films(old.m,3)~=p.films(p.m,3);
 plan.films=changed({'films','m','NA','N','dx','wavelength','imaging'});
 plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense'});
 plan.bulk=plan.air || plan.films || changed({'bulk_target'});
+if ~isempty(p.bulk_data)
+    plan.source=false; plan.mask=false; plan.objective=false; plan.films=false; plan.air=false;
+    plan.bulk=changed({'bulk_data','bulk_xz','N','dx','dz','m'}) || old.films(old.m,3)~=p.films(p.m,3);
+elseif ~isempty(old) && isfield(old,'bulk_data') && ~isempty(old.bulk_data)
+    plan=updatePlan([],p); return
+end
 plan.latent=plan.bulk || changed({'dose','C'});
 plan.peb=plan.latent || changed({'diffusion'});
 keys={'model','exponent'};
@@ -323,17 +337,27 @@ if ~plan.height
 end
 volumes={'bulk','latent','peb','rate','arrival','remaining'};
 first=find([plan.bulk plan.latent plan.peb plan.rate plan.arrival plan.height],1);
-rescale=plan.bulk && ~plan.air && ~plan.films && isfield(previous,'raw_bulk_peak');
+rescale=isempty(p.bulk_data) && plan.bulk && ~plan.air && ~plan.films && isfield(previous,'raw_bulk_peak');
 if ~plan.bulk || rescale
     r = previous;
     r.z=linspace(0,r.z_edges(end),2*numel(r.z)+1);
     for name=volumes(max(1,first-1))
         key=name{1};
-        a=zeros(p.N,p.N,numel(r.z),'like',r.(key));
+        a=zeros(size(r.(key),1),size(r.(key),2),numel(r.z),'like',r.(key));
         a(:,:,1:2:end)=r.([key '_edges']);
         a(:,:,2:2:end)=r.(key);
         r.(key)=a;
     end
+elseif ~isempty(p.bulk_data)
+    a=p.bulk_data; nz=size(a,1);
+    r.x=((1:p.N)-(p.N+1)/2)*p.dx; r.y=r.x;
+    r.z=linspace(0,p.films(p.m,3),2*nz+1);
+    mesh=zeros(2*nz+1,p.N);
+    mesh(2:2:end,:)=a;
+    mesh(3:2:end-2,:)=(a(1:end-1,:)+a(2:end,:))/2;
+    mesh([1 end],:)=a([1 end],:);
+    r.bulk=permute(mesh,[2 3 1]);
+    if p.bulk_xz, r.bulk=permute(r.bulk,[2 1 3]); end
 else
     reuseAir=~plan.air;
     r = imageFields(p,progress,previous,plan);
@@ -406,6 +430,9 @@ if plan.height
         r.remaining=repmat(r.remaining,copies);
         r.height=repmat(r.height,copies(1:2));
     end
+end
+if ~isempty(p.bulk_data)
+    r.height=repmat(r.height,p.N./size(r.height));
 end
 % Only cell centers belong to the displayed resist volume.
 r.z_edges=r.z(1:2:end);
@@ -535,6 +562,7 @@ rows = {};
 while true
     line = fgetl(fid);
     if ~ischar(line), break; end
+    if ~isempty(line) && double(line(1))==65279, line=line(2:end); end
     line = strtrim(regexprep(line,'[#%].*$',''));
     if isempty(line), continue; end
     tokens = regexp(line,'[,;\s]+','split');
@@ -1319,7 +1347,15 @@ upper = [numel(v.coord) numel(v.coord) numel(r.z)];
 idx = min(upper,max(1,round(idx)));
 v.idx = idx; v.z = r.z;
 v.xy = double(a(:,:,min(idx(3),size(a,3))));
-if v.volume
+if v.volume && ~isempty(p.bulk_data)
+    v.xy=repmat(v.xy,p.N./size(v.xy));
+    section=reshape(a,p.N,[]).';
+    if p.bulk_xz
+        v.xz=section; v.yz=repmat(section(:,idx(1)),1,p.N);
+    else
+        v.yz=section; v.xz=repmat(section(:,idx(2)),1,p.N);
+    end
+elseif v.volume
     v.xz = double(reshape(a(idx(2),:,:),p.N,[]).');
     v.yz = double(reshape(a(:,idx(1),:),p.N,[]).');
 else
@@ -1466,34 +1502,39 @@ end
 
 function writeSupplements(folder,r,key,idx)
 p=r.params;
-fields=rayFields(r,[],idx(3));
-% Use a level-5 MAT container inside the ZIP for SciPy interoperability.
-if exist('OCTAVE_VERSION','builtin')
-    producer='Octave';
-    save(fullfile(folder,'fields.mat'),'fields','-mat-binary');
+if ~isempty(p.bulk_data)
+    section='YZ'; if p.bulk_xz, section='XZ'; end
+    info=struct('schema','LithoLab/2','volume_axes','y,x,z','index_base',1,'imported_section',section,'grid_yxz',size(r.bulk), ...
+        'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'solver',r.solver,'cursor_xyz',idx,'view',key);
 else
-    producer='MATLAB';
-    save(fullfile(folder,'fields.mat'),'fields','-v6');
+    fields=rayFields(r,[],idx(3));
+    % Use a level-5 MAT container inside the ZIP for SciPy interoperability.
+    if exist('OCTAVE_VERSION','builtin')
+        producer='Octave';
+        save(fullfile(folder,'fields.mat'),'fields','-mat-binary');
+    else
+        producer='MATLAB';
+        save(fullfile(folder,'fields.mat'),'fields','-v6');
+    end
+    rays=r.source_rays;
+    info=struct('schema','LithoLab/2','producer',producer,'solver',r.solver, ...
+        'elapsed_s',r.elapsed,'model',p.model,'full_development',logical(p.fullDevelopment), ...
+        'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.bulk), ...
+        'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
+        'fft_size',r.fft_size,'source_points',nnz(r.source),'source_modes',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
+        'index_base',1,'view',key,'cursor_xyz',idx,'source_index',fields.source_index, ...
+        'z_nm',fields.z_nm,'volume_axes','y,x,z','field_axes','y,x,component', ...
+        'layer_axes','pupil_ray,medium','ray_order','column-major', ...
+        'field_weight','sqrt(weight) included','settings','data.mat/data.params');
 end
-rays=r.source_rays;
-info=struct('schema','LithoLab/2','producer',producer,'solver',r.solver, ...
-    'elapsed_s',r.elapsed,'model',p.model,'full_development',logical(p.fullDevelopment), ...
-    'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.bulk), ...
-    'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
-    'fft_size',r.fft_size,'source_points',nnz(r.source),'source_modes',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
-    'index_base',1,'view',key,'cursor_xyz',idx,'source_index',fields.source_index, ...
-    'z_nm',fields.z_nm,'volume_axes','y,x,z','field_axes','y,x,component', ...
-    'layer_axes','pupil_ray,medium','ray_order','column-major', ...
-    'field_weight','sqrt(weight) included','settings','data.mat/data.params');
 info.units=struct('length','nm','frequency','1/nm','wavefront','waves','theta','rad', ...
     'kz','rad/nm','alpha','1/nm','rate','nm/s','arrival','s','intensity','relative');
 % Match Python scalar names in the manifest. Matrices stay in data.params.
-controls=rmfield(p,{'films','sourceData','waveData','maskData','rectangles','zernike','dense','useMex'});
+controls=rmfield(p,{'bulk_data','films','sourceData','waveData','maskData','rectangles','zernike','dense','useMex'});
 names=fieldnames(controls);
 for j=1:numel(names)
-    key=names{j};
-    name=parameterName(key);
-    info.parameters.(name)=controls.(key);
+    name=parameterName(names{j});
+    info.parameters.(name)=controls.(names{j});
 end
 writeTable(fullfile(folder,'manifest.json'),jsonencode(info),[]);
 if any(strcmp(key,{'height','remaining','arrival','rate','peb','latent','bulk','air','air3d','mask'}))
@@ -1509,8 +1550,10 @@ for j=1:2
         'height_nm,left_nm,right_nm,tangent_left_nm,tangent_right_nm,cd_nm,left_deg,right_deg,ridge,mean_cd_nm,angle_height_nm',...
         [fit.levels fit.walls fit.tangent fit.cd repmat([fit.angles fit.ridge fit.mean_cd fit.angle_height],numel(fit.cd),1)]);
 end
+if isempty(p.bulk_data)
 writeTable(fullfile(folder,'sources.csv'),'index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez', ...
     [(1:size(rays,1)).' rays]);
+end
 writeTable(fullfile(folder,'films.csv'),'layer,n,kappa,thickness_nm', ...
     [(1:size(p.films,1)).' p.films]);
 [~,modes]=Zernike37(0,0,p.zernike);
@@ -1544,7 +1587,9 @@ end
 function count = exportViews(r,key,idx,folder)
 items=stages(); base=makeViews(r,key,idx); count=0;
 for j=1:size(items,1)
-    k=items{j,1}; v=makeViews(r,k);
+    k=items{j,1};
+    if ~isempty(r.params.bulk_data) && ~isfield(r,k), continue; end
+    v=makeViews(r,k);
     pos=v.idx; pos(3)=idx(3);
     if strcmp(base.unit,v.unit), pos=idx; end
     v=makeViews(r,k,pos);
@@ -1621,7 +1666,7 @@ edits = struct(); captions = struct();
 sourceTypes = {'circular','annular','txt'};
 maskTypes = {'denseLines','isolatedLine','isolatedHole','denseHoles','custom','txt'};
 polarizations = {'x','y','s','p','linear','unpolarized'};
-waveData=[]; sourceData=[]; maskData=[]; sourceFile='未导入光源'; maskFile='未导入掩膜';
+bulkData=[]; waveData=[]; sourceData=[]; maskData=[]; sourceFile='未导入光源'; maskFile='未导入掩膜';
 panel = uipanel('Parent',fig,'Units','normalized','Position',[.012 .021 .275 .958], ...
     'BackgroundColor','white','BorderType','none');
 label(panel,[.048 .935 .37 .046],'仿真条件',12,ink);
@@ -1748,6 +1793,10 @@ fieldBox(page,'angle_pct','侧壁角高度 / %',0,.636);
 fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
 fieldBox(page,'C','曝光常数  C',1,.773);
 fieldBox(page,'bulk_target','体像目标峰值 (0 关闭)',1,.636);
+loadBulk=control(page,'pushbutton',[0 .49 .48 .09],'导入体像 TXT / CSV','Tag','loadBulk','Callback',@(~,~) importBulk(true));
+clearBulk=control(page,'pushbutton',[.52 .49 .48 .09],'移除体像','Tag','clearBulk','Callback',@(~,~) importBulk(false));
+bulkXZ=control(page,'checkbox',[0 .39 1 .08],'截面为 XZ（默认 YZ）','Tag','bulk_xz','Callback',@dirty);
+bulkInfo=label(page,[0 .17 1 .20],'行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',9,muted);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
 fieldBox(page,'r_max','R max  / nm·s⁻¹',0,.773);
 fieldBox(page,'r_min','R min  / nm·s⁻¹',1,.773);
@@ -1909,6 +1958,7 @@ restorePlotTarget(fig,priorFigure);
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
+        config.bulk_data=bulkData; config.bulk_xz=logical(get(bulkXZ,'Value'));
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
         config.polarization = polarizations{get(pol,'Value')};
@@ -1959,6 +2009,7 @@ restorePlotTarget(fig,priorFigure);
             set(ellipse,'Value',cfg.ellipse); set(invert,'Value',cfg.invert);
             set(films,'Data',cfg.films); set(rectTable,'Data',cfg.rectangles);
             set(zTable,'Data',cfg.zernike);
+            bulkData=cfg.bulk_data; set(bulkXZ,'Value',cfg.bulk_xz); bulkLabel();
             waveData=cfg.waveData; sourceData=cfg.sourceData; maskData=cfg.maskData;
             sourceFile='未导入光源'; maskFile='未导入掩膜';
             if ~isempty(sourceData), sourceFile=sprintf('JSON · %d × %d',size(sourceData)); end
@@ -2002,6 +2053,7 @@ restorePlotTarget(fig,priorFigure);
         num=get(waferMode,'Value');
         toggleFields({'N','NA','m','dx','dz'},num==1);
         show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
+        show([loadBulk clearBulk bulkXZ bulkInfo],num==2);
         toggleFields({'dose','C','diffusion','bulk_target'},num==2);
         toggleFields({'cd_low_pct','cd_high_pct','angle_pct'},num==4);
         show(modelBox,num==3);
@@ -2131,6 +2183,12 @@ restorePlotTarget(fig,priorFigure);
         try
             layers=max(2,ceil(config.films(config.m,3)/config.dz));
             mib=config.N^2*(49*layers+41*(layers+1))/1024^2;
+            if ~isempty(config.bulk_data)
+                layers=size(config.bulk_data,1);
+                mib=(config.N*(82*layers+41)+8*config.N^2)/1024^2;
+                set(resources,'String',sprintf('导入体像 %d × %d · %.1f MiB · 跳过光学计算',layers,size(config.bulk_data,2),mib));
+                return
+            end
             assert(isfinite(mib) && mib>0);
             color=muted;
             if mib>=1024, color=[.72 .33 .05]; end
@@ -2249,6 +2307,34 @@ restorePlotTarget(fig,priorFigure);
             waveData=[]; set(waveInfo,'String','方阵 / waves · 叠加 Z1–Z37');
         end
         dirty();
+    end
+
+    function bulkLabel()
+        if isempty(bulkData)
+            set(bulkInfo,'String','行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。');
+        else
+            set(bulkInfo,'String',sprintf('已导入 %d × %d · 峰值 %.8g · 正交方向恒定，边界取最近行',size(bulkData,1),size(bulkData,2),max(bulkData(:))));
+        end
+    end
+
+    function importBulk(loadFile)
+        if loadFile
+            [file,folder]=uigetfile({'*.txt;*.csv','体像截面 TXT / CSV'});
+            if isequal(file,0), return; end
+            try
+                a=readMatrix(fullfile(folder,file));
+                cfg=readForm(); d=cfg.films(cfg.m,3);
+                assert(min(size(a))>=2 && min(a(:))>=0 && isfinite(d) && d>0,'请设置胶厚并导入至少 2×2 的非负截面');
+                set(edits.N,'String',num2str(size(a,2)));
+                set(edits.dz,'String',num2str(d/size(a,1),17));
+                set(edits.bulk_target,'String','0'); bulkData=a;
+            catch err
+                set(status,'String',err.message); return
+            end
+        else
+            bulkData=[];
+        end
+        bulkLabel(); dirty();
     end
 
     function importFile(isSource)
@@ -2389,6 +2475,7 @@ restorePlotTarget(fig,priorFigure);
         elseif strcmp(config.polarization,'unpolarized')
             items(2:4,2)={'01   Ex 均方根';'01   Ey 均方根';'01   Ez 均方根'};
         end
+        if ~isempty(config.bulk_data), items=items(ismember(items(:,1),fieldnames(result)),:); end
         selected=find(strcmp(items(:,1),previousKey),1);
         if isempty(selected), selected=1; end
         set(selector,'Value',1);
@@ -2397,8 +2484,13 @@ restorePlotTarget(fig,priorFigure);
         if isempty(updateNames), cursor=[]; end
         redraw();
         if config.fullDevelopment, scope='全量'; else, scope=sprintf('限时 %.5g s',config.seconds); end
+        if ~isempty(config.bulk_data)
+            section='YZ'; if config.bulk_xz, section='XZ'; end
+            set(status,'String',sprintf('导入 %s · 峰值 %.8g · %s · %.3f s',section,result.raw_bulk_peak,scope,result.elapsed));
+        else
         set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %s    ·    %.3f s', ...
             config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
+        end
         if ~isempty(updateNames)
             set(status,'String',sprintf('已修改 %s · 从%s更新 · %.3f s',strjoin(updateNames,', '),result.updateStage,result.timing.total));
         end

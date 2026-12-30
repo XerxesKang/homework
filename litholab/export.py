@@ -67,6 +67,8 @@ def planes_for(p, data, key, depth, column, row):
         raise ValueError("无效显示量")
     values = np.angle(data["pupil"]) if key == "pupil_angle" else data[key]
     if values.ndim == 3:
+        if p.bulk_data:
+            values = np.broadcast_to(values, (len(values), p.N, p.N))
         planes = (values[depth], values[:, row, :], values[:, :, column])
     elif values.ndim == 2:
         if key not in ("source", "jx", "jy", "jz", "mask", "air", "height"):
@@ -181,6 +183,8 @@ def export_text(file, p, data, key, depth, column, row, part):
                 with archive_file.open("data.mat", "w", force_zip64=True) as out:
                     shutil.copyfileobj(mat, out)
             for metric in VIEW_KEYS:
+                if p.bulk_data and metric not in data:
+                    continue
                 same = (metric in SOURCE_KEYS) == (key in SOURCE_KEYS) and (
                     metric in PUPIL_KEYS
                 ) == (key in PUPIL_KEYS)
@@ -231,14 +235,17 @@ def _depth_summary(data):
 
 
 def _write_supplements(bundle, p, data, key, depth, column, row):
-    fields = ray_fields(data, z_index=depth + 1)
-    with tempfile.TemporaryFile() as tmp:
-        savemat(tmp, {"fields": fields}, appendmat=False)
-        tmp.seek(0)
-        with bundle.open("fields.mat", "w") as out:
-            shutil.copyfileobj(tmp, out)
+    if p.bulk_data:
+        fields = {"source_index": None, "z_nm": data["z"][depth]}
+    else:
+        fields = ray_fields(data, z_index=depth + 1)
+        with tempfile.TemporaryFile() as tmp:
+            savemat(tmp, {"fields": fields}, appendmat=False)
+            tmp.seek(0)
+            with bundle.open("fields.mat", "w") as out:
+                shutil.copyfileobj(tmp, out)
 
-    rays = data["source_rays"]
+    rays = data.get("source_rays", ())
     # Small, readable run settings. Full matrices retain their shape in data.params.
     controls = {k: v for k, v in vars(p).items() if not isinstance(v, tuple)}
     manifest = {
@@ -262,15 +269,15 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "full_development": p.full_development,
         "seconds": p.seconds,
         "unknown_arrival": "Inf",
-        "grid_yxz": [p.N, p.N, len(data["z"])],
+        "grid_yxz": [*data["bulk"].shape[1:], len(data["z"])],
         "dx_nm": p.dx,
         "dz_nm": data["z"][1] - data["z"][0],
         "wavelength_nm": p.wavelength,
         "target_layer": p.m,
-        "fft_size": data["fft_size"],
-        "source_points": int(np.count_nonzero(data["source"])),
+        "fft_size": data.get("fft_size", 0),
+        "source_points": int(np.count_nonzero(data.get("source", ()))),
         "source_modes": len(rays),
-        "pupil_points": len(data["pupil_rays"]),
+        "pupil_points": len(data.get("pupil_rays", ())),
         "index_base": 1,
         "view": key,
         "cursor_xyz": [int(column) + 1, int(row) + 1, int(depth) + 1],
@@ -283,6 +290,10 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "field_weight": "sqrt(weight) included",
         "settings": "data.mat/data.params",
     }
+    if p.bulk_data:
+        manifest["imported_section"] = "XZ" if p.bulk_xz else "YZ"
+        for name in ("source_index", "field_axes", "layer_axes", "ray_order", "field_weight"):
+            del manifest[name]
     bundle.writestr("manifest.json", json.dumps(manifest, indent=2, allow_nan=False))
 
     def csv(name, header, a):
@@ -314,11 +325,12 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
                     )
                 ),
             )
-    csv(
-        "sources",
-        "index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez",
-        np.column_stack((np.arange(1, len(rays) + 1), rays)),
-    )
+    if not p.bulk_data:
+        csv(
+            "sources",
+            "index,fx_nm_inv,fy_nm_inv,weight,Ex,Ey,Ez",
+            np.column_stack((np.arange(1, len(rays) + 1), rays)),
+        )
     csv(
         "films",
         "layer,n,kappa,thickness_nm",

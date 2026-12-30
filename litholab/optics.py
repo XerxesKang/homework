@@ -21,6 +21,8 @@ class Settings:
     NA: float = 0.9
     mag: float = 0.25
     sigma_i: float = 0.5
+    bulk_data: tuple = ()
+    bulk_xz: bool = False
     relative_rc: bool = False
     sigma_grid: bool = False
     sigma_o: float = 0.8
@@ -77,7 +79,7 @@ class Settings:
 
     def __post_init__(self):
         # Freeze imported arrays so equality-based cache keys remain stable.
-        for key in ("source_data", "mask_data", "wave_data", "films", "rectangles"):
+        for key in ("bulk_data", "source_data", "mask_data", "wave_data", "films", "rectangles"):
             object.__setattr__(
                 self, key, tuple(tuple(map(float, row)) for row in getattr(self, key))
             )
@@ -89,11 +91,12 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
+            if name in ("bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
             if name in (
+                "bulk_data",
                 "films",
                 "source_data",
                 "source_type",
@@ -167,6 +170,16 @@ class Settings:
             or films[0, 1] != 0
         ):
             raise ValueError("需要 n>0、k≥0、内部膜厚>0，入射介质无吸收")
+        if self.bulk_data:
+            a = np.asarray(self.bulk_data)
+            if a.ndim != 2 or min(a.shape) < 2 or not np.isfinite(a).all() or a.min() < 0:
+                raise ValueError("体像至少 2×2，光强须为非负有限实数")
+            if a.shape[1] != self.N or not np.isclose(
+                self.dz * len(a), films[self.m - 1, 2], rtol=1e-8, atol=0
+            ):
+                raise ValueError("体像列数应为 N，行数 × dz 应等于胶厚，请检查方向及采样")
+            if self.bulk_target:
+                raise ValueError("导入体像时请将目标峰值设为 0")
         if not 0 < self.NA < min(films[0, 0], 1 / self.mag):
             raise ValueError("NA 须小于像方折射率且物方 NA < 1")
         if self.dx * self.NA / self.wavelength >= 0.25:

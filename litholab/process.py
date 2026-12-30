@@ -120,6 +120,13 @@ def update_plan(old, p):
     def changed(*keys):
         return old is None or any(getattr(old, k) != getattr(p, k) for k in keys)
 
+    if p.bulk_data:
+        plan = dict.fromkeys(plan, False)
+        plan["bulk"] = changed("bulk_data", "bulk_xz", "N", "dx", "dz", "m") or (
+            old.films[old.m - 1][2] != p.films[p.m - 1][2]
+        )
+    elif old and old.bulk_data:
+        plan = optical_changes(None, p)
     plan["latent"] = plan["bulk"] or changed("dose", "C")
     plan["peb"] = plan["latent"] or changed("diffusion")
     kinetics = ["model", "exponent"]
@@ -161,7 +168,18 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
             polarization=p.polarization,
             ez_mode=p.ez_mode,
         )
-    if plan["bulk"]:
+    if plan["bulk"] and p.bulk_data:
+        a = np.asarray(p.bulk_data)
+        # Store a single copy along the invariant lateral direction.
+        bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
+        edges = np.linspace(0, p.films[p.m - 1][2], len(a) + 1)
+        faces = np.concatenate((bulk[:1], (bulk[1:] + bulk[:-1]) / 2, bulk[-1:]))
+        data = dict(bulk=bulk, bulk_edges=faces, z_edges=edges,
+                    z=(edges[1:] + edges[:-1]) / 2, raw_bulk_peak=float(a.max()),
+                    bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
+    elif plan["bulk"]:
+        if old and old.bulk_data:
+            previous = None
         stage = "Abbe 标量成像" if p.imaging == "scalar" else "矢量成像"
         data = aerial_bulk(
             p,
@@ -176,7 +194,7 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
     spacing = (z[1], p.dx, p.dx)
 
     def mesh(key):
-        values = np.empty((len(z), p.N, p.N))
+        values = np.empty((len(z), *data[key].shape[1:]))
         values[::2], values[1::2] = data[key + "_edges"], data[key]
         return values
 
@@ -215,6 +233,8 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         None if p.full_development else rate,
         spacing,
     )
+    if p.bulk_data:
+        data["height"] = np.broadcast_to(data["height"], (p.N, p.N))
     save("remaining", remaining)
     data["solver"] = "scikit-fmm order 1"
     data["timeLimit"] = np.inf if limit is None else limit

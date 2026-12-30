@@ -149,6 +149,7 @@ testRepeatedSections();
 testClearField();
 testUnpolarized();
 testSettingsFile();
+testSection();
 testUpdatePlan();
 x=-5:5; h=min(4,5-abs(x));
 f=LithoLab('fitprofile',x,h,6,4);
@@ -388,7 +389,7 @@ cleanup=onCleanup(@() delete(path)); %#ok<NASGU>
 q=LithoLab('importsettings',path);
 for key=fieldnames(p).'
     k=key{1};
-    if isnumeric(p.(k)), near(p.(k),q.(k),1e-12); else, assert(isequal(p.(k),q.(k))); end
+    if isnumeric(p.(k)) && ~isempty(p.(k)), near(p.(k),q.(k),1e-12); else, assert(isequal(p.(k),q.(k))); end
 end
 a=LithoLab('simulate',p); b=LithoLab('simulate',q);
 near(a.air,b.air,1e-12); near(a.bulk,b.bulk,1e-12); near(a.height,b.height,1e-8);
@@ -713,4 +714,25 @@ for compiled = [false true]
     allTime=LithoLab('simulate',p,later);
     near(allTime.arrival,ref.arrival,1e-5);
 end
+end
+
+
+function testSection()
+p=LithoLab('defaults'); p.N=16; p.dz=175; p.useMex=false;
+p.bulk_data=reshape(linspace(0,1.2,64),4,16);
+path=LithoLab('exportsettings',p,tempname);
+cleanup=onCleanup(@() delete(path)); %#ok<NASGU>
+q=LithoLab('importsettings',path);
+near(q.bulk_data,p.bulk_data,1e-14);
+a=LithoLab('simulate',p);
+assert(~isfield(a,'air') && a.bulk_factor==1);
+v=LithoLab('views',a,'bulk'); near(v.yz,p.bulk_data,0);
+v=LithoLab('views',a,'latent'); near(v.yz,exp(-p.dose*p.C*p.bulk_data),1e-14);
+p.bulk_xz=true; b=LithoLab('simulate',p,a);
+v=LithoLab('views',b,'bulk'); near(v.xz,p.bulk_data,0);
+near(b.height,a.height.',1e-8);
+p.dose=100; c=LithoLab('simulate',p,b); ref=LithoLab('simulate',p);
+near(c.height,ref.height,1e-8);
+p.bulk_data=[]; d=LithoLab('simulate',p,c); assert(isfield(d,'air'));
+disp('PASS   imported resist section, XZ/YZ and optical restart');
 end

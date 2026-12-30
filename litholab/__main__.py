@@ -93,12 +93,15 @@ def preview(p, previous=None):
     slices = max(2, int(np.ceil(p.films[p.m - 1][2] / p.dz)))
     # Cell faces omit the air sweep. Workspace is additional.
     volume_mib = p.N**2 * (49 * slices + 41 * (slices + 1)) / 1024**2
+    if p.bulk_data:
+        slices = len(p.bulk_data)
+        volume_mib = (p.N * (82 * slices + 41) + 8 * p.N**2) / 1024**2
     out.update(slices=slices, volume_mib=volume_mib, films=p.films, target=p.m)
     return out
 
 
 def parse_settings(obj):
-    for key in ("source_data", "mask_data", "wave_data", "films", "rectangles"):
+    for key in ("bulk_data", "source_data", "mask_data", "wave_data", "films", "rectangles"):
         if isinstance(obj.get(key), str):
             obj[key] = read_matrix(obj[key]) if obj[key].strip() else ()
     p = Settings(**obj)
@@ -112,7 +115,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
         raise ValueError("参数字段缺失或不兼容")
@@ -214,8 +217,9 @@ class Experiment:
                 "changes": changes,
                 "stages": stages,
                 "elapsed": round(time.perf_counter() - start, 3),
-                "sources": int(np.count_nonzero(data["source"])),
-                "arrows": arrows(data),
+                "section": ("XZ" if p.bulk_xz else "YZ") if p.bulk_data else "",
+                "sources": 0 if p.bulk_data else int(np.count_nonzero(data["source"])),
+                "arrows": [] if p.bulk_data else arrows(data),
                 "reached": int(
                     data["arrival"].size - np.count_nonzero(data["remaining"])
                 ),
@@ -242,10 +246,10 @@ class Experiment:
                             "full_development",
                         )
                     },
-                    "Ns": len(data["source"]),
+                    "Ns": 0 if p.bulk_data else len(data["source"]),
                     "source_step": (
                         float(data["source_axis"][1] - data["source_axis"][0])
-                        if len(data["source_axis"]) > 1 else 0.0
+                        if not p.bulk_data and len(data["source_axis"]) > 1 else 0.0
                     ),
                 },
                 "height": float(data["height"].max()),
