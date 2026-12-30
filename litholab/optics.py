@@ -22,6 +22,7 @@ class Settings:
     mag: float = 0.25
     sigma_i: float = 0.5
     bulk_data: tuple = ()
+    latent_half_step: bool = False
     bulk_xz: bool = False
     relative_rc: bool = False
     sigma_grid: bool = False
@@ -91,7 +92,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
+            if name in ("latent_half_step", "bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue

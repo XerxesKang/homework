@@ -5,6 +5,7 @@
     "Ns": 41,
     "dx": 2.5,
     "dz": 2.5,
+    "latent_half_step": false,
     "wavelength": 365.3,
     "NA": 0.65,
     "mag": 0.25,

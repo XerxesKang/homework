@@ -338,6 +338,18 @@ class Inputs(unittest.TestCase):
             assert r["bulk_factor"] == 1
             assert r["air"].max() < raw["air"].max()
 
+    def test_latent_sampling(self):
+        p = Settings(N=16, dz=175, bulk_data=np.linspace(0, 1, 64).reshape(4, 16))
+        a = simulate(p)
+        q = replace(p, latent_half_step=True)
+        b = simulate(q, previous=(p, a))
+        self.assertIs(a["bulk"], b["bulk"])
+        assert_array_equal(a["latent"], b["latent"])
+        assert_allclose(b["latent_edges"], np.exp(-q.C * q.dose * b["bulk_edges"]))
+        assert_array_equal(a["latent_edges"][[0, -1]], b["latent_edges"][[0, -1]])
+        assert_allclose(a["latent_edges"][1:-1], (a["latent"][1:] + a["latent"][:-1]) / 2)
+        assert_allclose(b["height"], simulate(q)["height"])
+
     def test_imported_section(self):
         a = np.linspace(0, 1.2, 64).reshape(4, 16)
         p = Settings(N=16, dz=175, bulk_data=a)
@@ -792,7 +804,7 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 18748)
+                self.assertEqual(reached.sum(), 18752)
                 assert_allclose(cut["height"], full["height"], atol=0.414)
             if not seconds:
                 assert_allclose(cut["height"], 700)

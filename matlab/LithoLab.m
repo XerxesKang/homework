@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.latent_half_step=false; p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -136,7 +136,7 @@ if isfield(doc.parameters,'open_frame')
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'latent_half_step','bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -181,7 +181,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'bulk_xz','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'latent_half_step','bulk_xz','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -292,7 +292,7 @@ if ~isempty(p.bulk_data)
 elseif ~isempty(old) && isfield(old,'bulk_data') && ~isempty(old.bulk_data)
     plan=updatePlan([],p); return
 end
-plan.latent=plan.bulk || changed({'dose','C'});
+plan.latent=plan.bulk || changed({'dose','C','latent_half_step'});
 plan.peb=plan.latent || changed({'diffusion'});
 keys={'model','exponent'};
 if strcmp(p.model,'ENHANCED MACK')
@@ -381,7 +381,15 @@ end
 opticsTime = toc(start);
 if plan.latent
     progress('曝光潜像',0.70);
-    r.latent = exp(-p.C*p.dose*r.bulk);
+    if p.latent_half_step
+        r.latent = exp(-p.C*p.dose*r.bulk);
+    else
+        % Expose centers and physical surfaces. Interpolate interior faces for PEB.
+        r.latent=zeros(size(r.bulk),'like',r.bulk);
+        r.latent(:,:,2:2:end)=exp(-p.C*p.dose*r.bulk(:,:,2:2:end));
+        r.latent(:,:,[1 end])=exp(-p.C*p.dose*r.bulk(:,:,[1 end]));
+        r.latent(:,:,3:2:end-2)=(r.latent(:,:,2:2:end-3)+r.latent(:,:,4:2:end-1))/2;
+    end
 end
 if plan.peb
     progress('曝光后烘烤',0.73);
@@ -1797,7 +1805,8 @@ fieldBox(page,'bulk_target','体像目标峰值 (0 关闭)',1,.636);
 loadBulk=control(page,'pushbutton',[0 .49 .48 .09],'导入体像 TXT / CSV','Tag','loadBulk','Callback',@(~,~) importBulk(true));
 clearBulk=control(page,'pushbutton',[.52 .49 .48 .09],'移除体像','Tag','clearBulk','Callback',@(~,~) importBulk(false));
 bulkXZ=control(page,'checkbox',[0 .39 1 .08],'截面为 XZ（默认 YZ）','Tag','bulk_xz','Callback',@dirty);
-bulkInfo=label(page,[0 .17 1 .20],'行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',9,muted);
+latentHalf=control(page,'checkbox',[0 .31 1 .08],'潜像按 dz/2 计算（默认 dz）','Tag','latent_half_step','Callback',@dirty);
+bulkInfo=label(page,[0 .145 1 .155],'行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',9,muted);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
 fieldBox(page,'r_max','R max  / nm·s⁻¹',0,.773);
 fieldBox(page,'r_min','R min  / nm·s⁻¹',1,.773);
@@ -1959,6 +1968,7 @@ restorePlotTarget(fig,priorFigure);
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
+        config.latent_half_step=logical(get(latentHalf,'Value'));
         config.bulk_data=bulkData; config.bulk_xz=logical(get(bulkXZ,'Value'));
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
@@ -2010,6 +2020,7 @@ restorePlotTarget(fig,priorFigure);
             set(ellipse,'Value',cfg.ellipse); set(invert,'Value',cfg.invert);
             set(films,'Data',cfg.films); set(rectTable,'Data',cfg.rectangles);
             set(zTable,'Data',cfg.zernike);
+            set(latentHalf,'Value',cfg.latent_half_step);
             bulkData=cfg.bulk_data; set(bulkXZ,'Value',cfg.bulk_xz); bulkLabel();
             waveData=cfg.waveData; sourceData=cfg.sourceData; maskData=cfg.maskData;
             sourceFile='未导入光源'; maskFile='未导入掩膜';
@@ -2054,7 +2065,7 @@ restorePlotTarget(fig,priorFigure);
         num=get(waferMode,'Value');
         toggleFields({'N','NA','m','dx','dz'},num==1);
         show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
-        show([loadBulk clearBulk bulkXZ bulkInfo],num==2);
+        show([latentHalf loadBulk clearBulk bulkXZ bulkInfo],num==2);
         toggleFields({'dose','C','diffusion','bulk_target'},num==2);
         toggleFields({'cd_low_pct','cd_high_pct','angle_pct'},num==4);
         show(modelBox,num==3);

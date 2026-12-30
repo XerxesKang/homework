@@ -129,7 +129,7 @@ def update_plan(old, p):
         )
     elif old and old.bulk_data:
         plan = optical_changes(None, p)
-    plan["latent"] = plan["bulk"] or changed("dose", "C")
+    plan["latent"] = plan["bulk"] or changed("dose", "C", "latent_half_step")
     plan["peb"] = plan["latent"] or changed("diffusion")
     kinetics = ["model", "exponent"]
     if p.model == "ENHANCED MACK":
@@ -205,7 +205,17 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
 
     if plan["latent"]:
         progress("曝光潜像", 0, 1)
-        save("latent", np.exp(-p.C * p.dose * mesh("bulk")))
+        scale = -p.C * p.dose
+        data["latent"] = centers = np.exp(scale * data["bulk"])
+        if p.latent_half_step:
+            data["latent_edges"] = np.exp(scale * data["bulk_edges"])
+        else:
+            # Keep physical surfaces independent. Only PEB needs interior faces.
+            faces = np.empty_like(data["bulk_edges"])
+            faces[[0, -1]] = np.exp(scale * data["bulk_edges"][[0, -1]])
+            np.add(centers[:-1], centers[1:], out=faces[1:-1])
+            faces[1:-1] *= 0.5
+            data["latent_edges"] = faces
     if plan["peb"]:
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
