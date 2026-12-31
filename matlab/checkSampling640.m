@@ -1,4 +1,6 @@
-function checkSampling640()
+function sections=checkSampling640()
+% Optional output: 441-source YZ sections with coordinates, indexed as (z,y).
+sections=struct();
 % Check the scalar endpoint audit without changing LithoLab's grid defaults.
 % Use the same 640-point mask for all wafer grids. Lines are invariant in X.
 base=fileparts(fileparts(mfilename('fullpath')));
@@ -20,6 +22,10 @@ while true
     y=linspace(str2double(row.y0_nm),str2double(row.y1_nm),str2double(row.ny));
     z=linspace(str2double(row.z0_nm),str2double(row.z1_nm),str2double(row.nz));
     [air,bulk,clearI]=section(p,y,z);
+    if nargout && ~p.sigma_grid
+        key=['Y_' row.y_grid '_Z_' row.z_grid];
+        sections.(key)=struct('y',y,'z',z,'bulk',bulk.');
+    end
     % Resume at exposure using the actual Z coordinates, not the import
     % dialog's cell-center convention. Only one copy along X is needed.
     q=p; q.N=numel(y); q.dx=y(2)-y(1); q.dz=z(2)-z(1);

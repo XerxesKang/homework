@@ -47,8 +47,8 @@ def grids(length, count):
     }
 
 
-def optics(p, depths):
-    """Accumulate order-pair intensities before evaluating at arbitrary Y and Z.
+def transmission(p):
+    """Compute the scalar amplitudes and propagation constants for each admitted ray.
 
     One period of the same 640 mask pixels for every wafer grid. Only 0,
     +/-1 and +/-3 can contribute at this duty cycle and pupil cutoff.
@@ -63,6 +63,12 @@ def optics(p, depths):
     q = p.wavelength * np.hypot(sx[i], sy[i] + ORDERS[j] / p.pitch) / p.mag
     # Independent simultaneous TE boundary solve at the actual 700 nm thickness.
     f, b, gamma, _ = boundary(q, p, tm=False)
+    return clear, amp, i, j, f, b, gamma
+
+
+def optics(p, depths):
+    """Accumulate order-pair intensities before evaluation at arbitrary Y and Z."""
+    clear, amp, i, j, f, b, gamma = transmission(p)
     n = abs(complex(*p.films[p.m - 1][:2]))
     matrices = []
     for start in range(0, len(depths), 32):
@@ -71,7 +77,7 @@ def optics(p, depths):
         field = np.zeros((len(z), *amp.shape), complex)
         field[:, i, j] = amp[i, j] * (f * phase + b / phase)
         matrices.append(n * (field.conj().transpose(0, 2, 1) @ field))
-    return len(sx), clear, amp.T @ amp, np.concatenate(matrices)
+    return len(amp), clear, amp.T @ amp, np.concatenate(matrices)
 
 
 def image(matrix, y, pitch):

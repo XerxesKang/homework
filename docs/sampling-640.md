@@ -1,6 +1,6 @@
 # 640 点密集线的半格、单端与双端采样对照
 
-[441 点光源参数 JSON](../examples/slitho-365nm-scalar-441.json) · [26 组网格数据](sampling-640.csv) · [显影节点对照](sampling-640-nodes.csv) · [逐列剩余胶厚](sampling-640-heights.csv)
+[441 点光源参数 JSON](../examples/slitho-365nm-scalar-441.json) · [体像全截面对比与细网格峰值](bulk-640.md) · [26 组网格数据](sampling-640.csv) · [显影节点对照](sampling-640-nodes.csv) · [逐列剩余胶厚](sampling-640-heights.csv)
 
 ## 与 S-Litho 对照
 
