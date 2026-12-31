@@ -30,6 +30,7 @@ class Settings:
     NA: float = 0.9
     mag: float = 0.25
     sigma_i: float = 0.5
+    import_stage: str = "bulk"
     bulk_data: tuple = ()
     bulk_xz: bool = False
     relative_rc: bool = False
@@ -105,7 +106,7 @@ class Settings:
                     raise ValueError(f"{name} 须为布尔值")
                 continue
             if name in (
-                "bulk_data",
+                "import_stage", "bulk_data",
                 "films",
                 "source_data",
                 "source_type",
@@ -179,16 +180,22 @@ class Settings:
             or films[0, 1] != 0
         ):
             raise ValueError("需要 n>0、k≥0、内部膜厚>0，入射介质无吸收")
+        if self.import_stage not in ("bulk", "latent", "peb", "rate"):
+            raise ValueError("未知导入阶段")
         if self.bulk_data:
             a = np.asarray(self.bulk_data)
             if a.ndim != 2 or min(a.shape) < 2 or not np.isfinite(a).all() or a.min() < 0:
-                raise ValueError("体像至少 2×2，光强须为非负有限实数")
+                raise ValueError("输入至少 2×2，数值须为非负有限实数")
+            if self.import_stage in ("latent", "peb") and a.max() > 1:
+                raise ValueError("潜像和 PEB 浓度须在 [0,1]")
+            if self.import_stage == "rate" and a.min() <= 0:
+                raise ValueError("显影速率须大于 0 nm/s")
             if a.shape[1] != self.N or not np.isclose(
                 self.dz * len(a), films[self.m - 1, 2], rtol=1e-8, atol=0
             ):
-                raise ValueError("体像列数应为 N，行数 × dz 应等于胶厚，请检查方向及采样")
+                raise ValueError("截面列数应为 N，行数 × dz 应等于胶厚，请检查方向及采样")
             if self.bulk_target:
-                raise ValueError("导入体像时请将目标峰值设为 0")
+                raise ValueError("导入数据时请将目标峰值设为 0")
         if not 0 < self.NA < min(films[0, 0], 1 / self.mag):
             raise ValueError("NA 须小于像方折射率且物方 NA < 1")
         if self.dx * self.NA / self.wavelength >= 0.25:
@@ -1316,13 +1323,12 @@ def update_plan(old, p):
 
     if p.bulk_data:
         plan = dict.fromkeys(plan, False)
-        plan["bulk"] = changed("bulk_data", "bulk_xz", "N", "dx", "dz", "m") or (
+        plan["bulk"] = changed("import_stage", "bulk_data", "bulk_xz", "N", "dx", "dz", "m") or (
             old.films[old.m - 1][2] != p.films[p.m - 1][2]
         )
     elif old and old.bulk_data:
         plan = optical_changes(None, p)
-    plan["latent"] = plan["bulk"] or changed("dose", "C")
-    plan["peb"] = plan["latent"] or changed("diffusion")
+
     kinetics = ["model", "exponent"]
     if p.model == "ENHANCED MACK":
         kinetics += ["r_base", "k_enh", "k_inh", "inhibition"]
@@ -1332,7 +1338,17 @@ def update_plan(old, p):
             kinetics.append("notch")
         if p.model == "ENHANCED NORCH":
             kinetics.append("S")
-    plan["rate"] = plan["peb"] or changed(*kinetics)
+    # Propagate dependencies only downstream of the supplied measurement.
+    stage = p.import_stage if p.bulk_data else "bulk"
+    reload_input = plan["bulk"]
+    chain = ("bulk", "latent", "peb", "rate")
+    start = chain.index(stage)
+    for key in chain[:start]:
+        plan[key] = False
+    plan[stage] = reload_input
+    for i, keys in enumerate((("dose", "C"), ("diffusion",), kinetics), 1):
+        if i > start:
+            plan[chain[i]] = plan[chain[i-1]] or changed(*keys)
     plan["arrival"] = (
         plan["rate"]
         or changed("full_development")
@@ -1362,13 +1378,16 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
             polarization=p.polarization,
             ez_mode=p.ez_mode,
         )
-    if plan["bulk"] and p.bulk_data:
-        a = np.asarray(p.bulk_data)
-        # Store a single copy along the invariant lateral direction.
-        bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
-        z = (np.arange(len(a)) + 0.5) * (p.films[p.m - 1][2] / len(a))
-        data = dict(bulk=bulk, z=z, raw_bulk_peak=float(a.max()),
-                    bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
+    imported = p.import_stage if p.bulk_data else None
+    if imported and plan[imported]:
+        a = np.asarray(p.bulk_data, dtype=float)
+        d = p.films[p.m - 1][2]
+        nz = len(a)
+        data = dict(z=(np.arange(nz) + 0.5) * (d / nz),
+                    x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
+        data[imported] = a[:, None, :] if p.bulk_xz else a[:, :, None]
+        if "bulk" in data:
+            data.update(raw_bulk_peak=float(a.max()), bulk_factor=1.0)
     elif plan["bulk"]:
         if old and old.bulk_data:
             previous = None
@@ -1383,16 +1402,16 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         data = results.copy()
     dz = data["z"][1] - data["z"][0]
     spacing = (dz, p.dx, p.dx)
-    if plan["latent"]:
+    if plan["latent"] and imported != "latent":
         progress("曝光潜像", 0, 1)
         data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
-    if plan["peb"]:
+    if plan["peb"] and imported != "peb":
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
         data["peb"] = gaussian_filter(
             data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
         )
-    if plan["rate"]:
+    if plan["rate"] and imported != "rate":
         data["rate"] = development_rate(data["peb"], p)
     limit = None if p.full_development else p.seconds
     if plan["arrival"]:
@@ -1673,6 +1692,8 @@ def export_text(file, p, data, key, depth, column, row, part):
 
 def export_zip(path, p, data, key="bulk", indices=None):
     """Save a run bundle. Optional (x,y,z) view indices are one-based, like MATLAB."""
+    if p.bulk_data and key == "bulk" and key not in data:
+        key = p.import_stage
     if indices is None:
         # The default image cursor is the sample nearest the optical axis.
         plane, *_ = planes_for(p, data, key, 0, 0, 0)
@@ -1687,7 +1708,7 @@ def export_zip(path, p, data, key="bulk", indices=None):
 def _depth_summary(data):
     """Preserve the distinction between unseen voxels and later arrival times."""
     for i, depth in enumerate(data["z"]):
-        light = data["bulk"][i]
+        light = data["bulk"][i] if "bulk" in data else np.array(np.nan)
         times = data["arrival"][i]
         known = times[np.isfinite(times)]
         yield (
@@ -1695,8 +1716,8 @@ def _depth_summary(data):
             light.min(),
             light.mean(),
             light.max(),
-            data["latent"][i].mean(),
-            data["peb"][i].mean(),
+            data["latent"][i].mean() if "latent" in data else np.nan,
+            data["peb"][i].mean() if "peb" in data else np.nan,
             data["rate"][i].mean(),
             known.size / times.size,
             known.mean() if known.size else np.nan,
@@ -1739,7 +1760,7 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "full_development": p.full_development,
         "seconds": p.seconds,
         "unknown_arrival": "Inf",
-        "grid_yxz": [*data["bulk"].shape[1:], len(data["z"])],
+        "grid_yxz": [*data["rate"].shape[1:], len(data["z"])],
         "dx_nm": p.dx,
         "dz_nm": data["z"][1] - data["z"][0],
         "wavelength_nm": p.wavelength,
@@ -1761,6 +1782,7 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "settings": "data.mat/data.params",
     }
     if p.bulk_data:
+        manifest["imported_stage"] = p.import_stage
         manifest["imported_section"] = "XZ" if p.bulk_xz else "YZ"
         for name in ("source_index", "field_axes", "layer_axes", "ray_order", "field_weight"):
             del manifest[name]
@@ -1812,7 +1834,8 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         np.column_stack((np.arange(1, 38), fringe_modes(), p.zernike)),
     )
     m = np.linspace(0, 1, 1001)
-    csv("rate_curve", "m,rate_nm_s", np.column_stack((m, development_rate(m, p))))
+    if not p.bulk_data or p.import_stage != "rate":
+        csv("rate_curve", "m,rate_nm_s", np.column_stack((m, development_rate(m, p))))
     csv(
         "depth",
         "z_nm,bulk_min,bulk_mean,bulk_max,latent_mean,peb_mean,"
@@ -2092,9 +2115,10 @@ const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',sigma_grid:'仅在 ±σₒ 范围采样（默认 ±1）',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
  ['物镜',{mag:'缩小倍率',relative_rc:'相对 RC（以各光源点零级为基准）',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
- ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',bulk_data:'导入体像 TXT / CSV · 行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',bulk_xz:'截面为 XZ（默认 YZ）',bulk_target:'体像目标峰值（0 关闭）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
+ ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',import_stage:'导入阶段（切换会清空输入）',bulk_data:'导入 TXT / CSV · 行从胶顶到胶底，列为横向点。保留 dx，截面按膜厚设置 dz。',bulk_xz:'截面为 XZ（默认 YZ）',bulk_target:'体像目标峰值（0 关闭）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
+ import_stage:{bulk:'体像',latent:'潜像 [0,1]',peb:'PEB 烘烤像 [0,1]',rate:'显影速率 nm/s'},
  imaging:{vector:'Vector SPK',sp:'Vector SP',scalar:'Abbe 标量'},
  ez_mode:{A:'A · SPK',B:'B · SP'},
  model:Object.fromEntries(['ENHANCED NORCH','NORCH','MACK','ENHANCED MACK'].map(k=>[k,k])),
@@ -2125,7 +2149,10 @@ function buildControls(){
    input.id='p_'+key;
    if(choices[key]){
     for(const [id,name] of Object.entries(choices[key]))input.add(new Option(name,id));
-    if(key==='mask_type'||key==='model')label.className='wide';
+    if(key==='import_stage')input.onchange=()=>{
+     const a=entry('bulk_data');a.value='';a.oninput();markChanged();
+    };
+    if(key==='import_stage'||key==='mask_type'||key==='model')label.className='wide';
    }else if(matrix){
     label.className='wide';input.rows=4;
     if(file){
@@ -2156,6 +2183,9 @@ function buildControls(){
        if(key==='bulk_data'){
         const d=Number(layerText()[num(entry('m'))-1]?.split(',')[2]);
         if(!(d>0)||lo<0||Math.min(rows,cols)<2)throw Error('请设置胶厚并导入至少 2×2 的非负截面');
+        const type=entry('import_stage').value;
+        if(['latent','peb'].includes(type)&&hi>1)throw Error('浓度须在 [0,1]');
+        if(type==='rate'&&lo<=0)throw Error('显影速率必须大于 0 nm/s');
         entry('N').value=cols;entry('dz').value=d/rows;entry('bulk_target').value=0;
        }
        input.value=text;info.textContent=rows+' × '+cols+' · 数值 '+lo+' 至 '+hi;
@@ -2166,7 +2196,7 @@ function buildControls(){
      input.oninput=()=>{info.textContent='';upload.value=''};
      label.append(upload,info);
      if(key==='wave_data'||key==='bulk_data'){
-      const clear=document.createElement('button');clear.type='button';clear.textContent=key==='bulk_data'?'移除体像，恢复光学计算':'移除方阵';
+      const clear=document.createElement('button');clear.type='button';clear.textContent=key==='bulk_data'?'移除数据，恢复光学计算':'移除方阵';
       clear.onclick=()=>{input.value='';input.oninput();markChanged()};label.append(clear);
      }
      input.placeholder='选择本机 TXT 或直接粘贴矩阵';
@@ -2343,7 +2373,7 @@ function markChanged(){
     g.globalCompositeOperation='destination-in';g.beginPath();g.arc(side/2,side/2,side*.495,0,2*Math.PI);g.fill();
     $(title).textContent=id==='miniWave'?'含离焦 · PV '+(hi-lo).toPrecision(3)+' λ':'光瞳振幅 · 峰值 '+hi.toFixed(3);
    }
-   $('resources').textContent=(entry('bulk_data').value.trim()?'导入体像 · 跳过光学计算 · ':'')+s.slices+' 层采样 · 主要体数据约 '+s.volume_mib.toFixed(1)+' MiB，另需计算缓存';
+   $('resources').textContent=(entry('bulk_data').value.trim()?'导入数据 · 跳过光学计算 · ':'')+s.slices+' 层采样 · 主要体数据约 '+s.volume_mib.toFixed(1)+' MiB，另需计算缓存';
    $('resources').classList.toggle('warn',s.volume_mib>=1024);
   }catch(e){
    if(id!==previewId)return;
@@ -2533,13 +2563,14 @@ async function run(incremental=false){
     const keep=incremental&&result&&s.settings.N===result.settings.N&&s.settings.Ns===result.settings.Ns&&s.z.length===result.z.length;
     const summary=$('updateSummary');
     summary.textContent=incremental?(s.changes.length?'已修改 '+s.changes.join('、')+' · 更新 '+s.stages.join(' → '):'参数未变化，沿用上次结果'):'';
-    [...$('tabs').children].forEach((b,i)=>b.disabled=!!s.section&&i<5);
-    if(s.section&&stage<5){
-     stage=5;[...$('tabs').children].forEach((b,i)=>b.classList.toggle('active',i===stage));
+    const start={bulk:5,latent:6,peb:7,rate:8}[s.import_stage]??0;
+    [...$('tabs').children].forEach((b,i)=>b.disabled=i<start);
+    if(s.section&&(stage<start||result?.import_stage!==s.import_stage)){
+     stage=start;[...$('tabs').children].forEach((b,i)=>b.classList.toggle('active',i===stage));
     }
     result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=(s.section?'导入 '+s.section+' · 峰值 '+s.raw_bulk_peak.toPrecision(7):choices.imaging[modelKey(p)])+(p.bulk_target?' · 原峰值 '+s.raw_bulk_peak.toFixed(6)+' × '+s.bulk_factor.toFixed(6):'')+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=(s.section?'导入 '+choices.import_stage[s.import_stage]+' '+s.section+' · 峰值 '+s.import_peak.toPrecision(7):choices.imaging[modelKey(p)])+(p.bulk_target?' · 原峰值 '+s.raw_bulk_peak.toFixed(6)+' × '+s.bulk_factor.toFixed(6):'')+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;
@@ -2693,7 +2724,8 @@ async function render(){
   let [lo,hi]=['remaining','mask'].includes(key)?[0,1]:limits(data);
   if(key==='arrival'&&limited){lo=0;hi=result.settings.seconds||1}
   $('hint').textContent=(result.settings.imaging==='scalar'&&[0,2].includes(stage)?'Abbe 标量模型按光源权重累加强度，使用光瞳振幅变迹，保留像差和离焦。':stage===0&&result.settings.polarization==='unpolarized'?'无偏振：每点 X、Y 各半，非相干叠加强度。分量显示均方根。':stages[stage][2])+(key==='air3d'?' 当前离焦 '+fmt(result.settings.defocus+result.z[z])+' nm。':'')+(limited&&key==='arrival'?' 灰色区域在截止时间内未到达。':'')+(limited&&key==='height'?' 胶厚按剩余体素计数。':'');
-  if(result.section&&key==='bulk')$('hint').textContent='导入 '+result.section+' 截面，正交方向恒定。工艺沿用输入网格，首层到达时间为 0。';
+  if(result.section&&key===result.import_stage)
+   $('hint').textContent='导入 '+choices.import_stage[result.import_stage]+' · '+result.section+' 截面，正交方向恒定。首层到达时间为 0。';
   if(fits)$('hint').textContent+=' 当前 CD 区间 '+result.settings.cd_low_pct+'%–'+result.settings.cd_high_pct+'%，侧壁角高度 '+result.settings.angle_pct+'%。';
   $('name').textContent=metrics(stage)[key]+(['air','air3d'].includes(key)?' · '+(result.settings.imaging==='scalar'?'Abbe 标量':choices.ez_mode[result.settings.ez_mode]):'')+(volume?' · XY':'');
   $('axis').textContent='x, y / '+a.unit;
@@ -2855,7 +2887,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"import_stage": "bulk", "bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
         values.pop("latent_half_step", None)
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
@@ -2953,11 +2985,13 @@ class Experiment:
                     stages = ["仅保存未启用参数"]
             status = {
                 "state": "done",
-                "raw_bulk_peak": data["raw_bulk_peak"],
-                "bulk_factor": data["bulk_factor"],
+                "raw_bulk_peak": data.get("raw_bulk_peak"),
+                "bulk_factor": data.get("bulk_factor"),
                 "changes": changes,
                 "stages": stages,
                 "elapsed": round(time.perf_counter() - start, 3),
+                "import_stage": p.import_stage if p.bulk_data else "",
+                "import_peak": float(np.max(p.bulk_data)) if p.bulk_data else None,
                 "section": ("XZ" if p.bulk_xz else "YZ") if p.bulk_data else "",
                 "sources": 0 if p.bulk_data else int(np.count_nonzero(data["source"])),
                 "arrows": [] if p.bulk_data else arrows(data),

@@ -75,13 +75,12 @@ def update_plan(old, p):
 
     if p.bulk_data:
         plan = dict.fromkeys(plan, False)
-        plan["bulk"] = changed("bulk_data", "bulk_xz", "N", "dx", "dz", "m") or (
+        plan["bulk"] = changed("import_stage", "bulk_data", "bulk_xz", "N", "dx", "dz", "m") or (
             old.films[old.m - 1][2] != p.films[p.m - 1][2]
         )
     elif old and old.bulk_data:
         plan = optical_changes(None, p)
-    plan["latent"] = plan["bulk"] or changed("dose", "C")
-    plan["peb"] = plan["latent"] or changed("diffusion")
+
     kinetics = ["model", "exponent"]
     if p.model == "ENHANCED MACK":
         kinetics += ["r_base", "k_enh", "k_inh", "inhibition"]
@@ -91,7 +90,17 @@ def update_plan(old, p):
             kinetics.append("notch")
         if p.model == "ENHANCED NORCH":
             kinetics.append("S")
-    plan["rate"] = plan["peb"] or changed(*kinetics)
+    # Propagate dependencies only downstream of the supplied measurement.
+    stage = p.import_stage if p.bulk_data else "bulk"
+    reload_input = plan["bulk"]
+    chain = ("bulk", "latent", "peb", "rate")
+    start = chain.index(stage)
+    for key in chain[:start]:
+        plan[key] = False
+    plan[stage] = reload_input
+    for i, keys in enumerate((("dose", "C"), ("diffusion",), kinetics), 1):
+        if i > start:
+            plan[chain[i]] = plan[chain[i-1]] or changed(*keys)
     plan["arrival"] = (
         plan["rate"]
         or changed("full_development")
@@ -121,13 +130,16 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
             polarization=p.polarization,
             ez_mode=p.ez_mode,
         )
-    if plan["bulk"] and p.bulk_data:
-        a = np.asarray(p.bulk_data)
-        # Store a single copy along the invariant lateral direction.
-        bulk = a[:, None, :] if p.bulk_xz else a[:, :, None]
-        z = (np.arange(len(a)) + 0.5) * (p.films[p.m - 1][2] / len(a))
-        data = dict(bulk=bulk, z=z, raw_bulk_peak=float(a.max()),
-                    bulk_factor=1.0, x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
+    imported = p.import_stage if p.bulk_data else None
+    if imported and plan[imported]:
+        a = np.asarray(p.bulk_data, dtype=float)
+        d = p.films[p.m - 1][2]
+        nz = len(a)
+        data = dict(z=(np.arange(nz) + 0.5) * (d / nz),
+                    x=(np.arange(p.N) - (p.N - 1) / 2) * p.dx)
+        data[imported] = a[:, None, :] if p.bulk_xz else a[:, :, None]
+        if "bulk" in data:
+            data.update(raw_bulk_peak=float(a.max()), bulk_factor=1.0)
     elif plan["bulk"]:
         if old and old.bulk_data:
             previous = None
@@ -142,16 +154,16 @@ def simulate(p=None, progress=lambda *_: None, *, dense=False, previous=None):
         data = results.copy()
     dz = data["z"][1] - data["z"][0]
     spacing = (dz, p.dx, p.dx)
-    if plan["latent"]:
+    if plan["latent"] and imported != "latent":
         progress("曝光潜像", 0, 1)
         data["latent"] = np.exp(-p.C * p.dose * data["bulk"])
-    if plan["peb"]:
+    if plan["peb"] and imported != "peb":
         progress("曝光后烘烤", 0, 1)
         sigma = p.diffusion / np.array(spacing)
         data["peb"] = gaussian_filter(
             data["latent"], sigma, mode="reflect", radius=np.ceil(3 * sigma).astype(int)
         )
-    if plan["rate"]:
+    if plan["rate"] and imported != "rate":
         data["rate"] = development_rate(data["peb"], p)
     limit = None if p.full_development else p.seconds
     if plan["arrival"]:

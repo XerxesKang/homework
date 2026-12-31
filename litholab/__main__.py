@@ -115,7 +115,7 @@ def parameter_file(obj):
         raise ValueError("请选择 LithoLab 参数 JSON 文件")
     values = obj.get("parameters")
     if isinstance(values, dict):
-        values = {"bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
+        values = {"import_stage": "bulk", "bulk_data": [], "bulk_xz": False, "relative_rc": False, "bulk_target": 0, "sigma_grid": False, "cd_low_pct": 5, "cd_high_pct": 15, "angle_pct": 10, **values}
         values.pop("latent_half_step", None)
         values.pop("open_frame", None)  # Retired parameter in older snapshots.
     if not isinstance(values, dict) or values.keys() != vars(Settings()).keys():
@@ -213,11 +213,13 @@ class Experiment:
                     stages = ["仅保存未启用参数"]
             status = {
                 "state": "done",
-                "raw_bulk_peak": data["raw_bulk_peak"],
-                "bulk_factor": data["bulk_factor"],
+                "raw_bulk_peak": data.get("raw_bulk_peak"),
+                "bulk_factor": data.get("bulk_factor"),
                 "changes": changes,
                 "stages": stages,
                 "elapsed": round(time.perf_counter() - start, 3),
+                "import_stage": p.import_stage if p.bulk_data else "",
+                "import_peak": float(np.max(p.bulk_data)) if p.bulk_data else None,
                 "section": ("XZ" if p.bulk_xz else "YZ") if p.bulk_data else "",
                 "sources": 0 if p.bulk_data else int(np.count_nonzero(data["source"])),
                 "arrows": [] if p.bulk_data else arrows(data),

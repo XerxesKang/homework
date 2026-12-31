@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.import_stage='bulk'; p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -137,7 +137,7 @@ if isfield(doc.parameters,'open_frame')
 end
 p=defaults(false);
 names=fieldnames(p);
-for field={'bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'import_stage','bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -213,7 +213,7 @@ names = fieldnames(defaults(false));
 for j = 1:numel(names)
     key = names{j};
     if any(strcmp(key,{'imaging','ez_mode','model','films','zernike','waveData','sourceType','sourceData','polarization', ...
-            'maskType','rectangles','maskData','bulk_data'})), continue; end
+            'maskType','rectangles','maskData','bulk_data','import_stage'})), continue; end
     a = p.(key);
     assert((isnumeric(a) || islogical(a)) && isreal(a) && isscalar(a) && isfinite(a), ...
         '参数 %s 必须是有限实数', key);
@@ -230,16 +230,26 @@ assert(p.cd_low_pct>=0 && p.cd_low_pct<p.cd_high_pct && p.cd_high_pct<=100 && ..
     p.angle_pct>=0 && p.angle_pct<=100,'CD 高度下限须小于上限，测量高度须在 0–100% 之间');
 checkFilms(p.films);
 assert(p.m==fix(p.m) && p.m>1 && p.m<size(p.films,1),'胶层序号须为中间层编号');
+assert(any(strcmp(p.import_stage,{'bulk','latent','peb','rate'})),'未知导入阶段');
 if ~isempty(p.bulk_data)
     a=p.bulk_data;
+    checkInput(a,p.import_stage);
     assert(isnumeric(a) && isreal(a) && ismatrix(a) && min(size(a))>=2 && ...
-        all(isfinite(a(:))) && min(a(:))>=0,'体像至少 2×2，光强须为非负有限实数');
+        all(isfinite(a(:))) && min(a(:))>=0,'输入至少 2×2，数值须为非负有限实数');
     d=p.films(p.m,3);
-    assert(size(a,2)==p.N && abs(size(a,1)*p.dz-d)<=1e-8*d,'请检查体像列数 N 和行数 × dz 是否对应胶厚');
-    assert(p.bulk_target==0,'导入体像时请将目标峰值设为 0');
+    assert(size(a,2)==p.N && abs(size(a,1)*p.dz-d)<=1e-8*d,'请检查截面列数 N 和行数 × dz 是否对应胶厚');
+    assert(p.bulk_target==0,'导入数据时请将目标峰值设为 0');
 end
 assert(p.NA>0 && p.NA<min(p.films(1,1),1/p.mag),'NA 超出传播范围');
 assert(4*p.dx*p.NA < p.wavelength, '防止强度混叠需要 dx < 波长/(4 NA)');
+end
+
+function checkInput(a,stage)
+if any(strcmp(stage,{'latent','peb'}))
+    assert(max(a(:))<=1,'潜像和 PEB 浓度须在 [0,1]');
+elseif strcmp(stage,'rate')
+    assert(min(a(:))>0,'显影速率须大于 0 nm/s');
+end
 end
 
 function checkFilms(f)
@@ -289,12 +299,11 @@ plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense'
 plan.bulk=plan.air || plan.films || changed({'bulk_target'});
 if ~isempty(p.bulk_data)
     plan.source=false; plan.mask=false; plan.objective=false; plan.films=false; plan.air=false;
-    plan.bulk=changed({'bulk_data','bulk_xz','N','dx','dz','m'}) || old.films(old.m,3)~=p.films(p.m,3);
+    plan.bulk=changed({'import_stage','bulk_data','bulk_xz','N','dx','dz','m'}) || old.films(old.m,3)~=p.films(p.m,3);
 elseif ~isempty(old) && isfield(old,'bulk_data') && ~isempty(old.bulk_data)
     plan=updatePlan([],p); return
 end
-plan.latent=plan.bulk || changed({'dose','C'});
-plan.peb=plan.latent || changed({'diffusion'});
+
 keys={'model','exponent'};
 if strcmp(p.model,'ENHANCED MACK')
     keys=[keys {'r_base','k_enh','k_inh','inhibition'}];
@@ -303,7 +312,17 @@ else
     if ~strcmp(p.model,'MACK'), keys{end+1}='notch'; end
     if strcmp(p.model,'ENHANCED NORCH'), keys{end+1}='S'; end
 end
-plan.rate=plan.peb || changed(keys);
+chain={'bulk','latent','peb','rate'};
+deps={{'dose','C'},{'diffusion'},keys};
+first=1;
+if ~isempty(p.bulk_data)
+    first=find(strcmp(chain,p.import_stage),1);
+    plan.(chain{first})=plan.bulk;
+    for j=1:first-1, plan.(chain{j})=false; end
+end
+for j=first+1:numel(chain)
+    plan.(chain{j})=plan.(chain{j-1}) || changed(deps{j-1});
+end
 plan.arrival=plan.rate || changed({'fullDevelopment','useMex'}) || (~p.fullDevelopment && changed({'seconds'}));
 plan.height=plan.arrival || changed({'seconds'});
 plan.profile=plan.height || changed({'cd_low_pct','cd_high_pct','angle_pct'});
@@ -338,14 +357,17 @@ if ~plan.height
 end
 first=find([plan.bulk plan.latent plan.peb plan.rate plan.arrival plan.height],1);
 rescale=isempty(p.bulk_data) && plan.bulk && ~plan.air && ~plan.films && isfield(previous,'raw_bulk_peak');
-if ~plan.bulk || rescale
-    r = previous;
-elseif ~isempty(p.bulk_data)
+inputStage='';
+if ~isempty(p.bulk_data), inputStage=p.import_stage; end
+if ~isempty(inputStage) && plan.(inputStage)
     a=p.bulk_data; nz=size(a,1);
     r.x=((1:p.N)-(p.N+1)/2)*p.dx; r.y=r.x;
     r.z=((1:nz)-0.5)*(p.films(p.m,3)/nz);
-    r.bulk=permute(a,[2 3 1]);
-    if p.bulk_xz, r.bulk=permute(r.bulk,[2 1 3]); end
+    v=permute(a,[2 3 1]);
+    if p.bulk_xz, v=permute(v,[2 1 3]); end
+    r.(inputStage)=v;
+elseif ~plan.bulk || rescale
+    r = previous;
 else
     reuseAir=~plan.air;
     r = imageFields(p,progress,previous,plan);
@@ -365,17 +387,17 @@ if plan.bulk
     r.bulk_factor=factor;
 end
 opticsTime = toc(start);
-if plan.latent
+if plan.latent && ~strcmp(inputStage,'latent')
     progress('曝光潜像',0.70);
     r.latent=exp(-p.C*p.dose*r.bulk);
 end
 dz=r.z(2)-r.z(1);
-if plan.peb
+if plan.peb && ~strcmp(inputStage,'peb')
     progress('曝光后烘烤',0.73);
     r.peb = diffuse(r.latent, p.diffusion./[p.dx p.dx dz]);
 end
 beforeDevelop = toc(start);
-if plan.rate
+if plan.rate && ~strcmp(inputStage,'rate')
     r.rate = rateModel(r.peb,p);
     assert(all(isfinite(r.rate(:))) && min(r.rate(:))>0,'显影速率必须为正且有限');
 end
@@ -1490,7 +1512,7 @@ function writeSupplements(folder,r,key,idx)
 p=r.params;
 if ~isempty(p.bulk_data)
     section='YZ'; if p.bulk_xz, section='XZ'; end
-    info=struct('schema','LithoLab/2','volume_axes','y,x,z','index_base',1,'imported_section',section,'grid_yxz',size(r.bulk), ...
+    info=struct('schema','LithoLab/2','volume_axes','y,x,z','index_base',1,'imported_stage',p.import_stage,'imported_section',section,'grid_yxz',size(r.rate), ...
         'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'solver',r.solver,'cursor_xyz',idx,'view',key);
 else
     fields=rayFields(r,[],idx(3));
@@ -1505,7 +1527,7 @@ else
     rays=r.source_rays;
     info=struct('schema','LithoLab/2','producer',producer,'solver',r.solver, ...
         'elapsed_s',r.elapsed,'model',p.model,'full_development',logical(p.fullDevelopment), ...
-        'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.bulk), ...
+        'seconds',p.seconds,'unknown_arrival','Inf','grid_yxz',size(r.rate), ...
         'dx_nm',p.dx,'dz_nm',r.z(2)-r.z(1),'wavelength_nm',p.wavelength,'target_layer',p.m, ...
         'fft_size',r.fft_size,'source_points',nnz(r.source),'source_modes',size(rays,1),'pupil_points',size(r.pupil_rays,1), ...
         'index_base',1,'view',key,'cursor_xyz',idx,'source_index',fields.source_index, ...
@@ -1545,12 +1567,18 @@ writeTable(fullfile(folder,'films.csv'),'layer,n,kappa,thickness_nm', ...
 [~,modes]=Zernike37(0,0,p.zernike);
 writeTable(fullfile(folder,'zernike.csv'),'fringe,n,m,waves',[(1:37).' modes p.zernike(:)]);
 m=linspace(0,1,1001).';
-writeTable(fullfile(folder,'rate_curve.csv'),'m,rate_nm_s',[m rateModel(m,p)]);
+if isempty(p.bulk_data) || ~strcmp(p.import_stage,'rate')
+    writeTable(fullfile(folder,'rate_curve.csv'),'m,rate_nm_s',[m rateModel(m,p)]);
+end
 summary=zeros(numel(r.z),10);
 for j=1:numel(r.z)
-    a=r.bulk(:,:,j); t=r.arrival(:,:,j); known=t(isfinite(t));
+    a=NaN; latent=NaN; peb=NaN;
+    if isfield(r,'bulk'), a=r.bulk(:,:,j); end
+    if isfield(r,'latent'), latent=r.latent(:,:,j); end
+    if isfield(r,'peb'), peb=r.peb(:,:,j); end
+    t=r.arrival(:,:,j); known=t(isfinite(t));
     summary(j,:)=[r.z(j) min(a(:)) mean(a(:)) max(a(:)) ...
-        mean(reshape(r.latent(:,:,j),[],1)) mean(reshape(r.peb(:,:,j),[],1)) ...
+        mean(latent(:)) mean(peb(:)) ...
         mean(reshape(r.rate(:,:,j),[],1)) numel(known)/numel(t) mean(known(:)) ...
         mean(reshape(r.remaining(:,:,j),[],1))];
 end
@@ -1779,9 +1807,12 @@ fieldBox(page,'angle_pct','侧壁角高度 / %',0,.636);
 fieldBox(page,'dose','剂量  / mJ·cm⁻²',0,.773);
 fieldBox(page,'C','曝光常数  C',1,.773);
 fieldBox(page,'bulk_target','体像目标峰值 (0 关闭)',1,.636);
-loadBulk=control(page,'pushbutton',[0 .49 .48 .09],'导入体像 TXT / CSV','Tag','loadBulk','Callback',@(~,~) importBulk(true));
-clearBulk=control(page,'pushbutton',[.52 .49 .48 .09],'移除体像','Tag','clearBulk','Callback',@(~,~) importBulk(false));
-bulkXZ=control(page,'checkbox',[0 .39 1 .08],'截面为 XZ（默认 YZ）','Tag','bulk_xz','Callback',@dirty);
+importKeys={'bulk','latent','peb','rate'};
+importNames={'体像','潜像 [0,1]','PEB 烘烤像 [0,1]','显影速率 nm/s'};
+importStage=control(page,'popupmenu',[0 .51 1 .08],importNames,'Tag','import_stage','Callback',@(~,~) importBulk(false));
+loadBulk=control(page,'pushbutton',[0 .41 .48 .09],'导入 TXT / CSV','Tag','loadBulk','Callback',@(~,~) importBulk(true));
+clearBulk=control(page,'pushbutton',[.52 .41 .48 .09],'移除数据','Tag','clearBulk','Callback',@(~,~) importBulk(false));
+bulkXZ=control(page,'checkbox',[0 .32 1 .08],'截面为 XZ（默认 YZ）','Tag','bulk_xz','Callback',@dirty);
 bulkInfo=label(page,[0 .145 1 .155],'行从胶顶到胶底，列为横向点。按膜厚自动设置 N、dz，保留 dx。',9,muted);
 fieldBox(page,'diffusion','扩散长度  / nm',0,.636);
 fieldBox(page,'r_max','R max  / nm·s⁻¹',0,.773);
@@ -1944,7 +1975,7 @@ restorePlotTarget(fig,priorFigure);
         config.films = get(films,'Data');
         config.useMex = logical(get(useMex,'Value'));
         config.fullDevelopment = logical(get(fullDev,'Value'));
-        config.bulk_data=bulkData; config.bulk_xz=logical(get(bulkXZ,'Value'));
+        config.import_stage=importKeys{get(importStage,'Value')}; config.bulk_data=bulkData; config.bulk_xz=logical(get(bulkXZ,'Value'));
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
         config.polarization = polarizations{get(pol,'Value')};
@@ -1995,7 +2026,7 @@ restorePlotTarget(fig,priorFigure);
             set(ellipse,'Value',cfg.ellipse); set(invert,'Value',cfg.invert);
             set(films,'Data',cfg.films); set(rectTable,'Data',cfg.rectangles);
             set(zTable,'Data',cfg.zernike);
-            bulkData=cfg.bulk_data; set(bulkXZ,'Value',cfg.bulk_xz); bulkLabel();
+            set(importStage,'Value',find(strcmp(importKeys,cfg.import_stage))); bulkData=cfg.bulk_data; set(bulkXZ,'Value',cfg.bulk_xz); bulkLabel();
             waveData=cfg.waveData; sourceData=cfg.sourceData; maskData=cfg.maskData;
             sourceFile='未导入光源'; maskFile='未导入掩膜';
             if ~isempty(sourceData), sourceFile=sprintf('JSON · %d × %d',size(sourceData)); end
@@ -2039,7 +2070,7 @@ restorePlotTarget(fig,priorFigure);
         num=get(waferMode,'Value');
         toggleFields({'N','NA','m','dx','dz'},num==1);
         show(stackPanel,num==1); show(films,num==1); show(filmLabel,num==1); show(addFilm,num==1); show(delFilm,num==1);
-        show([loadBulk clearBulk bulkXZ bulkInfo],num==2);
+        show([importStage loadBulk clearBulk bulkXZ bulkInfo],num==2);
         toggleFields({'dose','C','diffusion','bulk_target'},num==2);
         toggleFields({'cd_low_pct','cd_high_pct','angle_pct'},num==4);
         show(modelBox,num==3);
@@ -2172,7 +2203,7 @@ restorePlotTarget(fig,priorFigure);
             if ~isempty(config.bulk_data)
                 layers=size(config.bulk_data,1);
                 mib=(config.N*(41*layers)+8*config.N^2)/1024^2;
-                set(resources,'String',sprintf('导入体像 %d × %d · %.1f MiB · 跳过光学计算',layers,size(config.bulk_data,2),mib));
+                set(resources,'String',sprintf('导入截面 %d × %d · %.1f MiB · 跳过光学计算',layers,size(config.bulk_data,2),mib));
                 return
             end
             assert(isfinite(mib) && mib>0);
@@ -2305,12 +2336,13 @@ restorePlotTarget(fig,priorFigure);
 
     function importBulk(loadFile)
         if loadFile
-            [file,folder]=uigetfile({'*.txt;*.csv','体像截面 TXT / CSV'});
+            [file,folder]=uigetfile({'*.txt;*.csv','仿真矩阵 TXT / CSV'});
             if isequal(file,0), return; end
             try
                 a=readMatrix(fullfile(folder,file));
                 cfg=readForm(); d=cfg.films(cfg.m,3);
                 assert(min(size(a))>=2 && min(a(:))>=0 && isfinite(d) && d>0,'请设置胶厚并导入至少 2×2 的非负截面');
+                checkInput(a,cfg.import_stage);
                 set(edits.N,'String',num2str(size(a,2)));
                 set(edits.dz,'String',num2str(d/size(a,1),17));
                 set(edits.bulk_target,'String','0'); bulkData=a;
@@ -2472,12 +2504,12 @@ restorePlotTarget(fig,priorFigure);
         if config.fullDevelopment, scope='全量'; else, scope=sprintf('限时 %.5g s',config.seconds); end
         if ~isempty(config.bulk_data)
             section='YZ'; if config.bulk_xz, section='XZ'; end
-            set(status,'String',sprintf('导入 %s · 峰值 %.8g · %s · %.3f s',section,result.raw_bulk_peak,scope,result.elapsed));
+            set(status,'String',sprintf('导入 %s · 峰值 %.8g · %s · %.3f s',[config.import_stage ' ' section],max(config.bulk_data(:)),scope,result.elapsed));
         else
         set(status,'String',sprintf('%d × %d × %d    ·    %d 个光源点    ·    %s    ·    %s    ·    %.3f s', ...
             config.N,config.N,numel(result.z),nnz(result.source),scope,result.solver,result.timing.total));
         end
-        if ~isempty(updateNames)
+        if ~isempty(updateNames) && isempty(config.bulk_data)
             set(status,'String',sprintf('已修改 %s · 从%s更新 · %.3f s',strjoin(updateNames,', '),result.updateStage,result.timing.total));
         end
         if config.bulk_target>0

@@ -21,6 +21,7 @@ class Settings:
     NA: float = 0.9
     mag: float = 0.25
     sigma_i: float = 0.5
+    import_stage: str = "bulk"
     bulk_data: tuple = ()
     bulk_xz: bool = False
     relative_rc: bool = False
@@ -96,7 +97,7 @@ class Settings:
                     raise ValueError(f"{name} 须为布尔值")
                 continue
             if name in (
-                "bulk_data",
+                "import_stage", "bulk_data",
                 "films",
                 "source_data",
                 "source_type",
@@ -170,16 +171,22 @@ class Settings:
             or films[0, 1] != 0
         ):
             raise ValueError("需要 n>0、k≥0、内部膜厚>0，入射介质无吸收")
+        if self.import_stage not in ("bulk", "latent", "peb", "rate"):
+            raise ValueError("未知导入阶段")
         if self.bulk_data:
             a = np.asarray(self.bulk_data)
             if a.ndim != 2 or min(a.shape) < 2 or not np.isfinite(a).all() or a.min() < 0:
-                raise ValueError("体像至少 2×2，光强须为非负有限实数")
+                raise ValueError("输入至少 2×2，数值须为非负有限实数")
+            if self.import_stage in ("latent", "peb") and a.max() > 1:
+                raise ValueError("潜像和 PEB 浓度须在 [0,1]")
+            if self.import_stage == "rate" and a.min() <= 0:
+                raise ValueError("显影速率须大于 0 nm/s")
             if a.shape[1] != self.N or not np.isclose(
                 self.dz * len(a), films[self.m - 1, 2], rtol=1e-8, atol=0
             ):
-                raise ValueError("体像列数应为 N，行数 × dz 应等于胶厚，请检查方向及采样")
+                raise ValueError("截面列数应为 N，行数 × dz 应等于胶厚，请检查方向及采样")
             if self.bulk_target:
-                raise ValueError("导入体像时请将目标峰值设为 0")
+                raise ValueError("导入数据时请将目标峰值设为 0")
         if not 0 < self.NA < min(films[0, 0], 1 / self.mag):
             raise ValueError("NA 须小于像方折射率且物方 NA < 1")
         if self.dx * self.NA / self.wavelength >= 0.25:

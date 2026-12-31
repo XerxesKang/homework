@@ -403,6 +403,26 @@ class Inputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 simulate(invalid)
 
+    def test_stage_restart(self):
+        p = Settings(N=16, dz=175, bulk_data=np.linspace(0, 1, 64).reshape(4, 16))
+        ref = simulate(p)
+        for stage in ("latent", "peb", "rate"):
+            a = ref[stage][:, :, 0]
+            q = replace(p, import_stage=stage, bulk_data=a)
+            run = simulate(q, previous=(p, ref))
+            assert_array_equal(run["arrival"], ref["arrival"])
+            assert_array_equal(run["height"], ref["height"])
+            self.assertNotIn("bulk", run)
+            self.assertFalse(any(update_plan(q, replace(q, dose=q.dose+1)).values()))
+            out = BytesIO()
+            export_text(out, q, run, stage, 0, 0, 0, "all")
+            with zipfile.ZipFile(out) as z:
+                self.assertIn("data.mat", z.namelist())
+                self.assertEqual("rate_curve.csv" in z.namelist(), stage != "rate")
+        for stage, value in (("rate", 0), ("peb", 1.1), ("latent", -1)):
+            with self.assertRaises(ValueError):
+                simulate(replace(p, import_stage=stage, bulk_data=np.full((4,16), value)))
+
     def test_sigma_grid(self):
         grid = Settings(source_type="circular", sigma_grid=True, sigma_o=0.6, Ns=41)
         self.assertEqual(np.count_nonzero(source_fields(grid)[0]["source"]), 1257)

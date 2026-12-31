@@ -763,6 +763,14 @@ a=LithoLab('simulate',p);
 assert(~isfield(a,'air') && a.bulk_factor==1);
 v=LithoLab('views',a,'bulk'); near(v.yz,p.bulk_data,0);
 v=LithoLab('views',a,'latent'); near(v.yz,exp(-p.dose*p.C*p.bulk_data),1e-14);
+for key={'latent','peb','rate'}
+    q=p; q.import_stage=key{1};
+    v=LithoLab('views',a,key{1}); q.bulk_data=v.yz;
+    c=LithoLab('simulate',q,a);
+    assert(~isfield(c,'bulk') && isequal(c.arrival,a.arrival));
+    q.dose=q.dose+1; d=LithoLab('simulate',q,c);
+    assert(strcmp(d.updateStage,'无需计算'));
+end
 p.bulk_xz=true; b=LithoLab('simulate',p,a);
 v=LithoLab('views',b,'bulk'); near(v.xz,p.bulk_data,0);
 near(b.height,a.height.',1e-8);

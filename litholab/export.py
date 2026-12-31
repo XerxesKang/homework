@@ -203,6 +203,8 @@ def export_text(file, p, data, key, depth, column, row, part):
 
 def export_zip(path, p, data, key="bulk", indices=None):
     """Save a run bundle. Optional (x,y,z) view indices are one-based, like MATLAB."""
+    if p.bulk_data and key == "bulk" and key not in data:
+        key = p.import_stage
     if indices is None:
         # The default image cursor is the sample nearest the optical axis.
         plane, *_ = planes_for(p, data, key, 0, 0, 0)
@@ -217,7 +219,7 @@ def export_zip(path, p, data, key="bulk", indices=None):
 def _depth_summary(data):
     """Preserve the distinction between unseen voxels and later arrival times."""
     for i, depth in enumerate(data["z"]):
-        light = data["bulk"][i]
+        light = data["bulk"][i] if "bulk" in data else np.array(np.nan)
         times = data["arrival"][i]
         known = times[np.isfinite(times)]
         yield (
@@ -225,8 +227,8 @@ def _depth_summary(data):
             light.min(),
             light.mean(),
             light.max(),
-            data["latent"][i].mean(),
-            data["peb"][i].mean(),
+            data["latent"][i].mean() if "latent" in data else np.nan,
+            data["peb"][i].mean() if "peb" in data else np.nan,
             data["rate"][i].mean(),
             known.size / times.size,
             known.mean() if known.size else np.nan,
@@ -269,7 +271,7 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "full_development": p.full_development,
         "seconds": p.seconds,
         "unknown_arrival": "Inf",
-        "grid_yxz": [*data["bulk"].shape[1:], len(data["z"])],
+        "grid_yxz": [*data["rate"].shape[1:], len(data["z"])],
         "dx_nm": p.dx,
         "dz_nm": data["z"][1] - data["z"][0],
         "wavelength_nm": p.wavelength,
@@ -291,6 +293,7 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         "settings": "data.mat/data.params",
     }
     if p.bulk_data:
+        manifest["imported_stage"] = p.import_stage
         manifest["imported_section"] = "XZ" if p.bulk_xz else "YZ"
         for name in ("source_index", "field_axes", "layer_axes", "ray_order", "field_weight"):
             del manifest[name]
@@ -342,7 +345,8 @@ def _write_supplements(bundle, p, data, key, depth, column, row):
         np.column_stack((np.arange(1, 38), fringe_modes(), p.zernike)),
     )
     m = np.linspace(0, 1, 1001)
-    csv("rate_curve", "m,rate_nm_s", np.column_stack((m, development_rate(m, p))))
+    if not p.bulk_data or p.import_stage != "rate":
+        csv("rate_curve", "m,rate_nm_s", np.column_stack((m, development_rate(m, p))))
     csv(
         "depth",
         "z_nm,bulk_min,bulk_mean,bulk_max,latent_mean,peb_mean,"
