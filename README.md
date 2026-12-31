@@ -327,6 +327,10 @@ MATLAB 在「放大查看」菜单选择图像，在独立窗口使用「放大�
 
 导入 [240 点参数](examples/scalar-air-365nm.json)，或查看[三项峰值与独立计算的对照](docs/scalar-air-365nm.md)。在项目根目录运行 `python -m tests.audit_scalar_air`，或在 MATLAB 的 `matlab` 目录运行 `stats=checkScalarAir()`。这些检查不改变仿真值。
 
+## 640 点半格和端点采样对照
+
+[441 点标量预设](examples/slitho-365nm-scalar-441.json) 使用 ±1 光源网格，胶内步长和横向步长均为 2.5 nm。[采样验证报告](docs/sampling-640.md) 对比单端、双端和半格采样，并单独核对从 280×640 半格 PEB 切换到 281×641 显影速率节点的影响。
+
 ## 365.3 nm 密集暗线复核
 
 两版均可导入[参数 JSON](examples/slitho-365nm.json)。采用 Vector SPK 无偏振、圆形照明 σ=0.6、NA=0.65、掩模周期 6400 nm、暗线宽 3200 nm、4 倍缩小。晶圆横向 640 点，胶内 280 个深度点，步长均为 2.5 nm。
