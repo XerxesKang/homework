@@ -175,6 +175,7 @@ testLargeSettings();
 testSourceGrid();
 testSharedGrid();
 testLines();
+testDenseLineMask();
 testLattice();
 if testGUI, checkGUI(items); end
 end
@@ -567,6 +568,35 @@ for n=[15 65 513 514]
     end
 end
 disp('PASS   odd and even shared grids including N > 512');
+end
+
+function testDenseLineMask()
+[t,u,g,M]=denseLineMask();
+assert(isequal(u,(-9560:80:9560).') && isequal(t,M(:,1)));
+assert(isequal(g.t,[ones(20,1);zeros(40,1);ones(20,1)]) && g.span==6400);
+assert(isequal(t,repmat(g.t,3,1)));
+assert(isequal(denseLineMask(struct('invert',false)),1-t));
+
+p=LithoLab('defaults');
+p.Ns=1; p.sourceType='circular'; p.sigma_o=0; p.dz=350;
+p.fullDevelopment=false; p.seconds=0; p.imaging='scalar';
+p.mag=.25; p.dx=20; p.pitch=6400; p.offsetX=80; p.offsetY=-160;
+% Grid size, rotation, line count, CD, dark-field inversion.
+for row=[240 0 0 3200 1; 121 90 0 1440 0; 103 31 0 1660 1; ...
+         65 0 0 1760 1; 65 20 0 1600 0; 241 0 3 3200 1; 240 90 2 960 0].'
+    p.N=row(1); p.rotation=row(2); p.periods=row(3); p.cd=row(4); p.invert=logical(row(5));
+    [t,u,g,M]=denseLineMask(p);
+    r=LithoLab('simulate',p);
+    assert(isequal(M,r.mask) && isequal(u,r.mask_axis(:)));
+    if p.rotation==0, assert(isequal(t,M(:,1))); end
+    if p.rotation==90, assert(isequal(t,flipud(M(1,:).'))); end
+    % Rebuild each transmitted coefficient at the physical grid centers.
+    assert(numel(g.t)==r.fft_size);
+    orders=real(r.line_orders(:,2));
+    coeff=exp(-2i*pi*orders*g.u.'/g.span)*g.t/numel(g.t);
+    near(coeff,r.line_orders(:,5),1e-12);
+end
+disp('PASS   standalone dense-line mask, coordinates and diffraction coefficients');
 end
 
 function testLines()

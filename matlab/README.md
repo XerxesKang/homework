@@ -8,6 +8,25 @@ LithoLab
 
 建议使用 MATLAB R2020b 或更新版本，保留 UTF-8 编码。基础计算使用 MATLAB 自带函数，无需 Python、附加工具箱或编译器。界面初始化时会自动运行快速预览。需要调试单个步骤时，可在文件中的局部函数内设断点。
 
+## 独立生成一维密集线
+
+只需下载 [denseLineMask.m](denseLineMask.m)。运行 `[t,u] = denseLineMask();` 即可得到默认的暗线透射振幅和掩模侧坐标。以下示例同时生成用于 FFT 的单周期采样和二维预览。
+
+```matlab
+p = struct('N',240,'dx',20,'mag',0.25,'pitch',6400,'cd',3200, ...
+           'rotation',0,'invert',true,'offsetX',0,'offsetY',0);
+[t,u,g,M] = denseLineMask(p);
+subplot(2,1,1)
+stairs(u,t); ylim([-0.1 1.1]); xlabel('Mask (nm)'); ylabel('Amplitude')
+subplot(2,1,2)
+imagesc(u,u,M); axis image xy; colormap(jet); colorbar
+xlabel('Mask X (nm)'); ylabel('Mask Y (nm)')
+```
+
+`dx` 为晶圆步长，`cd`、`pitch`、偏移和输出坐标采用掩模侧 nm。线条沿 X 时 `rotation=0`，沿 Y 时为 90°。`invert=true` 表示暗线，`periods=0` 表示无限重复，`length=0` 表示无限长。可直接传入 LithoLab 的一维密集线参数结构体。
+
+示例中 `t` 沿线条法向覆盖 240 个格心，步长 80 nm。成像所用的 `g.t` 覆盖一个周期，共 80 点，坐标为 `g.u`。若需手动复现偶数网格的傅里叶级数，记得补偿半格相位。只取前三个输出时不会生成二维数组。
+
 ## 显影后轮廓拟合
 
 运行模拟后，在第 12 步「剩余胶厚 · 轮廓拟合」使用正交剖面模式。点击俯视图或移动 X、Y 滑块，选择胶线或开口。两个截面分别沿 X 和 Y 测量。斜线的截面宽度取决于切线方向，测量线宽时应让截面垂直于线条。沿无限长线条的方向没有完整侧壁。
