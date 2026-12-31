@@ -251,7 +251,7 @@ const fmt=x=>Number(x.toPrecision(4)).toString();
 const pages=[
  ['光源',{imaging:'成像模型',source_type:'照明分布',polarization:'偏振状态',wavelength:'波长 λ / nm',Ns:'光源网格 Ns',sigma_i:'内环 σᵢ',sigma_o:'外环 σₒ',sigma_grid:'仅在 ±σₒ 范围采样（默认 ±1）',pol_deg:'线偏振角 / °',source_data:'光源权重 · 非负方阵'}],
  ['掩膜',{mask_type:'掩膜图形',invert:'明暗反转',cd:'线宽 / nm',length:'线长 nm (0 无限)',hole_x:'孔宽 X / nm',hole_y:'孔高 Y / nm',ellipse:'使用椭圆孔',pitch_x:'周期 X / nm',count_x:'重复数 X (0 无限)',pitch:'周期 Y / nm',periods:'重复数 Y (0 无限)',rectangles:'中心 X，中心 Y，宽，高，振幅',offset_x:'中心 X / nm',offset_y:'中心 Y / nm',rotation:'方向角 / °',mask_data:'掩膜振幅 · 范围 0 到 1'}],
- ['物镜',{mag:'缩小倍率',relative_rc:'相对 RC（以各光源点零级为基准）',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
+ ['物镜',{mag:'缩小倍率',open_frame:'OpenFrame 全透像面归一化',relative_rc:'相对 RC（以各光源点零级为基准）',defocus:'离焦量 / nm',wave_rotation:'像差旋转 / °',wave_data:'导入像差 TXT · 方阵 / waves，叠加 Z1–Z37'}],
  ['Wafer 侧',{N:'掩膜与晶圆网格 N',NA:'像方数值孔径 NA',dx:'横向步长 / nm',dz:'深度步长 / nm',cd_low_pct:'CD 高度下限 / %',cd_high_pct:'CD 高度上限 / %',angle_pct:'侧壁角高度 / %',m:'胶层序号 m',films:'多层膜系 · n，k，厚度 nm（首尾厚度填 0）',import_stage:'导入阶段（切换会清空输入）',bulk_data:'导入 TXT / CSV · 行从胶顶到胶底，列为横向点。保留 dx，截面按膜厚设置 dz。',bulk_xz:'截面为 XZ（默认 YZ）',bulk_target:'体像目标峰值（0 关闭）',dose:'剂量 / mJ·cm⁻²',C:'曝光常数 C',diffusion:'PEB 扩散长度 / nm',model:'显影速率模型',r_base:'基准速率 / nm·s⁻¹',k_enh:'增强系数',k_inh:'抑制系数',inhibition:'抑制指数',r_max:'R max / nm·s⁻¹',r_min:'R min / nm·s⁻¹',threshold:'缺口阈值',exponent:'反应指数 n',notch:'缺口指数',S:'选择比 S'}]
 ];
 const choices={
@@ -338,7 +338,7 @@ function buildControls(){
      }
      input.placeholder='选择本机 TXT 或直接粘贴矩阵';
     }
-   }else if(['invert','ellipse','sigma_grid','relative_rc','bulk_xz'].includes(key)){
+   }else if(['invert','ellipse','sigma_grid','open_frame','relative_rc','bulk_xz'].includes(key)){
     input.type='checkbox';caption.className='check';caption.prepend(input);
     label.className='wide';
    }else{input.type='number';input.step='any';}
@@ -707,7 +707,7 @@ async function run(incremental=false){
     }
     result=s;updateMetrics(stage);
     const p=s.settings;
-    $('stats').textContent=(s.section?'导入 '+choices.import_stage[s.import_stage]+' '+s.section+' · 峰值 '+s.import_peak.toPrecision(7):choices.imaging[modelKey(p)])+(p.bulk_target?' · 原峰值 '+s.raw_bulk_peak.toFixed(6)+' × '+s.bulk_factor.toFixed(6):'')+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
+    $('stats').textContent=(s.section?'导入 '+choices.import_stage[s.import_stage]+' '+s.section+' · 峰值 '+s.import_peak.toPrecision(7):choices.imaging[modelKey(p)])+(s.clear_intensity?' · OpenFrame ÷ '+s.clear_intensity.toPrecision(7):'')+(p.bulk_target?' · 原峰值 '+s.raw_bulk_peak.toFixed(6)+' × '+s.bulk_factor.toFixed(6):'')+' · '+p.N+' × '+p.N+' × '+s.z.length+'　·　'+s.sources+' 个光源点　·　'+(p.full_development?'全量':'限时 '+p.seconds+' s')+'　·　'+s.elapsed+' s';
     $('z').max=s.z.length-1;if(!keep)$('z').value=Math.floor(s.z.length/2);
     $('plots').hidden=false;if(!keep||+$('x').max!==axis().n-1)center();await render();
     $('status').textContent=changed?'参数待计算':'计算完成';break;

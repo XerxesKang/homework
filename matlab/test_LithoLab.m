@@ -2,7 +2,7 @@ function test_LithoLab(testGUI)
 % Run test_LithoLab for numerical tests or test_LithoLab(true) with a desktop.
 if nargin==0, testGUI = false; end
 p = LithoLab('defaults');
-p.length=8000; p.periods=3;
+p.open_frame=false; p.length=8000; p.periods=3;
 J = LithoLab('jones',[0 .8]/365,[0 0],365,1);
 near(J(:,:,1),eye(3),1e-14);
 near(J(:,:,2),[.6 0 .8;0 1 0;-.8 0 .6],1e-14);
@@ -286,8 +286,8 @@ function testAbbe()
 p=LithoLab('defaults'); p.N=64; p.dz=140; p.fullDevelopment=false;
 p.imaging='scalar'; p.defocus=90;
 raw=LithoLab('simulate',p);
-assert(raw.air_scale==p.films(1,1));
-near(raw.bulk_scale,hypot(p.films(p.m,1),p.films(p.m,2)),1e-12);
+near(raw.air_scale*raw.clear_intensity,p.films(1,1),1e-12);
+near(raw.bulk_scale*raw.clear_intensity,hypot(p.films(p.m,1),p.films(p.m,2)),1e-12);
 near(raw.latent,exp(-p.C*p.dose*raw.bulk),1e-12);
 q=p; q.bulk_target=1.0137;
 aligned=LithoLab('simulate',q,raw);
@@ -320,7 +320,7 @@ for kind={'isolatedHole','denseLines','denseHoles'}
             spectrum=fft2(r.mask.*exp(2i*pi*(x*ray(1)+y*ray(2))));
             ref=ref+ray(3)*abs(ifft2(spectrum.*ifftshift(r.pupil))).^2;
         end
-        near(ref,r.air,1e-12);
+        near(ref*r.air_scale,r.air,1e-12);
     end
 end
 disp('PASS   scalar Abbe, direct FFT and film fields');
@@ -350,7 +350,7 @@ for kind={'isolatedHole','denseLines','denseHoles'}
             total=total+sum(abs(f.air).^2,3);
             longitudinal=longitudinal+sum(sum(abs(f.air(:,:,3)).^2));
         end
-        near(total,data.air,1e-12);
+        near(total*data.air_scale,data.air,1e-12);
         assert(longitudinal>0);
     end
 end
@@ -478,7 +478,12 @@ end
 function testClearField()
 p=LithoLab('defaults'); p.maskType='txt'; p.maskData=ones(2);
 r=LithoLab('simulate',p);
-near(r.bulk(:,:,1),1.0097895102763468*ones(p.N),1e-12);
+near(r.air,ones(p.N),1e-12);
+q=p; q.open_frame=false;
+clearRaw=LithoLab('simulate',q,r);
+near(clearRaw.air,r.clear_intensity*ones(p.N),1e-12);
+near(clearRaw.bulk,r.bulk.*r.clear_intensity,1e-12);
+near(r.bulk(:,:,1)*r.clear_intensity,1.0097895102763468*ones(p.N),1e-12);
 total=zeros(p.N);
 for i=1:size(r.source_rays,1)
     f=LithoLab('fields',r,i,1);

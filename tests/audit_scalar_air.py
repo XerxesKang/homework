@@ -108,7 +108,7 @@ def divisor_intervals(air_peak, bulk):
 
 def preset():
     path = ROOT / "examples/scalar-air-365nm.json"
-    return Settings(**json.loads(path.read_text())["parameters"])
+    return Settings(**{**json.loads(path.read_text())["parameters"], "open_frame": False})
 
 
 def disk441():

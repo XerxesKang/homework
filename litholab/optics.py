@@ -24,6 +24,7 @@ class Settings:
     import_stage: str = "bulk"
     bulk_data: tuple = ()
     bulk_xz: bool = False
+    open_frame: bool = True
     relative_rc: bool = False
     sigma_grid: bool = False
     sigma_o: float = 0.8
@@ -92,7 +93,7 @@ class Settings:
         if self.ez_mode not in ("A", "B"):
             raise ValueError("三处变迹模型 版本须为 A 或 B")
         for name, value in vars(self).items():
-            if name in ("bulk_xz", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
+            if name in ("bulk_xz", "open_frame", "relative_rc", "sigma_grid", "full_development", "ellipse", "invert"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} 须为布尔值")
                 continue
@@ -901,7 +902,7 @@ def optical_changes(old, p):
     objective = changed(objective_fields_used(p)) or old.films[0][0] != p.films[0][0]
     depth = changed(["dz"]) or old.films[old.m - 1][2] != p.films[p.m - 1][2]
     films = changed(["films", "m", "NA", "N", "dx", "wavelength", "imaging"])
-    air = source or mask or objective or depth
+    air = source or mask or objective or depth or changed(["open_frame"])
     return {
         "source": source,
         "mask": mask,
@@ -1103,7 +1104,15 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
     else:
         display = np.fft.fftshift(fft2(mask))
     ns = len(weights)
-    bulk *= abs(n[m] + 1j * k[m])
+    # A clear mask transmits only the zero order. Jones transport preserves
+    # its norm and pupil phase cancels before the incoherent intensity sum.
+    rho = w * np.hypot(*source_rays[:, :2].T)
+    gain = np.sqrt((1 - rho**2) / (1 - (rho / (p.mag * n[0]))**2))
+    clear = float(n[0] * (source_rays[:, 2] @ gain))
+    reference = clear if p.open_frame else 1.0
+    air_scale = n[0] / reference
+    bulk_scale = abs(n[m] + 1j * k[m]) / reference
+    bulk *= bulk_scale
     raw_peak = float(bulk.max())
     factor = peak_factor(p.bulk_target, raw_peak)
     if p.bulk_target:
@@ -1128,8 +1137,9 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "apodization": grid(apodization),
         "ez_mode": p.ez_mode,
         "imaging": p.imaging,
-        "air_scale": n[0],
-        "bulk_scale": abs(n[m] + 1j * k[m]) * factor,
+        "clear_intensity": clear,
+        "air_scale": air_scale,
+        "bulk_scale": bulk_scale * factor,
         "raw_bulk_peak": raw_peak,
         "bulk_factor": factor,
         "interface_rs": s.interface_r.T[order],
@@ -1156,8 +1166,8 @@ def aerial_bulk(p, progress=lambda *_: None, *, dense=False, previous=None):
         "tp": grid(pp.t[m]),
         "rs": grid(s.r[m]),
         "rp": grid(pp.r[m]),
-        "air": cache["air"] if reuse_air else n[0] * air[0],
-        "air3d": cache["air3d"] if reuse_air else n[0] * air[1:],
+        "air": cache["air"] if reuse_air else air_scale * air[0],
+        "air3d": cache["air3d"] if reuse_air else air_scale * air[1:],
         "air_defocus": p.defocus + z,
         "bulk": bulk,
         "z": z,

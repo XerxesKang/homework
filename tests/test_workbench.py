@@ -84,8 +84,8 @@ class Inputs(unittest.TestCase):
         restored = parse_settings(parameter_file(saved)["parameters"])
         self.assertEqual(restored, p)
         original, replayed = simulate(p), simulate(restored)
-        self.assertEqual(original["air_scale"], p.films[0][0])
-        self.assertAlmostEqual(original["bulk_scale"], np.hypot(*p.films[p.m - 1][:2]))
+        self.assertAlmostEqual(original["air_scale"] * original["clear_intensity"], p.films[0][0])
+        self.assertAlmostEqual(original["bulk_scale"] * original["clear_intensity"], np.hypot(*p.films[p.m - 1][:2]))
         assert_allclose(original["latent"], np.exp(-p.C * p.dose * original["bulk"]))
         for key in ("air", "bulk", "height"):
             assert_array_equal(original[key], replayed[key])
@@ -229,7 +229,7 @@ class Inputs(unittest.TestCase):
                     total += np.sum(abs(field) ** 2, axis=2)
                     longitudinal += np.sum(abs(field[:, :, 2]) ** 2)
                 self.assertGreater(longitudinal, 0)
-                assert_allclose(total, result["air"], atol=1e-12)
+                assert_allclose(total * result["air_scale"], result["air"], atol=1e-12)
 
     def test_scalar_single_source_probes(self):
         from tests.audit_scalar_air import ROOT, probe_cases
@@ -293,6 +293,7 @@ class Inputs(unittest.TestCase):
                     )
             assert_allclose(bulk * r["bulk_scale"], r["bulk"][1], atol=1e-12)
             if kind == "isolatedHole":
+                ref *= r["air_scale"]
                 assert_allclose(r["air"], ref, atol=1e-12)
                 vector = simulate(replace(p, imaging="vector"), previous=(p, r))
                 self.assertGreater(abs(vector["air"] - ref).max(), 1e-5)
@@ -300,7 +301,8 @@ class Inputs(unittest.TestCase):
                 sx, sy, weights = r["source_rays"][:, :3].T
                 rho = p.wavelength * np.hypot(sx, sy)
                 gain = np.sqrt((1 - rho**2) / (1 - (rho / p.mag) ** 2))
-                assert_allclose(r["air3d"], weights @ gain, atol=1e-12)
+                assert_allclose(r["air3d"], 1, atol=1e-12)
+                assert_allclose(r["clear_intensity"], weights @ gain, atol=1e-12)
 
     def test_air_sweep(self):
         for kind in ("denseLines", "denseHoles", "isolatedHole"):
@@ -350,9 +352,23 @@ class Inputs(unittest.TestCase):
         assert_allclose(aligned["bulk"], simulate(q)["bulk"])
         assert_allclose(simulate(p, previous=(q, aligned))["bulk"], raw["bulk"])
 
+    def test_open_frame(self):
+        for imaging, mode in (("scalar", "A"), ("vector", "A"), ("vector", "B")):
+            p = Settings(N=24, Ns=7, dz=175, imaging=imaging, ez_mode=mode,
+                         polarization="unpolarized", defocus=47)
+            q = replace(p, open_frame=False)
+            clear = aerial_bulk(replace(q, mask_type="txt", mask_data=((1.,),)))
+            raw = simulate(q)
+            r = simulate(p, previous=(q, raw))
+            assert_allclose(clear["air"], r["clear_intensity"], atol=1e-12, rtol=0)
+            for key in ("air", "air3d", "bulk"):
+                assert_allclose(r[key], raw[key] / clear["air"], atol=1e-12, rtol=0)
+            assert_array_equal(raw["source_rays"], r["source_rays"])
+            assert_allclose(r["latent"], np.exp(-p.C*p.dose*r["bulk"]))
+
     def test_relative_rc(self):
         for imaging in ("vector", "scalar"):
-            p = Settings(N=24, Ns=5, dz=350, source_type="circular", imaging=imaging,
+            p = Settings(N=24, Ns=5, dz=350, source_type="circular", imaging=imaging, open_frame=False,
                          polarization="unpolarized")
             raw = aerial_bulk(p)
             q = replace(p, relative_rc=True)
@@ -854,7 +870,7 @@ class Development(unittest.TestCase):
             assert_array_equal(cut["remaining"], ~reached)
             assert_allclose(cut["arrival"][reached], full["arrival"][reached])
             if seconds == 60:
-                self.assertEqual(reached.sum(), 26912)
+                self.assertEqual(reached.sum(), 19980)
                 assert_array_equal(cut["height"], full["height"])
             if not seconds:
                 assert_allclose(cut["height"], 680)

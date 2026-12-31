@@ -65,7 +65,7 @@ if fullGrid
     p.N = 512; p.Ns = 41; p.dx = 20; p.dz = 10;
 end
 p.wavelength = 365; p.NA = 0.9; p.mag = 0.25;
-p.import_stage='bulk'; p.bulk_data=[]; p.bulk_xz=false; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
+p.import_stage='bulk'; p.bulk_data=[]; p.bulk_xz=false; p.open_frame=true; p.relative_rc=false; p.sigma_grid=false; p.sigma_i = 0.5; p.sigma_o = 0.8; p.defocus = 0; p.waveRotation = 0; p.pol_deg = 0;
 p.pitch = 1600; p.length = 0; p.periods = 0;
 % n, extinction coefficient, thickness. First/last are half-spaces.
 p.films = [1 0 0; 1.72 0.024 700; 1.63 0.31 200; 6.522 2.705 0];
@@ -132,12 +132,9 @@ assert(isstruct(doc) && isscalar(doc) && isfield(doc,'schema') && ...
     isstruct(doc.parameters) && isscalar(doc.parameters),'请选择 LithoLab 参数 JSON 文件');
 % Discard the retired field before validating legacy snapshots.
 if isfield(doc.parameters,'latent_half_step'), doc.parameters=rmfield(doc.parameters,'latent_half_step'); end
-if isfield(doc.parameters,'open_frame')
-    doc.parameters=rmfield(doc.parameters,'open_frame');
-end
 p=defaults(false);
 names=fieldnames(p);
-for field={'import_stage','bulk_data','bulk_xz','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
+for field={'import_stage','bulk_data','bulk_xz','open_frame','relative_rc','bulk_target','sigma_grid','cd_low_pct','cd_high_pct','angle_pct'}
     key=field{1};
     if ~isfield(doc.parameters,key), doc.parameters.(key)=p.(key); end
 end
@@ -182,7 +179,7 @@ end
 
 function checkSettings(p)
 validate(p);
-for key={'bulk_xz','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
+for key={'bulk_xz','open_frame','relative_rc','sigma_grid','dense','useMex','fullDevelopment','ellipse','invert'}
     assert(islogical(p.(key{1})) && isscalar(p.(key{1})),'开关参数 %s 无效',key{1});
 end
 assert(ischar(p.model) && any(strcmp(p.model,{'MACK','NORCH','ENHANCED MACK','ENHANCED NORCH'})) && ...
@@ -295,7 +292,7 @@ plan.mask=changed(maskKeys(p));
 plan.objective=changed(objectiveKeys(p)) || old.films(1,1)~=p.films(1,1);
 depth=changed({'dz'}) || old.films(old.m,3)~=p.films(p.m,3);
 plan.films=changed({'films','m','NA','N','dx','wavelength','imaging'});
-plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense'});
+plan.air=plan.source || plan.mask || plan.objective || depth || changed({'dense','open_frame'});
 plan.bulk=plan.air || plan.films || changed({'bulk_target'});
 if ~isempty(p.bulk_data)
     plan.source=false; plan.mask=false; plan.objective=false; plan.films=false; plan.air=false;
@@ -891,7 +888,7 @@ else
         out(:,:,h)=real((ey.*modes(:,h).')*ex.');
     end
 end
-r.fft_size=max(nx,ny); r.air_scale=p.films(1,1); r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
+r.fft_size=max(nx,ny);
 if ~reuseAir
     r.air=r.air_scale*max(out(:,:,1),0);
     r.air3d=r.air_scale*max(out(:,:,2:nz+1),0);
@@ -959,6 +956,15 @@ else
     end
     r.source_rays=[sx sy weight js];
 end
+% A clear mask passes only zero order. Phase cancels and the Jones
+% rotations preserve its norm, leaving RC squared for each weighted mode.
+rho=p.wavelength*hypot(sx,sy);
+gain=sqrt((1-rho.^2)./(1-(rho/(p.mag*n0)).^2));
+r.clear_intensity=n0*sum(weight.*gain);
+reference=1;
+if p.open_frame, reference=r.clear_intensity; end
+r.air_scale=n0/reference;
+r.bulk_scale=hypot(p.films(m,1),p.films(m,2))/reference;
 isLine=p.length==0 && any(strcmp(p.maskType,{'denseLines','isolatedLine'}));
 % Diagnostic of the displayed raster, independent of the diffraction orders.
 if reuseMask
@@ -1092,7 +1098,7 @@ for i = 1:numel(sx)
     end
 end
 scale = (L/N)^4;
-r.fft_size=L; r.air_scale=n0; r.bulk_scale=hypot(p.films(m,1),p.films(m,2));
+r.fft_size=L;
 if ~reuseAir
     r.air3d = r.air_scale*scale*interpolateIntensity(air,N);
     r.air = r.air_scale*scale*interpolateIntensity(nominal,N);
@@ -1763,7 +1769,9 @@ end
 % Objective: coefficient names include radial order and azimuthal sign.
 page=pages{3};
 fieldBox(page,'mag','缩小倍率',0,.856);
-relativeRC=control(page,'checkbox',[.52 .856 .48 .12],'相对 RC', ...
+openFrame=control(page,'checkbox',[.52 .916 .48 .07],'OpenFrame 归一化', ...
+    'Tag','open_frame','Value',initial.open_frame,'Callback',@dirty,'TooltipString','空间像和体像共用全透掩模像面强度作分母');
+relativeRC=control(page,'checkbox',[.52 .846 .48 .07],'相对 RC', ...
     'Tag','relative_rc','Callback',@dirty,'TooltipString','按各光源点零级修正，关闭时使用绝对 RC');
 fieldBox(page,'defocus','离焦量  / nm',0,.706);
 fieldBox(page,'waveRotation','像差旋转 / °',1,.706);
@@ -1979,6 +1987,7 @@ restorePlotTarget(fig,priorFigure);
         config.waveData = waveData;
         config.zernike = get(zTable,'Data');
         config.polarization = polarizations{get(pol,'Value')};
+        config.open_frame=logical(get(openFrame,'Value'));
         config.relative_rc=logical(get(relativeRC,'Value'));
         config.sigma_grid=logical(get(sigmaGrid,'Value'));
         config.sourceType = sourceTypes{get(sourceKind,'Value')};
@@ -2015,6 +2024,7 @@ restorePlotTarget(fig,priorFigure);
             denseMode=cfg.dense;
             idx=find(cfg.ez_mode=='AB');
             if strcmp(cfg.imaging,'scalar'), idx=3; end
+            set(openFrame,'Value',cfg.open_frame);
             set(relativeRC,'Value',cfg.relative_rc);
             set(sigmaGrid,'Value',cfg.sigma_grid);
             set(imagingBox,'Value',idx,'UserData',cfg.ez_mode);

@@ -1,8 +1,9 @@
 function stats = checkScalarAir()
-% Reproduce the 365.3 nm scalar benchmark without changing simulation settings.
+% Reproduce the 365.3 nm scalar benchmark on its original absolute scale.
 % Run in matlab/. CSVs are independent order sums from tests/audit_scalar_air.py.
 base=fileparts(fileparts(mfilename('fullpath')));
 p=LithoLab('importsettings',fullfile(base,'examples','scalar-air-365nm.json'));
+p.open_frame=false; % Historical CSVs use the absolute scale.
 r=LithoLab('simulate',p);
 a=dlmread(fullfile(base,'docs','scalar-air-365nm.csv'),',',1,0);
 b=dlmread(fullfile(base,'docs','scalar-depth-365nm.csv'),',',1,0);
